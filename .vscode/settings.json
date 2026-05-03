@@ -1,0 +1,5 @@
+{
+    "idf.currentSetup": "/Users/steve/.espressif/v5.5.3/esp-idf",
+    "idf.flashType": "UART",
+    "idf.port": "/dev/tty.usbmodem124201"
+}
