@@ -8,6 +8,8 @@ set(PROJECT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
 idf_component_register(
     SRCS
         "main.cpp"
+        "i2c_slave_c.c"
+        "es8388_driver.c"
         "${PROJECT_ROOT}/ml_synth_sampler_example.cpp"
         "${PROJECT_ROOT}/loaddata_examples.cpp"
         "${PROJECT_ROOT}/ml_inline.cpp"

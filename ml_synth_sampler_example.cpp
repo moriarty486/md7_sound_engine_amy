@@ -44,6 +44,8 @@
 
 #include "config.h"
 
+#include "main/i2c_slave_c.h"
+
 #include <Arduino.h>
 #include <SPI.h>
 #include <Wire.h>
@@ -185,6 +187,13 @@ void setup(void) {
 
 	/* Enable PA and 5V supply (verified from esp32_s3_test_es8388_fuck_me) */
 	pa_enable();
+
+	/* ── Initialize I²C slave on shared bus (IO38/IO39) ── */
+	if (i2c_slave_c_init() != ESP_OK) {
+		Serial.printf("FATAL: i2c_slave_c_init() failed\n");
+		while (1) { delay(1000); }
+	}
+	Serial.printf("I²C slave initialized at address 0x0A\n");
 
 	/*
 	 * setup midi module / rx port
