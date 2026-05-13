@@ -78,7 +78,7 @@ static bool IRAM_ATTR s_on_recv_done(i2c_slave_dev_handle_t slave_handle,
 
 esp_err_t i2c_slave_c_init(void) {
     i2c_slave_config_t conf = {
-        .i2c_port      = I2C_NUM_0,
+        .i2c_port      = I2C_NUM_1,
         .sda_io_num    = PIN_I2C_SDA,
         .scl_io_num    = PIN_I2C_SCL,
         .clk_source    = I2C_CLK_SRC_DEFAULT,
