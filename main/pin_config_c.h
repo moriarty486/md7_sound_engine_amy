@@ -36,9 +36,12 @@
 #define PIN_BTN_AUX3          48
 #define PIN_BTN_AUX2          40
 
-/* ── Shared I²C Bus ─────────────────────────────── */
-#define PIN_I2C_SDA           39
-#define PIN_I2C_SCL           38
+/* ── UART Inter-Board from Board A (reuses former I²C pins) ── */
+/* Board A TX=GPIO42 → Board C GPIO39(RX), Board A RX=GPIO41 ← Board C GPIO38(TX) */
+#define PIN_UART_RX           39
+#define PIN_UART_TX           38
+#define UART_PORT             UART_NUM_2
+#define UART_BAUD_DEFAULT     115200
 
 /* ── USB (MIDI + Digital Audio) ─────────────────── */
 #define PIN_USB_DM            19

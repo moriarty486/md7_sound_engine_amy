@@ -52,8 +52,14 @@
 /* ES8388 board specific settings are inherited from ml_boards.h */
 #endif
 
+/* SAMPLE_BUFFER_SIZE and SAMPLE_RATE are defined in config.h
+ * which includes this file — avoid redefinition warnings */
+#ifndef SAMPLE_BUFFER_SIZE
 #define SAMPLE_BUFFER_SIZE  48
+#endif
+#ifndef SAMPLE_RATE
 #define SAMPLE_RATE 48000
+#endif
 
 /* MIDI_VIA_USB_ENABLED activates MIDI via USB */
 // #define MIDI_VIA_USB_ENABLED

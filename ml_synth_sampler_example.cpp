@@ -44,7 +44,7 @@
 
 #include "config.h"
 
-#include "main/i2c_slave_c.h"
+#include "main/uart_slave_c.h"
 
 #include <Arduino.h>
 #include <SPI.h>
@@ -188,13 +188,6 @@ void setup(void) {
 	/* Enable PA and 5V supply (verified from esp32_s3_test_es8388_fuck_me) */
 	pa_enable();
 
-	/* ── Initialize I²C slave on shared bus (IO38/IO39) ── */
-	if (i2c_slave_c_init() != ESP_OK) {
-		Serial.printf("FATAL: i2c_slave_c_init() failed\n");
-		while (1) { delay(1000); }
-	}
-	Serial.printf("I²C slave initialized at address 0x0A\n");
-
 	/*
 	 * setup midi module / rx port
 	 */
@@ -324,15 +317,24 @@ void setup(void) {
 
 	FS_Setup();
 
-	SoundFontSamplerCtrl(11);
+	 SoundFontSamplerCtrl(11);
 
 	Serial.printf("After FS setup\n");
 
-	Sampler_AllNotesOff();
+	/* ── Initialize I²C slave AFTER SoundFont loading ──
+	 * Must be done after SD card I/O completes; otherwise I²C ISR
+	 * interrupts collide with FATFS filesystem operations. */
+	if (uart_slave_c_init() != ESP_OK) {
+		Serial.printf("FATAL: uart_slave_c_init() failed\n");
+		while (1) { delay(1000); }
+	}
+	Serial.printf("UART slave initialized (baud %d)\n", 115200);
+
+	 Sampler_AllNotesOff();
 
 	Serial.printf("setup done!\n");
 	//
-	Sampler_NoteOn(0, 69, 127);
+	 Sampler_NoteOn(0, 69, 127);
 
 #ifdef MIDI_STREAM_PLAYER_ENABLED
 	MidiStreamPlayer_Init();

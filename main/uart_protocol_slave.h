@@ -1,0 +1,44 @@
+/*
+ * uart_protocol_slave.h — Protocol definitions for Board C (UART Slave)
+ *
+ * Mirror of the shared i2c_protocol.h from Board A.
+ * Both files must stay in sync.
+ */
+#pragma once
+
+#include <stdint.h>
+
+/* ── Legacy I²C addresses (retained for reference) ──── */
+#define I2C_ADDR_DISPLAY      0x08   /* Board A (master) */
+#define I2C_ADDR_MOTOR        0x09   /* Board B */
+#define I2C_ADDR_AUDIO        0x0A   /* Board C */
+#define I2C_ADDR_AS5600       0x36   /* Magnetic encoder */
+
+/* ── UART frame constants (must match Board A sender) ── */
+#define UART_FRAME_SYNC       0xAA
+#define UART_FRAME_MAX_DATA   128
+
+/* ── Board A → Board C Commands ────────────────── */
+#define CMD_NOTE_ON            0x30  /* + note(1) + velocity(1) */
+#define CMD_NOTE_OFF           0x31  /* + note(1) + velocity(1) */
+#define CMD_SELECT_PRESET      0x32  /* + preset(1) */
+#define CMD_SET_PARAM          0x33  /* + param_id(1) + value(1) */
+#define CMD_SET_BPM            0x34  /* + bpm_hi(1) + bpm_lo(1) */
+#define CMD_PLAY_CHORD         0x35  /* + root(1) + quality(1) */
+#define CMD_SET_OCTAVE         0x36  /* + octave(1) [signed] */
+#define CMD_REQ_STATUS         0x37  /* → 7 bytes status */
+#define CMD_LOOPER_CTL         0x38  /* + track(1) + action(1) */
+#define CMD_SET_DRUM_PATTERN   0x39  /* + pattern(1) */
+#define CMD_ALL_NOTES_OFF      0x3A  /* panic */
+#define CMD_PING               0xFF  /* connection check → PONG */
+#define CMD_PONG               0xFE  /* response to PING */
+
+/* ── Parameter IDs (subset used by Board C) ────── */
+#define PARAM_VOLUME         0x00
+#define PARAM_FX_TYPE        0x01
+#define PARAM_FX_MIX         0x02
+#define PARAM_FX_TIME        0x03
+#define PARAM_FX_FEEDBACK    0x04
+#define PARAM_FX_RATE        0x05
+#define PARAM_FILTER_CUTOFF  0x06
+#define PARAM_FILTER_RES     0x07

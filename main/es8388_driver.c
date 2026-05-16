@@ -20,42 +20,19 @@ static i2c_master_dev_handle_t s_dev_handle = NULL;
 #define ES8388_I2C_ADDR  0x10   /* ES8388 I²C address */
 
 esp_err_t es8388_init(void) {
-    /* Configure private I²C bus I2C_NUM_1 for ES8388 (new driver API) */
-    i2c_master_bus_config_t bus_conf = {
-        .clk_source   = I2C_CLK_SRC_DEFAULT,
-        .i2c_port     = I2C_NUM_1,
-        .sda_io_num   = PIN_ES8388_SDA,
-        .scl_io_num   = PIN_ES8388_SCL,
-        .glitch_ignore_cnt = 7,
-        .intr_priority = 0,
-        .trans_queue_depth = 0,
-        .flags = {
-            .enable_internal_pullup = true,
-        },
-    };
+    /* TODO Phase 3: Full register sequence for 16-bit 44.1kHz stereo.
+     *
+     * IMPORTANT: I²C port I2C_NUM_1 is reserved for the I²C slave
+     * (inter‑board communication, uart_slave_c.c on pins 39/38).
+     * The ES8388 codec MUST use I2C_NUM_0 when register writes are
+     * implemented, or share I2C_NUM_0 with Arduino Wire if the
+     * codec is on the same physical bus (pins 21/47). */
 
-    esp_err_t ret = i2c_new_master_bus(&bus_conf, &s_bus_handle);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "I2C_NUM_1 new master bus failed: %s", esp_err_to_name(ret));
-        return ret;
-    }
+    (void)s_bus_handle;  /* unused until Phase 3 */
+    (void)s_dev_handle;  /* unused until Phase 3 */
 
-    i2c_device_config_t dev_conf = {
-        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-        .device_address  = ES8388_I2C_ADDR,
-        .scl_speed_hz    = 100000,
-    };
-
-    ret = i2c_master_bus_add_device(s_bus_handle, &dev_conf, &s_dev_handle);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "I2C_NUM_1 add device failed: %s", esp_err_to_name(ret));
-        return ret;
-    }
-
-    ESP_LOGI(TAG, "ES8388 I²C bus ready on IO%d/IO%d (reg write stubbed)",
-             PIN_ES8388_SDA, PIN_ES8388_SCL);
-
-    /* TODO Phase 3: Full register sequence for 16-bit 44.1kHz stereo */
+    ESP_LOGI(TAG, "ES8388 I²C bus deferred (I2C_NUM_1 reserved for slave), "
+             "IO%d/IO%d (reg write stubbed)", PIN_ES8388_SDA, PIN_ES8388_SCL);
 
     return ESP_OK;
 }

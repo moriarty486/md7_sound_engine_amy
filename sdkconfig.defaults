@@ -38,5 +38,12 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 # Enable C++ exceptions
 CONFIG_COMPILER_CXX_EXCEPTIONS=y
 
+# I2C ISR handlers must be in IRAM — avoids flash access deadlock
+# when I2C slave ISR fires while another core holds the SPI flash bus.
+CONFIG_I2C_ISR_IRAM_SAFE=y
+
+# Arduino ISR handlers in IRAM (required for I2C slave stability)
+CONFIG_ARDUINO_ISR_IRAM=y
+
 # Watchdog
 CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
