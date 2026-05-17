@@ -39,6 +39,38 @@
 
 static const char *TAG = "UART_SLAVE_C";
 
+/* ── Local button (GPIO 16, active-low) ─────────────────── */
+#define LOCAL_BTN_NOTE      72   /* C5 — high octave C */
+#define LOCAL_BTN_VELOCITY  100
+#define LOCAL_BTN_DEBOUNCE_MS 30
+
+static bool s_local_btn_pressed = false;
+static int64_t s_local_btn_last_change_us = 0;
+
+static void local_btn_poll(void)
+{
+    int level = gpio_get_level(PIN_BTN_C_HIGH);
+    int64_t now = esp_timer_get_time();
+
+    if ((now - s_local_btn_last_change_us) < (LOCAL_BTN_DEBOUNCE_MS * 1000)) {
+        return;  /* debounce window active */
+    }
+
+    if (level == 0 && !s_local_btn_pressed) {
+        /* Button pressed (active-low) */
+        s_local_btn_pressed = true;
+        s_local_btn_last_change_us = now;
+        ESP_LOGI(TAG, "LOCAL BTN: NOTE_ON  note=%d  vel=%d", LOCAL_BTN_NOTE, LOCAL_BTN_VELOCITY);
+        ml_synth_note_on(LOCAL_BTN_NOTE, LOCAL_BTN_VELOCITY);
+    } else if (level == 1 && s_local_btn_pressed) {
+        /* Button released */
+        s_local_btn_pressed = false;
+        s_local_btn_last_change_us = now;
+        ESP_LOGI(TAG, "LOCAL BTN: NOTE_OFF note=%d", LOCAL_BTN_NOTE);
+        ml_synth_note_off(LOCAL_BTN_NOTE, 0);
+    }
+}
+
 /* ── Frame buffer sizing ─────────────────────────────────── */
 #define FRAME_MAX_TOTAL (3 + 1 + UART_FRAME_MAX_DATA)  /* SYNC+LEN+CMD+DATA+CS */
 
@@ -133,6 +165,77 @@ static void print_rx_hex_dump(const uint8_t *buf, size_t len)
     }
 }
 
+/* ── Active-notes tracking (for CMD_NOTES_STATE diffing) ──── */
+#define MAX_ACTIVE_NOTES_TABLE 32
+static uint8_t s_active_notes[MAX_ACTIVE_NOTES_TABLE];
+static uint8_t s_active_count = 0;
+
+static void apply_notes_diff(const uint8_t *incoming_notes,
+                             const uint8_t *incoming_velocities,
+                             uint8_t incoming_count)
+{
+    /* --- Build a lookup table of the incoming set for fast membership check --- */
+    bool in_new[128] = { false };
+    uint8_t new_vel[128];
+    for (uint8_t i = 0; i < incoming_count; i++) {
+        uint8_t n = incoming_notes[i];
+        in_new[n] = true;
+        new_vel[n] = incoming_velocities[i];
+    }
+
+    /* --- Identify notes to release (were active, not in new set) --- */
+    uint8_t off_notes[MAX_ACTIVE_NOTES_TABLE];
+    uint8_t off_count = 0;
+    for (uint8_t i = 0; i < s_active_count; i++) {
+        uint8_t note = s_active_notes[i];
+        if (!in_new[note]) {
+            off_notes[off_count++] = note;
+        }
+    }
+
+    /* --- Identify new notes to fire (in new set, were NOT active) --- */
+    uint8_t on_notes[MAX_ACTIVE_NOTES_TABLE];
+    uint8_t on_vels[MAX_ACTIVE_NOTES_TABLE];
+    uint8_t on_count = 0;
+    for (uint8_t i = 0; i < incoming_count; i++) {
+        uint8_t note = incoming_notes[i];
+        if (!in_new[note]) continue;  /* safety */
+
+        bool was_active = false;
+        for (uint8_t j = 0; j < s_active_count; j++) {
+            if (s_active_notes[j] == note) {
+                was_active = true;
+                break;
+            }
+        }
+
+        if (!was_active) {
+            on_notes[on_count] = note;
+            on_vels[on_count] = new_vel[note];
+            on_count++;
+        }
+    }
+
+    /* --- Log the batch diff once --- */
+    if (off_count > 0 || on_count > 0) {
+        ESP_LOGI(TAG, "DIFF:  OFF=%d  ON=%d", off_count, on_count);
+    }
+
+    /* --- Fire all note_offs in a tight loop (no I/O between calls) --- */
+    for (uint8_t i = 0; i < off_count; i++) {
+        ml_synth_note_off(off_notes[i], 0);
+    }
+
+    /* --- Fire all note_ons in a tight loop — simultaneous multi-key trig --- */
+    for (uint8_t i = 0; i < on_count; i++) {
+        ml_synth_note_on(on_notes[i], on_vels[i]);
+    }
+
+    /* --- Replace active-notes table with the new set --- */
+    memcpy(s_active_notes, incoming_notes, incoming_count);
+    s_active_count = incoming_count;
+}
+
 /* ── Command dispatch ─────────────────────────────────────── */
 
 static void handle_command(const uint8_t *buf, int len)
@@ -177,7 +280,52 @@ static void handle_command(const uint8_t *buf, int len)
     case CMD_ALL_NOTES_OFF:
         ESP_LOGI(TAG, "DISPATCH: ALL_NOTES_OFF");
         ml_synth_all_notes_off();
+        /* Clear active-notes table so diff is correct on next state snapshot */
+        s_active_count = 0;
         break;
+
+    case CMD_NOTES_STATE: {
+        /* Payload: chunk_count(1) + [note(1)+velocity(1)]*chunk_count
+         * Board A may split into multiple chunks if >63 notes.
+         * Each chunk is processed via apply_notes_diff() which accumulates
+         * the full set across chunks, then fires the diff at the end. */
+
+        if (len < 2) {
+            ESP_LOGW(TAG, "NOTES_STATE too short: len=%d", len);
+            break;
+        }
+
+        uint8_t chunk_count = buf[1];
+        ESP_LOGI(TAG, "DISPATCH: NOTES_STATE  chunk_count=%d  (total data=%d bytes)",
+                 chunk_count, len);
+
+        /* Decode [note+velocity] pairs from this chunk */
+        uint8_t chunk_notes[UART_FRAME_MAX_DATA / 2];
+        uint8_t chunk_vels[UART_FRAME_MAX_DATA / 2];
+        uint8_t decoded = 0;
+
+        int idx = 2;  /* skip cmd + chunk_count */
+        while (idx + 1 < len && decoded < chunk_count) {
+            chunk_notes[decoded] = buf[idx];
+            chunk_vels[decoded] = buf[idx + 1];
+            decoded++;
+            idx += 2;
+        }
+
+        if (decoded != chunk_count) {
+            ESP_LOGW(TAG, "NOTES_STATE chunk count mismatch: expected %d, decoded %d",
+                     chunk_count, decoded);
+        }
+
+        /* Apply diff immediately — fire note_off for released notes,
+         * note_on for new notes, all within the same RX handler call. */
+        apply_notes_diff(chunk_notes, chunk_vels, decoded);
+
+        /* Send ACK: echo back the chunk count so Board A knows it arrived */
+        uint8_t ack_data[1] = { chunk_count };
+        uart_slave_send_framed_response(CMD_ACK_NOTES_STATE, ack_data, 1);
+        break;
+    }
 
     case CMD_REQ_STATUS: {
         ESP_LOGI(TAG, "DISPATCH: REQ_STATUS — sending response");
@@ -215,6 +363,9 @@ static void uart_slave_rx_task(void *pvParameters)
     exp_len = 0;
 
     for (;;) {
+        /* Poll local button on every loop iteration */
+        local_btn_poll();
+
         uint8_t b;
         int n = uart_read_bytes(UART_PORT, &b, 1, pdMS_TO_TICKS(50));
         if (n != 1) continue;
@@ -305,6 +456,16 @@ esp_err_t uart_slave_c_init(void)
     /* TX floating (driven by UART), RX pulled UP to hold idle HIGH */
     gpio_set_pull_mode(PIN_UART_TX, GPIO_FLOATING);
     gpio_set_pull_mode(PIN_UART_RX, GPIO_PULLUP_ONLY);
+
+    /* Configure local button GPIO16 as input with pull-up (active-low) */
+    gpio_config_t btn_cfg = {
+        .intr_type    = GPIO_INTR_DISABLE,
+        .mode         = GPIO_MODE_INPUT,
+        .pin_bit_mask = (1ULL << PIN_BTN_C_HIGH),
+        .pull_up_en   = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+    };
+    gpio_config(&btn_cfg);
 
     /* Launch UART receive task */
     BaseType_t ret = xTaskCreate(uart_slave_rx_task, "uart_slave_rx",

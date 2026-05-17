@@ -75,15 +75,17 @@
 #endif
 
 /*
- * following modules will be available in version 1.2.0
+ * EPiano synthesis engine (replaces sampler + SF2 loading)
+ * Based on the ml_epiano_example approach — self-generated piano sound
  */
-#include <ml_sampler.h>
-#include <ml_soundfont.h>
-
-#include "fs/fs_access.h"
+#include <ml_epiano.h>
 
 /* Forward declarations for functions in other source files */
-void SoundFontSamplerCtrl(int i);
+
+/*
+ * ML_SynthBridge accessor — get the global ML_EPiano instance
+ */
+#include "main/ml_synth_bridge.h"
 
 /* Forward declarations for functions defined later in this file */
 void Core0TaskInit(void);
@@ -212,53 +214,17 @@ void setup(void) {
 	Serial.println();
 	delay(250);
 
-	Serial.printf("Loading data\n");
+	Serial.printf("EPiano Example (self-generated synthesis)\n");
 
-	Serial.printf("Sampler Example\n");
-
-	Sampler_Init(SAMPLE_RATE);
-
-#ifdef SAMPLER_STATIC_BUFFER_SAMPLE_CNT
-	static Q1_14 buffer[SAMPLER_STATIC_BUFFER_SAMPLE_CNT];
-	Sampler_UseStaticBuffer(buffer, SAMPLER_STATIC_BUFFER_SAMPLE_CNT);
-#endif
-
-#ifdef ESP32
-#ifndef BOARD_HAS_PSRAM
-#warning PSRAM required for this project to work
-#endif
-	if (ESP.getFreePsram() == 0) {
-
-		while (true) {
-			Serial.printf("PSRAM has no free Memory! Please ensure PSRAM is "
-						  "enabled and also available on your ESP32\n ");
-			delay(1000);
-		}
+	/*
+	 * Initialize the EPiano engine — no SF2/sampler loading required.
+	 * The engine generates electric piano tones algorithmically.
+	 */
+	{
+		ML_EPiano *ep = ml_synth_get_epiano();
+		(void)ep;  // instance already initialized in bridge
 	}
-
-	uint32_t storageBytes = ESP.getFreePsram();
-
-	Serial.printf("Try to allocate %" PRIu32 " bytes\n", storageBytes);
-
-	static uint8_t *storage = (uint8_t *)ps_calloc(storageBytes, 1);
-	if (storage == NULL) {
-		Serial.printf("Not able to allocate the complete PSRAM buffer!\nNow "
-					  "trying to reduce the allocation buffer size...\n");
-
-		/*
-		 * for some reason using a newer ESP32 board library you cannot allocate
-		 * the complete PSRAM memory this loop will decrease the buffer size and
-		 * repeat the allocation step again until it is successful
-		 */
-		while ((storage == NULL)) {
-			storageBytes -= 1;
-			storage = (uint8_t *)ps_calloc(storageBytes, 1);
-		}
-		Serial.printf("alloced %" PRIu32 " bytes\n", storageBytes);
-	}
-
-	Sampler_SetSampleBuffer(storage, storageBytes);
-#endif
+	Serial.printf("EPiano engine ready\n");
 
 	/*
 	 * Initialize Phase Effect
@@ -268,7 +234,7 @@ void setup(void) {
 	Phaser_Init(phaser_buffer, PHASER_BUFFER_SIZE);
 
 	/*
-	 * Setup two LFOs, second is shifted by 90�
+	 * Setup two LFOs, second is shifted by 90°
 	 */
 	lfo1.setPhase(0);
 	lfo2.setPhase(M_PI / 2.0f); /* like sine and cosine */
@@ -279,7 +245,6 @@ void setup(void) {
 	 * The buffer shall be static to ensure that
 	 * the memory will be exclusive available for the reverb module
 	 */
-	// static float revBuffer[REV_BUFF_SIZE];
 	static float *revBuffer = (float *)malloc(sizeof(float) * REV_BUFF_SIZE);
 	Reverb_Setup(revBuffer);
 #endif
@@ -300,48 +265,14 @@ void setup(void) {
 	DelayQ_Init2(delBuffer1, delBuffer2, MAX_DELAY_Q);
 #endif
 
-	/*
-	 * Here is the interesting part loading some samples
-	 */
-
-	Serial.printf("Loading data\n");
-
-#ifdef SAMPLER_DYNAMIC_BUFFER_SIZE
-	sample_buffer = (int16_t *)malloc(SAMPLER_DYNAMIC_BUFFER_SIZE);
-	if (sample_buffer == NULL) {
-		Serial.printf("Malloc failed for sample buffer");
-	}
-#endif
-
-	// Serial.printf("before FS setup\n");
-
-	FS_Setup();
-
-	 SoundFontSamplerCtrl(11);
-
-	Serial.printf("After FS setup\n");
-
-	/* ── Initialize I²C slave AFTER SoundFont loading ──
-	 * Must be done after SD card I/O completes; otherwise I²C ISR
-	 * interrupts collide with FATFS filesystem operations. */
+	/* ── Initialize UART slave ── */
 	if (uart_slave_c_init() != ESP_OK) {
 		Serial.printf("FATAL: uart_slave_c_init() failed\n");
 		while (1) { delay(1000); }
 	}
 	Serial.printf("UART slave initialized (baud %d)\n", 115200);
 
-	 Sampler_AllNotesOff();
-
 	Serial.printf("setup done!\n");
-	//
-	 Sampler_NoteOn(0, 69, 127);
-
-#ifdef MIDI_STREAM_PLAYER_ENABLED
-	MidiStreamPlayer_Init();
-	char midiFile[] = "/esp32_sampler_demo.mid";
-	// char midiFile[] = "/esp32_sampler_demo2.mid";
-	MidiStreamPlayer_PlayMidiFile_fromLittleFS(midiFile, 2);
-#endif
 
 #ifdef ESP32
 	Core0TaskInit();
@@ -500,7 +431,23 @@ void loop(void) {
 	mul(right, inputGain, right, SAMPLE_BUFFER_SIZE);
 #endif
 
-	Sampler_Process(left, right, SAMPLE_BUFFER_SIZE);
+	/*
+	 * EPiano audio rendering (replaces Sampler_Process)
+	 * The ML_EPiano engine generates electric piano tones algorithmically.
+	 */
+	{
+		ML_EPiano *ep = ml_synth_get_epiano();
+		float mono_f[SAMPLE_BUFFER_SIZE];
+		
+		/* Render mono output from epiano engine */
+		ep->Process(mono_f, SAMPLE_BUFFER_SIZE);
+		
+		/* Convert float to Q1_14 fixed-point format (LR identical = mono) */
+		for (int n = 0; n < SAMPLE_BUFFER_SIZE; n++) {
+			left[n].s16  = mono_f[n] * 16384.0f;
+			right[n].s16 = mono_f[n] * 16384.0f;
+		}
+	}
 
 #ifdef REVERB_ENABLED
 	float mono[SAMPLE_BUFFER_SIZE];
@@ -586,45 +533,18 @@ void loop(void) {
 }
 
 /*
- * MIDI callbacks
+ * MIDI callbacks (adapted for EPiano synthesis)
  */
 inline void AppBtn(uint8_t param, uint8_t value) {
-	if (value > 0) {
-
-		switch (param) {
-#ifdef BOARD_ESP32_AUDIO_KIT_AC101
-		case 0:
-			ac101_setSourceMic();
-			break;
-		case 1:
-			ac101_setSourceLine();
-			break;
-#endif
-#if 0
-        case 2:
-            hq_enabled = true;
-            break;
-        case 3:
-            hq_enabled = false;
-            break;
-#endif
-		case 7:
-			Sampler_DecSample();
-			break;
-		case 8:
-			Sampler_IncSample();
-			break;
-
-		default:
-			SoundFontSamplerCtrl(param + 9);
-		}
-	}
+	/* EPiano engine doesn't use sampler banks — buttons are ignored */
+	(void)param;
+	(void)value;
 }
 
 inline void AppBtnB(uint8_t param, uint8_t value) {
-	if (value > 0) {
-		SoundFontSamplerCtrl(param);
-	}
+	/* EPiano engine doesn't use sampler banks — buttons are ignored */
+	(void)param;
+	(void)value;
 }
 
 void AppSetInputGain(uint8_t unused __attribute__((unused)), uint8_t value) {

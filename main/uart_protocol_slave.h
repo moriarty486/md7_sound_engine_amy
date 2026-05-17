@@ -30,7 +30,9 @@
 #define CMD_LOOPER_CTL         0x38  /* + track(1) + action(1) */
 #define CMD_SET_DRUM_PATTERN   0x39  /* + pattern(1) */
 #define CMD_ALL_NOTES_OFF      0x3A  /* panic */
-#define CMD_ACK_KEYPRESS       0xFD  /* Board C → A: ack for note on/off, + note(1) */
+#define CMD_NOTES_STATE        0x3B  /* + count(1) + [note(1)+velocity(1)]*N — batch snapshot of all held notes */
+#define CMD_ACK_NOTES_STATE    0xFC  /* Board C → A: ack for CMD_NOTES_STATE batch */
+#define CMD_ACK_KEYPRESS       0xFD  /* Board C → A: ack for note on/off, + note(1) (legacy, deprecated) */
 #define CMD_PING               0xFF  /* connection check → PONG */
 #define CMD_PONG               0xFE  /* response to PING */
 
@@ -41,5 +43,10 @@
 #define PARAM_FX_TIME        0x03
 #define PARAM_FX_FEEDBACK    0x04
 #define PARAM_FX_RATE        0x05
-#define PARAM_FILTER_CUTOFF  0x06
-#define PARAM_FILTER_RES     0x07
+#define PARAM_FILTER_CUTOFF      0x06
+#define PARAM_FILTER_RES         0x07
+#define PARAM_QUICK_DAMP_VALUE   0x08
+#define PARAM_QUICK_DAMP_THRES   0x09
+#define PARAM_MODULATION_DEPTH   0x0A
+#define PARAM_SOUND_C1           0x0B
+#define PARAM_SOUND_C2           0x0C
