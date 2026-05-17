@@ -41,7 +41,7 @@
 #define PIN_UART_RX           39
 #define PIN_UART_TX           38
 #define UART_PORT             UART_NUM_2
-#define UART_BAUD_DEFAULT     115200
+#define UART_BAUD_DEFAULT     460800
 
 /* ── USB (MIDI + Digital Audio) ─────────────────── */
 #define PIN_USB_DM            19

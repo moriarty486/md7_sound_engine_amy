@@ -30,6 +30,7 @@
 #define CMD_LOOPER_CTL         0x38  /* + track(1) + action(1) */
 #define CMD_SET_DRUM_PATTERN   0x39  /* + pattern(1) */
 #define CMD_ALL_NOTES_OFF      0x3A  /* panic */
+#define CMD_ACK_KEYPRESS       0xFD  /* Board C → A: ack for note on/off, + note(1) */
 #define CMD_PING               0xFF  /* connection check → PONG */
 #define CMD_PONG               0xFE  /* response to PING */
 
