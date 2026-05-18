@@ -1,53 +1,94 @@
 /*
- * ml_synth_bridge.h — C-compatible bridge to the ML_EPiano engine (C++)
+ * ml_synth_bridge.h — C-compatible bridge to synthesis engines
  *
- * This header exposes a pure-C API that uart_slave_c.c can call.
- * The implementation (ml_synth_bridge.cpp) forwards calls to the
- * ML_EPiano instance (self-generated electric piano synthesis).
+ * Exposes a pure-C API that uart_slave_c.c can call.
+ * Routes audio rendering to one of two real engines:
+ *   - MultiSawSynth  (C-style) — Rich detuned saw for aggressive sounds
+ *   - ML_EPiano      (class)   — Rhodes physical model with extensive
+ *                                timbre shaping via curves/damping/modulation
  *
- * Based on the ml_epiano_example approach — no SF2/sampler loading required.
+ * All 22 sound effects (see uart_protocol_slave.h sound_fx_t enum) are
+ * selectable via ml_synth_set_sound_fx(), and convenience macros combine
+ * sound selection + note triggering in a single call.
  */
 #pragma once
 
 #include <stdint.h>
 #include <stdbool.h>
 
-/* Forward declare ML_EPiano for the accessor */
+/* Forward declare C++ classes */
 #ifdef __cplusplus
 class ML_EPiano;
 #else
 typedef struct ML_EPiano ML_EPiano;
 #endif
 
+/* Include sound effect IDs for macro definitions */
+#include "uart_protocol_slave.h"
+
+/* Engine type exposed for audio-loop dispatch */
+typedef enum {
+    ENGINE_MULTISAW = 0,
+    ENGINE_EPIANO   = 1,
+    ENGINE_COUNT
+} synth_engine_t;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /**
- * Trigger a Note-On event on the epiano engine.
+ * Initialize both synth engines with the default sound preset.
+ * Must be called once at boot, before any note events.
+ */
+void ml_synth_init(void);
+
+/**
+ * Trigger a Note-On event on the active engine.
  * @param note     MIDI note number (0-127)
  * @param velocity MIDI velocity (0-127)
  */
 void ml_synth_note_on(uint8_t note, uint8_t velocity);
 
 /**
- * Trigger a Note-Off event on the epiano engine.
+ * Trigger a Note-Off event on the active engine.
  * @param note     MIDI note number (0-127)
  * @param velocity Release velocity (may be 0)
  */
 void ml_synth_note_off(uint8_t note, uint8_t velocity);
 
 /**
- * Set an epiano parameter.
+ * Set a parameter on the active engine.
  * @param param_id  Parameter ID (see PARAM_* in uart_protocol_slave.h)
  * @param value     Parameter value
  */
 void ml_synth_set_param(uint8_t param_id, uint8_t value);
 
 /**
- * Immediately stop all sounding notes (panic).
+ * Immediately stop all sounding notes on all engines (panic).
  */
 void ml_synth_all_notes_off(void);
+
+/**
+ * Select a sound effect engine by ID (see sound_fx_t enum).
+ * Switches the active engine and loads the appropriate preset.
+ * @param fx_id  Sound effect ID (SOUND_FX_* enum values)
+ */
+void ml_synth_set_sound_fx(uint8_t fx_id);
+
+/**
+ * Return the currently active engine type.
+ * The audio processing loop uses this to dispatch rendering.
+ */
+synth_engine_t ml_synth_get_active_engine(void);
+
+/**
+ * Render one audio buffer through the active engine.
+ * @param left   Left-channel output buffer (float, SAMPLE_BUFFER_SIZE)
+ * @param right  Right-channel output buffer (float, SAMPLE_BUFFER_SIZE)
+ * @param len    Number of samples in each buffer
+ */
+void ml_synth_process(float *left, float *right, int len);
 
 /**
  * Return an estimated CPU load percentage (0-100).
@@ -61,10 +102,60 @@ uint8_t ml_synth_get_cpu_load_pct(void);
 bool ml_synth_get_underrun(void);
 
 /**
- * Return a pointer to the global ML_EPiano instance.
- * Used by the audio processing loop to render audio.
+ * Accessor: return a pointer to the global ML_EPiano instance.
+ * Kept for backward-compatibility with existing audio-loop code.
  */
 ML_EPiano *ml_synth_get_epiano(void);
+
+/* ═══════════════════════════════════════════════════════════════
+ *  Convenience macros: combine sound-fx selection + note_on in one line
+ *
+ *  Usage example:
+ *    ML_NOTE_SAW(60, 100);        // play middle C with Saw wave at full velocity
+ *    ML_NOTE_FM_BELL(72, 80);     // play C6 with Bell timbre
+ *    ML_NOTE_PIANO(48, 64);       // play C4 with Piano
+ *
+ *  Each macro calls both:
+ *    1. ml_synth_set_sound_fx() — switch to the given sound engine
+ *    2. ml_synth_note_on()      — fire the note
+ *
+ *  NOTE: Changing sound engines silences all currently-sounding notes
+ *        on the old engine.  For polyphonic multi-timbral use, call
+ *        ml_synth_set_sound_fx() once before a phrase and then use
+ *        plain ml_synth_note_on/off for each note.
+ * ═══════════════════════════════════════════════════════════════ */
+
+/* ── Analog: MultiSawSynth oscillator-based ────────── */
+#define ML_NOTE_SAW(note, vel)      do { ml_synth_set_sound_fx(SOUND_FX_ANALOG_SAW);      ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_SINE(note, vel)     do { ml_synth_set_sound_fx(SOUND_FX_ANALOG_SINE);     ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_TRIANGLE(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_ANALOG_TRIANGLE); ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_SQUARE(note, vel)   do { ml_synth_set_sound_fx(SOUND_FX_ANALOG_SQUARE);   ml_synth_note_on((note), (vel)); } while(0)
+
+/* ── FM: ML_EPiano with FM-like curves ─────────────── */
+#define ML_NOTE_FM_EPIANO(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_FM_EPIANO); ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_FM_BELL(note, vel)   do { ml_synth_set_sound_fx(SOUND_FX_FM_BELL);   ml_synth_note_on((note), (vel)); } while(0)
+
+/* ── Sample / Hybrid: ML_EPiano timbre shaping ─────── */
+#define ML_NOTE_PIANO(note, vel)      do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_PIANO);      ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_STRINGS(note, vel)    do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_STRINGS);    ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_FLUTE(note, vel)      do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_FLUTE);      ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_BRASS(note, vel)      do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_BRASS);      ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_CLARINET(note, vel)   do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_CLARINET);   ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_WURLI(note, vel)      do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_WURLI);      ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_VOX_AHH(note, vel)    do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_VOX_AHH);    ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_VIBRAPHONE(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_VIBRAPHONE); ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_ACOUSTIC(note, vel)   do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_ACOUSTIC);   ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_HARP(note, vel)       do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_HARP);       ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_HUMMING(note, vel)    do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_HUMMING);    ml_synth_note_on((note), (vel)); } while(0)
+
+/* ── MultiSawSynth: aggressive / percussive ────────── */
+#define ML_NOTE_ROBBO(note, vel)      do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_ROBBO);   ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_SHUTTER(note, vel)    do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_SHUTTER); ml_synth_note_on((note), (vel)); } while(0)
+
+/* ── Hybrid: structured layers ────────────────────── */
+#define ML_NOTE_JUNO_POLY(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_HYBRID_JUNO_POLY); ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_OCEAN_PAD(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_HYBRID_OCEAN_PAD); ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_SAWSQUARE(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_HYBRID_SAWSQUARE); ml_synth_note_on((note), (vel)); } while(0)
 
 #ifdef __cplusplus
 }

@@ -284,6 +284,13 @@ static void handle_command(const uint8_t *buf, int len)
         s_active_count = 0;
         break;
 
+    case CMD_SET_SOUND_FX:
+        if (len >= 2) {
+            ESP_LOGI(TAG, "DISPATCH: SET_SOUND_FX  id=%d", buf[1]);
+            ml_synth_set_sound_fx(buf[1]);
+        }
+        break;
+
     case CMD_NOTES_STATE: {
         /* Payload: chunk_count(1) + [note(1)+velocity(1)]*chunk_count
          * Board A may split into multiple chunks if >63 notes.
@@ -475,6 +482,9 @@ esp_err_t uart_slave_c_init(void)
         uart_driver_delete(UART_PORT);
         return ESP_ERR_NO_MEM;
     }
+
+    /* Hardcoded: initialise synth engine with default sound effect preset */
+    ml_synth_init();
 
     s_initialised = true;
 

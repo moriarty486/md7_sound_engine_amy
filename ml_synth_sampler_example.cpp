@@ -75,17 +75,15 @@
 #endif
 
 /*
- * EPiano synthesis engine (replaces sampler + SF2 loading)
- * Based on the ml_epiano_example approach — self-generated piano sound
- */
-#include <ml_epiano.h>
-
-/* Forward declarations for functions in other source files */
-
-/*
- * ML_SynthBridge accessor — get the global ML_EPiano instance
+ * Multi-engine synthesis bridge (replaces sampler + SF2 loading)
+ * Now routes to three real synthesis engines:
+ *   - MultiSawSynth  (analog: Saw/Sine/Triangle/Square, Juno, Robbo, SawSquare)
+ *   - FmSynth        (4-op FM: E.Piano, Bell, Ocean Pad)
+ *   - ML_EPiano      (Rhodes physical model for all sample/hybrid presets)
  */
 #include "main/ml_synth_bridge.h"
+
+/* Forward declarations for functions in other source files */
 
 /* Forward declarations for functions defined later in this file */
 void Core0TaskInit(void);
@@ -214,17 +212,14 @@ void setup(void) {
 	Serial.println();
 	delay(250);
 
-	Serial.printf("EPiano Example (self-generated synthesis)\n");
+	Serial.printf("Multi-Engine Synth Example\n");
 
 	/*
-	 * Initialize the EPiano engine — no SF2/sampler loading required.
-	 * The engine generates electric piano tones algorithmically.
+	 * Initialize all three synthesis engines via the bridge.
+	 * This loads the default preset (Analog Square).
 	 */
-	{
-		ML_EPiano *ep = ml_synth_get_epiano();
-		(void)ep;  // instance already initialized in bridge
-	}
-	Serial.printf("EPiano engine ready\n");
+	ml_synth_init();
+	Serial.printf("Multi-engine synth ready\n");
 
 	/*
 	 * Initialize Phase Effect
@@ -432,20 +427,18 @@ void loop(void) {
 #endif
 
 	/*
-	 * EPiano audio rendering (replaces Sampler_Process)
-	 * The ML_EPiano engine generates electric piano tones algorithmically.
+	 * Multi-engine audio rendering (dispatched by active sound effect)
+	 * ML_EPiano / MultiSawSynth / FmSynth — all routed through the bridge.
 	 */
 	{
-		ML_EPiano *ep = ml_synth_get_epiano();
-		float mono_f[SAMPLE_BUFFER_SIZE];
-		
-		/* Render mono output from epiano engine */
-		ep->Process(mono_f, SAMPLE_BUFFER_SIZE);
-		
-		/* Convert float to Q1_14 fixed-point format (LR identical = mono) */
+		float left_f[SAMPLE_BUFFER_SIZE], right_f[SAMPLE_BUFFER_SIZE];
+
+		ml_synth_process(left_f, right_f, SAMPLE_BUFFER_SIZE);
+
+		/* Convert float to Q1_14 fixed-point format */
 		for (int n = 0; n < SAMPLE_BUFFER_SIZE; n++) {
-			left[n].s16  = mono_f[n] * 16384.0f;
-			right[n].s16 = mono_f[n] * 16384.0f;
+			left[n].s16  = left_f[n]  * 16384.0f;
+			right[n].s16 = right_f[n] * 16384.0f;
 		}
 	}
 

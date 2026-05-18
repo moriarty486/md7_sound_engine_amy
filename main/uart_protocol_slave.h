@@ -31,6 +31,7 @@
 #define CMD_SET_DRUM_PATTERN   0x39  /* + pattern(1) */
 #define CMD_ALL_NOTES_OFF      0x3A  /* panic */
 #define CMD_NOTES_STATE        0x3B  /* + count(1) + [note(1)+velocity(1)]*N — batch snapshot of all held notes */
+#define CMD_SET_SOUND_FX       0x3C  /* + sound_fx_id(1) — select sound effect engine */
 #define CMD_ACK_NOTES_STATE    0xFC  /* Board C → A: ack for CMD_NOTES_STATE batch */
 #define CMD_ACK_KEYPRESS       0xFD  /* Board C → A: ack for note on/off, + note(1) (legacy, deprecated) */
 #define CMD_PING               0xFF  /* connection check → PONG */
@@ -50,3 +51,33 @@
 #define PARAM_MODULATION_DEPTH   0x0A
 #define PARAM_SOUND_C1           0x0B
 #define PARAM_SOUND_C2           0x0C
+
+/* ── Sound Effect IDs (for CMD_SET_SOUND_FX) ─────── */
+typedef enum {
+    /* Analog — oscillator-based */
+    SOUND_FX_ANALOG_SAW        = 0,
+    SOUND_FX_ANALOG_SINE       = 1,
+    SOUND_FX_ANALOG_TRIANGLE   = 2,
+    SOUND_FX_ANALOG_SQUARE     = 3,
+    /* FM — 4-op FM synthesis */
+    SOUND_FX_FM_EPIANO         = 4,
+    SOUND_FX_FM_BELL           = 5,
+    /* Sample — wavetable / epiano approximations */
+    SOUND_FX_SAMPLE_PIANO      = 6,
+    SOUND_FX_SAMPLE_STRINGS    = 7,
+    SOUND_FX_HYBRID_JUNO_POLY  = 8,
+    SOUND_FX_SAMPLE_FLUTE      = 9,
+    SOUND_FX_SAMPLE_BRASS      = 10,
+    SOUND_FX_HYBRID_OCEAN_PAD  = 11,
+    SOUND_FX_SAMPLE_CLARINET   = 12,
+    SOUND_FX_SAMPLE_WURLI      = 13,
+    SOUND_FX_SAMPLE_VOX_AHH    = 14,
+    SOUND_FX_SAMPLE_VIBRAPHONE = 15,
+    SOUND_FX_SAMPLE_ACOUSTIC   = 16,
+    SOUND_FX_SAMPLE_HARP       = 17,
+    SOUND_FX_SAMPLE_HUMMING    = 18,
+    SOUND_FX_SAMPLE_ROBBO      = 19,
+    SOUND_FX_SAMPLE_SHUTTER    = 20,
+    SOUND_FX_HYBRID_SAWSQUARE  = 21,
+    SOUND_FX_COUNT
+} sound_fx_t;
