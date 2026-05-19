@@ -452,6 +452,12 @@ static void multisaw_process_to_float(float *left, float *right, int len)
 
     if (len <= 0 || len > 256) return;
 
+    /* Zero buffers before processing — MultiSawSynth_Process *adds* to
+     * the buffer (accumulate style), so uninitialised stack data would
+     * introduce noise / DC offset. */
+    memset(buf_l, 0, (size_t)len * sizeof(Q1_14));
+    memset(buf_r, 0, (size_t)len * sizeof(Q1_14));
+
     MultiSawSynth_Process(buf_l, buf_r, len);
 
     /* Q1_14 → float: divide by 16384.0 (2^14) */
