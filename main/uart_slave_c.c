@@ -165,76 +165,13 @@ static void print_rx_hex_dump(const uint8_t *buf, size_t len)
     }
 }
 
-/* ── Active-notes tracking (for CMD_NOTES_STATE diffing) ──── */
-#define MAX_ACTIVE_NOTES_TABLE 32
-static uint8_t s_active_notes[MAX_ACTIVE_NOTES_TABLE];
-static uint8_t s_active_count = 0;
+/* ── Key-bitmask diffing state (for CMD_KEYPRESS_BITS) ────── */
+static uint16_t s_prev_key_mask = 0;
 
-static void apply_notes_diff(const uint8_t *incoming_notes,
-                             const uint8_t *incoming_velocities,
-                             uint8_t incoming_count)
-{
-    /* --- Build a lookup table of the incoming set for fast membership check --- */
-    bool in_new[128] = { false };
-    uint8_t new_vel[128];
-    for (uint8_t i = 0; i < incoming_count; i++) {
-        uint8_t n = incoming_notes[i];
-        in_new[n] = true;
-        new_vel[n] = incoming_velocities[i];
-    }
-
-    /* --- Identify notes to release (were active, not in new set) --- */
-    uint8_t off_notes[MAX_ACTIVE_NOTES_TABLE];
-    uint8_t off_count = 0;
-    for (uint8_t i = 0; i < s_active_count; i++) {
-        uint8_t note = s_active_notes[i];
-        if (!in_new[note]) {
-            off_notes[off_count++] = note;
-        }
-    }
-
-    /* --- Identify new notes to fire (in new set, were NOT active) --- */
-    uint8_t on_notes[MAX_ACTIVE_NOTES_TABLE];
-    uint8_t on_vels[MAX_ACTIVE_NOTES_TABLE];
-    uint8_t on_count = 0;
-    for (uint8_t i = 0; i < incoming_count; i++) {
-        uint8_t note = incoming_notes[i];
-        if (!in_new[note]) continue;  /* safety */
-
-        bool was_active = false;
-        for (uint8_t j = 0; j < s_active_count; j++) {
-            if (s_active_notes[j] == note) {
-                was_active = true;
-                break;
-            }
-        }
-
-        if (!was_active) {
-            on_notes[on_count] = note;
-            on_vels[on_count] = new_vel[note];
-            on_count++;
-        }
-    }
-
-    /* --- Log the batch diff once --- */
-    if (off_count > 0 || on_count > 0) {
-        ESP_LOGI(TAG, "DIFF:  OFF=%d  ON=%d", off_count, on_count);
-    }
-
-    /* --- Fire all note_offs in a tight loop (no I/O between calls) --- */
-    for (uint8_t i = 0; i < off_count; i++) {
-        ml_synth_note_off(off_notes[i], 0);
-    }
-
-    /* --- Fire all note_ons in a tight loop — simultaneous multi-key trig --- */
-    for (uint8_t i = 0; i < on_count; i++) {
-        ml_synth_note_on(on_notes[i], on_vels[i]);
-    }
-
-    /* --- Replace active-notes table with the new set --- */
-    memcpy(s_active_notes, incoming_notes, incoming_count);
-    s_active_count = incoming_count;
-}
+/* MIDI note map for 12 piano keys (C4–B4) — must mirror piano_keyboard.c */
+static const uint8_t s_key_note_map[12] = {
+    60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71
+};
 
 /* ── Command dispatch ─────────────────────────────────────── */
 
@@ -280,8 +217,6 @@ static void handle_command(const uint8_t *buf, int len)
     case CMD_ALL_NOTES_OFF:
         ESP_LOGI(TAG, "DISPATCH: ALL_NOTES_OFF");
         ml_synth_all_notes_off();
-        /* Clear active-notes table so diff is correct on next state snapshot */
-        s_active_count = 0;
         break;
 
     case CMD_SET_SOUND_FX:
@@ -291,48 +226,28 @@ static void handle_command(const uint8_t *buf, int len)
         }
         break;
 
-    case CMD_NOTES_STATE: {
-        /* Payload: chunk_count(1) + [note(1)+velocity(1)]*chunk_count
-         * Board A may split into multiple chunks if >63 notes.
-         * Each chunk is processed via apply_notes_diff() which accumulates
-         * the full set across chunks, then fires the diff at the end. */
+    case CMD_KEYPRESS_BITS:
+        if (len >= 3) {
+            uint16_t mask = (uint16_t)buf[1] | ((uint16_t)buf[2] << 8);
+            uint16_t changed = mask ^ s_prev_key_mask;
 
-        if (len < 2) {
-            ESP_LOGW(TAG, "NOTES_STATE too short: len=%d", len);
-            break;
+            if (changed != 0) {
+                for (int i = 0; i < 12; i++) {
+                    uint16_t bit = (1U << i);
+                    if (changed & bit) {
+                        if (mask & bit) {
+                            /* Key pressed */
+                            ml_synth_note_on(s_key_note_map[i], 100);
+                        } else {
+                            /* Key released */
+                            ml_synth_note_off(s_key_note_map[i], 0);
+                        }
+                    }
+                }
+                s_prev_key_mask = mask;
+            }
         }
-
-        uint8_t chunk_count = buf[1];
-        ESP_LOGI(TAG, "DISPATCH: NOTES_STATE  chunk_count=%d  (total data=%d bytes)",
-                 chunk_count, len);
-
-        /* Decode [note+velocity] pairs from this chunk */
-        uint8_t chunk_notes[UART_FRAME_MAX_DATA / 2];
-        uint8_t chunk_vels[UART_FRAME_MAX_DATA / 2];
-        uint8_t decoded = 0;
-
-        int idx = 2;  /* skip cmd + chunk_count */
-        while (idx + 1 < len && decoded < chunk_count) {
-            chunk_notes[decoded] = buf[idx];
-            chunk_vels[decoded] = buf[idx + 1];
-            decoded++;
-            idx += 2;
-        }
-
-        if (decoded != chunk_count) {
-            ESP_LOGW(TAG, "NOTES_STATE chunk count mismatch: expected %d, decoded %d",
-                     chunk_count, decoded);
-        }
-
-        /* Apply diff immediately — fire note_off for released notes,
-         * note_on for new notes, all within the same RX handler call. */
-        apply_notes_diff(chunk_notes, chunk_vels, decoded);
-
-        /* Send ACK: echo back the chunk count so Board A knows it arrived */
-        uint8_t ack_data[1] = { chunk_count };
-        uart_slave_send_framed_response(CMD_ACK_NOTES_STATE, ack_data, 1);
         break;
-    }
 
     case CMD_REQ_STATUS: {
         ESP_LOGI(TAG, "DISPATCH: REQ_STATUS — sending response");
@@ -405,10 +320,10 @@ static void uart_slave_rx_task(void *pvParameters)
 
                 /* Print received hex dump (skip PING to avoid log spam) */
                 if (cmd != CMD_PING) {
-                    ESP_LOGI(TAG, "──────────────────────────────────────────");
+                    /*ESP_LOGI(TAG, "──────────────────────────────────────────");
                     print_rx_hex_dump(buf, data_idx);
-                    ESP_LOGI(TAG, "Frame OK: cmd=0x%02X  data_bytes=%d",
-                             cmd, data_idx);
+                    ESP_LOGI(TAG, "Frame OK?: cmd=0x%02X  data_bytes=%d",
+                             cmd, data_idx);*/
                 }
                 handle_command(buf, data_idx);
             } else {

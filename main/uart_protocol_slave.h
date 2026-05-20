@@ -30,9 +30,8 @@
 #define CMD_LOOPER_CTL         0x38  /* + track(1) + action(1) */
 #define CMD_SET_DRUM_PATTERN   0x39  /* + pattern(1) */
 #define CMD_ALL_NOTES_OFF      0x3A  /* panic */
-#define CMD_NOTES_STATE        0x3B  /* + count(1) + [note(1)+velocity(1)]*N — batch snapshot of all held notes */
 #define CMD_SET_SOUND_FX       0x3C  /* + sound_fx_id(1) — select sound effect engine */
-#define CMD_ACK_NOTES_STATE    0xFC  /* Board C → A: ack for CMD_NOTES_STATE batch */
+#define CMD_KEYPRESS_BITS      0x3D  /* + mask_lo(1) + mask_hi(1) — 12-bit keypress bitmask for low‑latency scan‑rate updates */
 #define CMD_ACK_KEYPRESS       0xFD  /* Board C → A: ack for note on/off, + note(1) (legacy, deprecated) */
 #define CMD_PING               0xFF  /* connection check → PONG */
 #define CMD_PONG               0xFE  /* response to PING */
