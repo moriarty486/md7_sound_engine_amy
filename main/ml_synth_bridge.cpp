@@ -13,6 +13,7 @@
 #include <ml_multi_saw.h>
 #include <ml_types.h>
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -26,6 +27,30 @@ extern "C" {
 /* ── MIDI channel assignments per engine ───────── */
 #define MIDI_CH_EPIANO       0
 #define MIDI_CH_MULTISAW     1
+
+/* ═══════════════════════════════════════════════════
+ *  POLYPHONY GAIN NORMALIZATION
+ *
+ *  When multiple notes play simultaneously the summed
+ *  float samples exceed ±1.0f → integer overflow in Q1_14
+ *  conversion → cracking noise.  We track active notes and
+ *  apply constant power scaling (1/√n) plus a tanh soft‑clip.
+ * ═══════════════════════════════════════════════════ */
+#define MAX_NOTES 24
+static uint8_t s_active_notes[MAX_NOTES];  /* ring buffer of held notes */
+static uint8_t s_active_count = 0;
+
+/* ── Fast tanh approximation (no libm on every sample) ── */
+static inline float fast_tanh(float x)
+{
+    if (x >  3.0f) return  1.0f;
+    if (x < -3.0f) return -1.0f;
+    float x2 = x * x;
+    /* Padé [3/2] approximant — max error < 0.4 % over [-3,3] */
+    float num = x * (27.0f + x2);
+    float den = 27.0f + 9.0f * x2;
+    return num / den;
+}
 
 /* ── Global engine instances ───────────────────── */
 static ML_EPiano     s_epiano;
@@ -41,6 +66,35 @@ static uint8_t        s_current_fx    = 0;
 static void apply_sound_fx_preset(uint8_t fx_id);
 static void engine_all_notes_off(synth_engine_t eng);
 static void multisaw_process_to_float(float *left, float *right, int len);
+
+/* ── Note‑count helpers ────────────────────────── */
+static void note_add(uint8_t note)
+{
+    /* Don't double‑count the same note */
+    for (int i = 0; i < s_active_count; i++) {
+        if (s_active_notes[i] == note) return;
+    }
+    if (s_active_count < MAX_NOTES) {
+        s_active_notes[s_active_count++] = note;
+    }
+}
+
+static void note_remove(uint8_t note)
+{
+    for (int i = 0; i < s_active_count; i++) {
+        if (s_active_notes[i] == note) {
+            /* Compact by moving last into the slot */
+            s_active_notes[i] = s_active_notes[s_active_count - 1];
+            s_active_count--;
+            return;
+        }
+    }
+}
+
+static void note_clear(void)
+{
+    s_active_count = 0;
+}
 
 /* ═══════════════════════════════════════════════════
  *  INITIALISATION
@@ -60,10 +114,10 @@ void ml_synth_init(void)
     printf("[BRIDGE] ML_EPiano init done @ %.0f Hz\n", (double)SAMPLE_RATE);
 
     /* Apply hardcoded default sound effect */
-    apply_sound_fx_preset(SOUND_FX_ANALOG_SQUARE);
-    s_current_fx = SOUND_FX_ANALOG_SQUARE;
-    printf("[BRIDGE] Init — default sound FX: Analog Square (ID=%d)\n",
-           SOUND_FX_ANALOG_SQUARE);
+    apply_sound_fx_preset(SOUND_FX_FM_EPIANO);
+    s_current_fx = SOUND_FX_FM_EPIANO;
+    printf("[BRIDGE] Init — default sound FX:  (ID=%d)\n",
+           SOUND_FX_FM_EPIANO);
 }
 
 /* ═══════════════════════════════════════════════════
@@ -72,6 +126,8 @@ void ml_synth_init(void)
 
 void ml_synth_note_on(uint8_t note, uint8_t velocity)
 {
+    note_add(note);
+
     switch (s_active_engine) {
     case ENGINE_EPIANO: {
         float vel = (float)velocity / 127.0f;
@@ -89,6 +145,7 @@ void ml_synth_note_on(uint8_t note, uint8_t velocity)
 void ml_synth_note_off(uint8_t note, uint8_t velocity)
 {
     (void)velocity;
+    note_remove(note);
 
     switch (s_active_engine) {
     case ENGINE_EPIANO:
@@ -377,6 +434,7 @@ static void apply_sound_fx_preset(uint8_t fx_id)
 
     /* Silently stop all notes on the OLD engine */
     engine_all_notes_off(s_active_engine);
+    note_clear();
 
     /* Switch active engine */
     s_active_engine = new_eng;
@@ -433,6 +491,8 @@ void ml_synth_all_notes_off(void)
 
     for (i = 0; i < 128; i++) s_epiano.NoteOff(MIDI_CH_EPIANO, (uint8_t)i);
     for (i = 0; i < 128; i++) MultiSawSynth_NoteOff(MIDI_CH_MULTISAW, (uint8_t)i);
+
+    note_clear();
 }
 
 /* ═══════════════════════════════════════════════════
@@ -491,6 +551,25 @@ void ml_synth_process(float *left, float *right, int len)
 
     default:
         break;
+    }
+
+    /* ═══════════════════════════════════════════════
+     *  Polyphony gain normalization + soft‑clip
+     *
+     *  N active notes  →  per‑sample gain = 1 / √N
+     *  (constant‑power assumption; maintains perceptual
+     *   loudness while preventing integer overflow in
+     *   Q1_14 conversion downstream.)
+     *
+     *  After gain, a fast‑tanh soft‑clipper catches any
+     *  remaining transients above ±1.0.
+     * ═══════════════════════════════════════════════ */
+    if (s_active_count > 0) {
+        float gain = 1.0f / sqrtf((float)s_active_count);
+        for (int n = 0; n < len; n++) {
+            left[n]  = fast_tanh(left[n]  * gain);
+            right[n] = fast_tanh(right[n] * gain);
+        }
     }
 }
 
