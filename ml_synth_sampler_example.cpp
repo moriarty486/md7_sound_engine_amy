@@ -117,20 +117,44 @@ ML_PitchShifter pitchShifter(SAMPLE_RATE);
 
 const char shortName[] = "ML_Sampler";
 
-/* ─── PA (Power Amplifier) & 5V Enable Pins ──────────────────────────── */
-#define PA_ENABLE_PIN 42
-// #define PA_5V_ENABLE_PIN 41
+/* ─── PA (Power Amplifier) & Headphone Detect ───────────────────────── */
+#define PA_ENABLE_PIN 42    /* IO42 — amp enable, logic HIGH = amp on   */
+#define HP_DETECT_PIN 41    /* IO41 — headphone detect, LOW = inserted  */
 
 /**
- * @brief Enable the power amplifier and 5V supply
- *        Verified sequence from esp32_s3_test_es8388_fuck_me project
+ * @brief Read headphone detect pin and update amp enable accordingly.
+ *
+ * IO41 (HP_DETECT_PIN) is pulled HIGH externally when no headphone is
+ * plugged in.  When a headphone jack is inserted, the pin is pulled LOW.
+ *
+ * Behaviour:
+ *   HP_DETECT HIGH (no headphones) → PA_ENABLE HIGH (amp on, speakers)
+ *   HP_DETECT LOW  (headphones in)  → PA_ENABLE LOW  (amp off, mute)
+ *
+ * Called once during setup and periodically from loop() for hot-plug.
+ */
+static void pa_update_from_hp_detect(void) {
+	int hp_state = digitalRead(HP_DETECT_PIN);
+	if (hp_state == LOW) {
+		digitalWrite(PA_ENABLE_PIN, LOW);
+	} else {
+		digitalWrite(PA_ENABLE_PIN, HIGH);
+	}
+}
+
+/**
+ * @brief Initialise PA enable and headphone detect pins.
+ *        Verified sequence from esp32_s3_test_es8388_fuck_me project.
  */
 void pa_enable(void) {
 	pinMode(PA_ENABLE_PIN, OUTPUT);
-	// pinMode(PA_5V_ENABLE_PIN, OUTPUT);
-	digitalWrite(PA_ENABLE_PIN, HIGH);
-	// digitalWrite(PA_5V_ENABLE_PIN, HIGH);
-	Serial.printf("PA enabled (GPIO%d HIGH) \n", PA_ENABLE_PIN);
+	pinMode(HP_DETECT_PIN, INPUT_PULLUP);
+
+	pa_update_from_hp_detect();
+
+	Serial.printf("PA enabled, HP_DET GPIO%d = %d, PA GPIO%d = %d\n",
+	              HP_DETECT_PIN, digitalRead(HP_DETECT_PIN),
+	              PA_ENABLE_PIN, digitalRead(PA_ENABLE_PIN));
 }
 
 #ifdef SAMPLER_DYNAMIC_BUFFER_SIZE
@@ -358,6 +382,9 @@ void Core0Task(void *parameter) {
 		In case of an overload the function will not called so often
   */
 void loop_1Hz(void) {
+	/* Update amp-enable based on headphone detect state (hot-plug) */
+	pa_update_from_hp_detect();
+
 #ifdef BLINK_LED_PIN
 	// Blink_Process();
 #endif
