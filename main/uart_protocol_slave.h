@@ -53,30 +53,45 @@
 
 /* ── Sound Effect IDs (for CMD_SET_SOUND_FX) ─────── */
 typedef enum {
-    /* Analog — oscillator-based */
+    /* ── Engine: MultiSawSynth (detuned oscillator stack) ── */
     SOUND_FX_ANALOG_SAW        = 0,
     SOUND_FX_ANALOG_SINE       = 1,
     SOUND_FX_ANALOG_TRIANGLE   = 2,
     SOUND_FX_ANALOG_SQUARE     = 3,
-    /* FM — 4-op FM synthesis */
+    /* ── Engine: FmSynth (4-op YM2612-style FM) ── */
     SOUND_FX_FM_EPIANO         = 4,
     SOUND_FX_FM_BELL           = 5,
-    /* Sample — wavetable / epiano approximations */
+    /* ── Engine: ML_EPiano (physical-model timbres) ── */
     SOUND_FX_SAMPLE_PIANO      = 6,
     SOUND_FX_SAMPLE_STRINGS    = 7,
+    /* ── Engine: MultiSawSynth (hybrid patches) ── */
     SOUND_FX_HYBRID_JUNO_POLY  = 8,
+    /* ── Engine: ML_EPiano (physical-model) ── */
     SOUND_FX_SAMPLE_FLUTE      = 9,
+    /* ── Engine: EasySynth (wavetable / polyphonic) ── */
     SOUND_FX_SAMPLE_BRASS      = 10,
+    /* ── Engine: ML_EPiano ── */
     SOUND_FX_HYBRID_OCEAN_PAD  = 11,
+    /* ── Engine: EasySynth ── */
     SOUND_FX_SAMPLE_CLARINET   = 12,
+    /* ── Engine: ML_EPiano ── */
     SOUND_FX_SAMPLE_WURLI      = 13,
     SOUND_FX_SAMPLE_VOX_AHH    = 14,
+    /* ── Engine: EasySynth ── */
     SOUND_FX_SAMPLE_VIBRAPHONE = 15,
+    /* ── Engine: ML_EPiano ── */
     SOUND_FX_SAMPLE_ACOUSTIC   = 16,
+    /* ── Engine: EasySynth ── */
     SOUND_FX_SAMPLE_HARP       = 17,
+    /* ── Engine: ML_EPiano ── */
     SOUND_FX_SAMPLE_HUMMING    = 18,
+    /* ── Engine: MultiSawSynth (aggressive / percussive) ── */
     SOUND_FX_SAMPLE_ROBBO      = 19,
     SOUND_FX_SAMPLE_SHUTTER    = 20,
     SOUND_FX_HYBRID_SAWSQUARE  = 21,
+    /* ── Engine: Organ (tonewheel drawbar engine) ── */
+    SOUND_FX_ORGAN_JAZZ         = 22,
+    SOUND_FX_ORGAN_FULL         = 23,
+    SOUND_FX_ORGAN_SOFT         = 24,
     SOUND_FX_COUNT
 } sound_fx_t;

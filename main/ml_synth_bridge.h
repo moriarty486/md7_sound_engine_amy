@@ -2,10 +2,13 @@
  * ml_synth_bridge.h — C-compatible bridge to synthesis engines
  *
  * Exposes a pure-C API that uart_slave_c.c can call.
- * Routes audio rendering to one of two real engines:
+ * Routes audio rendering to one of five engines:
  *   - MultiSawSynth  (C-style) — Rich detuned saw for aggressive sounds
  *   - ML_EPiano      (class)   — Rhodes physical model with extensive
  *                                timbre shaping via curves/damping/modulation
+ *   - EasySynth      (custom)  — Polyphonic wavetable synth
+ *   - Organ          (C-style) — Tonewheel organ with drawbar control
+ *   - FmSynth        (C-style) — 4-operator YM2612-style FM synthesis
  *
  * All 22 sound effects (see uart_protocol_slave.h sound_fx_t enum) are
  * selectable via ml_synth_set_sound_fx(), and convenience macros combine
@@ -28,8 +31,11 @@ typedef struct ML_EPiano ML_EPiano;
 
 /* Engine type exposed for audio-loop dispatch */
 typedef enum {
-    ENGINE_MULTISAW = 0,
-    ENGINE_EPIANO   = 1,
+    ENGINE_MULTISAW  = 0,
+    ENGINE_EPIANO    = 1,
+    ENGINE_EASYSYNTH = 2,
+    ENGINE_ORGAN     = 3,
+    ENGINE_FMSYNTH   = 4,
     ENGINE_COUNT
 } synth_engine_t;
 
@@ -75,6 +81,14 @@ void ml_synth_all_notes_off(void);
  * @param fx_id  Sound effect ID (SOUND_FX_* enum values)
  */
 void ml_synth_set_sound_fx(uint8_t fx_id);
+
+/**
+ * Set a parameter on the active engine (generic slider 0-127 range).
+ * Only valid for ENGINE_EASYSYNTH; mapped to EasySynth_SetParam internals.
+ * @param slider  Slider index (0-5 correspond to engine params)
+ * @param value   Value 0-127
+ */
+void ml_synth_set_engine_param(uint8_t slider, uint8_t value);
 
 /**
  * Return the currently active engine type.
@@ -135,6 +149,7 @@ ML_EPiano *ml_synth_get_epiano(void);
 #define ML_NOTE_FM_EPIANO(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_FM_EPIANO); ml_synth_note_on((note), (vel)); } while(0)
 #define ML_NOTE_FM_BELL(note, vel)   do { ml_synth_set_sound_fx(SOUND_FX_FM_BELL);   ml_synth_note_on((note), (vel)); } while(0)
 
+
 /* ── Sample / Hybrid: ML_EPiano timbre shaping ─────── */
 #define ML_NOTE_PIANO(note, vel)      do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_PIANO);      ml_synth_note_on((note), (vel)); } while(0)
 #define ML_NOTE_STRINGS(note, vel)    do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_STRINGS);    ml_synth_note_on((note), (vel)); } while(0)
@@ -156,6 +171,11 @@ ML_EPiano *ml_synth_get_epiano(void);
 #define ML_NOTE_JUNO_POLY(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_HYBRID_JUNO_POLY); ml_synth_note_on((note), (vel)); } while(0)
 #define ML_NOTE_OCEAN_PAD(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_HYBRID_OCEAN_PAD); ml_synth_note_on((note), (vel)); } while(0)
 #define ML_NOTE_SAWSQUARE(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_HYBRID_SAWSQUARE); ml_synth_note_on((note), (vel)); } while(0)
+
+/* ── Organ: tonewheel drawbar engine ───────────── */
+#define ML_NOTE_ORGAN_JAZZ(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_ORGAN_JAZZ); ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_ORGAN_FULL(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_ORGAN_FULL); ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_ORGAN_SOFT(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_ORGAN_SOFT); ml_synth_note_on((note), (vel)); } while(0)
 
 #ifdef __cplusplus
 }

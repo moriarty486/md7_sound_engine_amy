@@ -17,6 +17,7 @@ idf_component_register(
         "${PROJECT_ROOT}/z_config.cpp"
         "${PROJECT_ROOT}/sf_to_sampler.cpp"
         "${PROJECT_ROOT}/wav_to_sampler.cpp"
+        "${PROJECT_ROOT}/easySynth.cpp"
     INCLUDE_DIRS
         "${PROJECT_ROOT}"
         "${PROJECT_ROOT}/config"
