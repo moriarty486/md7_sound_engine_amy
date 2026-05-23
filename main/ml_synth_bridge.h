@@ -139,38 +139,46 @@ ML_EPiano *ml_synth_get_epiano(void);
  *        plain ml_synth_note_on/off for each note.
  * ═══════════════════════════════════════════════════════════════ */
 
-/* ── Analog: MultiSawSynth oscillator-based ────────── */
-#define ML_NOTE_SAW(note, vel)      do { ml_synth_set_sound_fx(SOUND_FX_ANALOG_SAW);      ml_synth_note_on((note), (vel)); } while(0)
-#define ML_NOTE_SINE(note, vel)     do { ml_synth_set_sound_fx(SOUND_FX_ANALOG_SINE);     ml_synth_note_on((note), (vel)); } while(0)
-#define ML_NOTE_TRIANGLE(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_ANALOG_TRIANGLE); ml_synth_note_on((note), (vel)); } while(0)
-#define ML_NOTE_SQUARE(note, vel)   do { ml_synth_set_sound_fx(SOUND_FX_ANALOG_SQUARE);   ml_synth_note_on((note), (vel)); } while(0)
+/* ── MultiSawSynth: oscillator-based ──────────────── */
+#define ML_NOTE_SAW(note, vel)      do { ml_synth_set_sound_fx(SOUND_FX_MULTISAW_SAW);      ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_SINE(note, vel)     do { ml_synth_set_sound_fx(SOUND_FX_MULTISAW_SINE);     ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_TRIANGLE(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_MULTISAW_TRIANGLE); ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_SQUARE(note, vel)   do { ml_synth_set_sound_fx(SOUND_FX_MULTISAW_SQUARE);   ml_synth_note_on((note), (vel)); } while(0)
 
-/* ── FM: ML_EPiano with FM-like curves ─────────────── */
-#define ML_NOTE_FM_EPIANO(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_FM_EPIANO); ml_synth_note_on((note), (vel)); } while(0)
-#define ML_NOTE_FM_BELL(note, vel)   do { ml_synth_set_sound_fx(SOUND_FX_FM_BELL);   ml_synth_note_on((note), (vel)); } while(0)
+/* ── FmSynth: 4-op YM2612-style FM ───────────────── */
+#define ML_NOTE_FM_EPIANO(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_FMSYNTH_EPIANO); ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_FM_BELL(note, vel)   do { ml_synth_set_sound_fx(SOUND_FX_FMSYNTH_BELL);   ml_synth_note_on((note), (vel)); } while(0)
 
 
-/* ── Sample / Hybrid: ML_EPiano timbre shaping ─────── */
-#define ML_NOTE_PIANO(note, vel)      do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_PIANO);      ml_synth_note_on((note), (vel)); } while(0)
-#define ML_NOTE_STRINGS(note, vel)    do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_STRINGS);    ml_synth_note_on((note), (vel)); } while(0)
-#define ML_NOTE_FLUTE(note, vel)      do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_FLUTE);      ml_synth_note_on((note), (vel)); } while(0)
-#define ML_NOTE_BRASS(note, vel)      do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_BRASS);      ml_synth_note_on((note), (vel)); } while(0)
-#define ML_NOTE_CLARINET(note, vel)   do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_CLARINET);   ml_synth_note_on((note), (vel)); } while(0)
-#define ML_NOTE_WURLI(note, vel)      do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_WURLI);      ml_synth_note_on((note), (vel)); } while(0)
-#define ML_NOTE_VOX_AHH(note, vel)    do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_VOX_AHH);    ml_synth_note_on((note), (vel)); } while(0)
-#define ML_NOTE_VIBRAPHONE(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_VIBRAPHONE); ml_synth_note_on((note), (vel)); } while(0)
-#define ML_NOTE_ACOUSTIC(note, vel)   do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_ACOUSTIC);   ml_synth_note_on((note), (vel)); } while(0)
-#define ML_NOTE_HARP(note, vel)       do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_HARP);       ml_synth_note_on((note), (vel)); } while(0)
-#define ML_NOTE_HUMMING(note, vel)    do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_HUMMING);    ml_synth_note_on((note), (vel)); } while(0)
+/* ── ML_EPiano: physical-model timbres ────────────── */
+#define ML_NOTE_PIANO(note, vel)      do { ml_synth_set_sound_fx(SOUND_FX_EPIANO_PIANO);      ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_STRINGS(note, vel)    do { ml_synth_set_sound_fx(SOUND_FX_EPIANO_STRINGS);    ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_FLUTE(note, vel)      do { ml_synth_set_sound_fx(SOUND_FX_EPIANO_FLUTE);      ml_synth_note_on((note), (vel)); } while(0)
+/* ── EasySynth: wavetable / polyphonic ────────────── */
+#define ML_NOTE_BRASS(note, vel)      do { ml_synth_set_sound_fx(SOUND_FX_EASYSYNTH_BRASS);      ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_CLARINET(note, vel)   do { ml_synth_set_sound_fx(SOUND_FX_EASYSYNTH_CLARINET);   ml_synth_note_on((note), (vel)); } while(0)
+/* ── ML_EPiano: physical-model ────────────────────── */
+#define ML_NOTE_WURLI(note, vel)      do { ml_synth_set_sound_fx(SOUND_FX_EPIANO_WURLI);      ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_VOX_AHH(note, vel)    do { ml_synth_set_sound_fx(SOUND_FX_EPIANO_VOX_AHH);    ml_synth_note_on((note), (vel)); } while(0)
+/* ── EasySynth ────────────────────────────────────── */
+#define ML_NOTE_VIBRAPHONE(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_EASYSYNTH_VIBRAPHONE); ml_synth_note_on((note), (vel)); } while(0)
+/* ── ML_EPiano ────────────────────────────────────── */
+#define ML_NOTE_ACOUSTIC(note, vel)   do { ml_synth_set_sound_fx(SOUND_FX_EPIANO_ACOUSTIC);   ml_synth_note_on((note), (vel)); } while(0)
+/* ── EasySynth ────────────────────────────────────── */
+#define ML_NOTE_HARP(note, vel)       do { ml_synth_set_sound_fx(SOUND_FX_EASYSYNTH_HARP);       ml_synth_note_on((note), (vel)); } while(0)
+/* ── ML_EPiano ────────────────────────────────────── */
+#define ML_NOTE_HUMMING(note, vel)    do { ml_synth_set_sound_fx(SOUND_FX_EPIANO_HUMMING);    ml_synth_note_on((note), (vel)); } while(0)
 
-/* ── MultiSawSynth: aggressive / percussive ────────── */
-#define ML_NOTE_ROBBO(note, vel)      do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_ROBBO);   ml_synth_note_on((note), (vel)); } while(0)
-#define ML_NOTE_SHUTTER(note, vel)    do { ml_synth_set_sound_fx(SOUND_FX_SAMPLE_SHUTTER); ml_synth_note_on((note), (vel)); } while(0)
+/* ── MultiSawSynth: aggressive / percussive ───────── */
+#define ML_NOTE_ROBBO(note, vel)      do { ml_synth_set_sound_fx(SOUND_FX_MULTISAW_ROBBO);   ml_synth_note_on((note), (vel)); } while(0)
+#define ML_NOTE_SHUTTER(note, vel)    do { ml_synth_set_sound_fx(SOUND_FX_MULTISAW_SHUTTER); ml_synth_note_on((note), (vel)); } while(0)
 
-/* ── Hybrid: structured layers ────────────────────── */
-#define ML_NOTE_JUNO_POLY(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_HYBRID_JUNO_POLY); ml_synth_note_on((note), (vel)); } while(0)
-#define ML_NOTE_OCEAN_PAD(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_HYBRID_OCEAN_PAD); ml_synth_note_on((note), (vel)); } while(0)
-#define ML_NOTE_SAWSQUARE(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_HYBRID_SAWSQUARE); ml_synth_note_on((note), (vel)); } while(0)
+/* ── MultiSawSynth: hybrid layers ─────────────────── */
+#define ML_NOTE_JUNO_POLY(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_MULTISAW_JUNO_POLY); ml_synth_note_on((note), (vel)); } while(0)
+/* ── ML_EPiano ────────────────────────────────────── */
+#define ML_NOTE_OCEAN_PAD(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_EPIANO_OCEAN_PAD); ml_synth_note_on((note), (vel)); } while(0)
+/* ── MultiSawSynth ────────────────────────────────── */
+#define ML_NOTE_SAWSQUARE(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_MULTISAW_SAWSQUARE); ml_synth_note_on((note), (vel)); } while(0)
 
 /* ── Organ: tonewheel drawbar engine ───────────── */
 #define ML_NOTE_ORGAN_JAZZ(note, vel) do { ml_synth_set_sound_fx(SOUND_FX_ORGAN_JAZZ); ml_synth_note_on((note), (vel)); } while(0)

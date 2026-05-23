@@ -54,44 +54,44 @@
 /* ── Sound Effect IDs (for CMD_SET_SOUND_FX) ─────── */
 typedef enum {
     /* ── Engine: MultiSawSynth (detuned oscillator stack) ── */
-    SOUND_FX_ANALOG_SAW        = 0,
-    SOUND_FX_ANALOG_SINE       = 1,
-    SOUND_FX_ANALOG_TRIANGLE   = 2,
-    SOUND_FX_ANALOG_SQUARE     = 3,
+    SOUND_FX_MULTISAW_SAW        = 0,
+    SOUND_FX_MULTISAW_SINE       = 1,
+    SOUND_FX_MULTISAW_TRIANGLE   = 2,
+    SOUND_FX_MULTISAW_SQUARE     = 3,
     /* ── Engine: FmSynth (4-op YM2612-style FM) ── */
-    SOUND_FX_FM_EPIANO         = 4,
-    SOUND_FX_FM_BELL           = 5,
+    SOUND_FX_FMSYNTH_EPIANO      = 4,
+    SOUND_FX_FMSYNTH_BELL        = 5,
     /* ── Engine: ML_EPiano (physical-model timbres) ── */
-    SOUND_FX_SAMPLE_PIANO      = 6,
-    SOUND_FX_SAMPLE_STRINGS    = 7,
+    SOUND_FX_EPIANO_PIANO        = 6,
+    SOUND_FX_EPIANO_STRINGS      = 7,
     /* ── Engine: MultiSawSynth (hybrid patches) ── */
-    SOUND_FX_HYBRID_JUNO_POLY  = 8,
+    SOUND_FX_MULTISAW_JUNO_POLY  = 8,
     /* ── Engine: ML_EPiano (physical-model) ── */
-    SOUND_FX_SAMPLE_FLUTE      = 9,
+    SOUND_FX_EPIANO_FLUTE        = 9,
     /* ── Engine: EasySynth (wavetable / polyphonic) ── */
-    SOUND_FX_SAMPLE_BRASS      = 10,
+    SOUND_FX_EASYSYNTH_BRASS     = 10,
     /* ── Engine: ML_EPiano ── */
-    SOUND_FX_HYBRID_OCEAN_PAD  = 11,
+    SOUND_FX_EPIANO_OCEAN_PAD    = 11,
     /* ── Engine: EasySynth ── */
-    SOUND_FX_SAMPLE_CLARINET   = 12,
+    SOUND_FX_EASYSYNTH_CLARINET  = 12,
     /* ── Engine: ML_EPiano ── */
-    SOUND_FX_SAMPLE_WURLI      = 13,
-    SOUND_FX_SAMPLE_VOX_AHH    = 14,
+    SOUND_FX_EPIANO_WURLI        = 13,
+    SOUND_FX_EPIANO_VOX_AHH      = 14,
     /* ── Engine: EasySynth ── */
-    SOUND_FX_SAMPLE_VIBRAPHONE = 15,
+    SOUND_FX_EASYSYNTH_VIBRAPHONE = 15,
     /* ── Engine: ML_EPiano ── */
-    SOUND_FX_SAMPLE_ACOUSTIC   = 16,
+    SOUND_FX_EPIANO_ACOUSTIC     = 16,
     /* ── Engine: EasySynth ── */
-    SOUND_FX_SAMPLE_HARP       = 17,
+    SOUND_FX_EASYSYNTH_HARP      = 17,
     /* ── Engine: ML_EPiano ── */
-    SOUND_FX_SAMPLE_HUMMING    = 18,
+    SOUND_FX_EPIANO_HUMMING      = 18,
     /* ── Engine: MultiSawSynth (aggressive / percussive) ── */
-    SOUND_FX_SAMPLE_ROBBO      = 19,
-    SOUND_FX_SAMPLE_SHUTTER    = 20,
-    SOUND_FX_HYBRID_SAWSQUARE  = 21,
+    SOUND_FX_MULTISAW_ROBBO      = 19,
+    SOUND_FX_MULTISAW_SHUTTER    = 20,
+    SOUND_FX_MULTISAW_SAWSQUARE  = 21,
     /* ── Engine: Organ (tonewheel drawbar engine) ── */
-    SOUND_FX_ORGAN_JAZZ         = 22,
-    SOUND_FX_ORGAN_FULL         = 23,
-    SOUND_FX_ORGAN_SOFT         = 24,
+    SOUND_FX_ORGAN_JAZZ          = 22,
+    SOUND_FX_ORGAN_FULL          = 23,
+    SOUND_FX_ORGAN_SOFT          = 24,
     SOUND_FX_COUNT
 } sound_fx_t;

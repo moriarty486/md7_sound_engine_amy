@@ -597,6 +597,19 @@ void EasySynth_Process(float *left, float *right, uint32_t len)
 
     float sr_inv = g.sr_inv;
 
+    /* ── Update voice filter coefficients once per buffer ──
+     * The filter envelope moves slowly (ms‑to‑second ADSR rates),
+     * so recomputing biquad coefficients every sample is wasteful.
+     * Doing it once per buffer (≈1 ms) is imperceptible and cuts
+     * cosf/sinf calls by 48× per voice, preventing CPU overload
+     * and the resulting I²S DMA underruns that cause crackling. */
+    for (int v = 0; v < EASY_VOICE_CNT; v++) {
+        easy_voice_t *pv = &g.voices[v];
+        if (!pv->active) continue;
+        float fc = 200.0f + pv->fil_env.out * 8000.0f;
+        filt_set(&pv->voice_filt, fc, pv->voice_filt.reso);
+    }
+
     for (uint32_t n = 0; n < len; n++) {
         /* ── Update LFO ── */
         g.lfo_phase += g.lfo_freq * sr_inv;
@@ -628,9 +641,7 @@ void EasySynth_Process(float *left, float *right, uint32_t len)
             /* Oscillator output */
             float sig = osc_sample(pv, bend_semitones + g.lfo_out);
 
-            /* Voice filter — cutoff modulated by filter envelope */
-            float fc = 200.0f + pv->fil_env.out * 8000.0f;
-            filt_set(&pv->voice_filt, fc, pv->voice_filt.reso);
+            /* Voice filter — coefficients already updated per‑buffer above */
             sig = filt_step(&pv->voice_filt, sig);
 
             /* Velocity envelope scales amplitude */

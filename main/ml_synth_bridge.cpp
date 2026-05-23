@@ -36,10 +36,14 @@ extern "C" {
 /* ═══════════════════════════════════════════════════
  *  POLYPHONY GAIN NORMALIZATION
  *
- *  When multiple notes play simultaneously the summed
- *  float samples exceed ±1.0f → integer overflow in Q1_14
- *  conversion → cracking noise.  We track active notes and
- *  apply constant power scaling (1/√n) plus a tanh soft‑clip.
+ *  Synthesis engines sum voices without internal gain
+ *  scaling → N voices can reach ±N before the limiter.
+ *  We track unique held notes and apply per‑sample gain
+ *  scaling followed by a fast‑tanh soft‑clipper.
+ *
+ *  Engine‑specific voice‑pile‑up countermeasures:
+ *  • EasySynth: pre‑NoteOff before every NoteOn prevents
+ *    duplicate voices on retriggers (see note_on case).
  * ═══════════════════════════════════════════════════ */
 #define MAX_NOTES 24
 static uint8_t s_active_notes[MAX_NOTES];  /* ring buffer of held notes */
@@ -137,10 +141,10 @@ void ml_synth_init(void)
     printf("[BRIDGE] ML_EPiano init done @ %.0f Hz\n", (double)SAMPLE_RATE);
 
     /* Apply hardcoded default sound effect */
-    apply_sound_fx_preset(SOUND_FX_FM_EPIANO);
-    s_current_fx = SOUND_FX_FM_EPIANO;
+    apply_sound_fx_preset(SOUND_FX_MULTISAW_SAW);
+    s_current_fx = SOUND_FX_MULTISAW_SAW;
     printf("[BRIDGE] Init — default sound FX:  (ID=%d)\n",
-           SOUND_FX_FM_EPIANO);
+           SOUND_FX_MULTISAW_SAW);
 }
 
 /* ═══════════════════════════════════════════════════
@@ -161,6 +165,15 @@ void ml_synth_note_on(uint8_t note, uint8_t velocity)
         MultiSawSynth_NoteOn(MIDI_CH_MULTISAW, note, velocity);
         break;
     case ENGINE_EASYSYNTH:
+        /* Pre‑NoteOff prevents voice pile‑up on retriggers.
+         * EasySynth voice_alloc() creates a new voice for every
+         * NoteOn without checking for duplicates — rapid repeated
+         * presses of the same note would otherwise fill all 8 voice
+         * slots with sustaining copies, causing gain overflow and
+         * audible cracking.  Sending NoteOff first transitions any
+         * existing voice for this note into its release phase before
+         * the fresh attack begins. */
+        EasySynth_NoteOff(0, note);
         EasySynth_NoteOn(0, note, (float)velocity / 127.0f);
         break;
     case ENGINE_ORGAN:
@@ -250,37 +263,37 @@ static synth_engine_t engine_for_fx(uint8_t fx_id)
 {
     switch (fx_id) {
     /* ── Analog — MultiSawSynth ────────────────── */
-    case SOUND_FX_ANALOG_SAW:
-    case SOUND_FX_ANALOG_SINE:
-    case SOUND_FX_ANALOG_TRIANGLE:
-    case SOUND_FX_ANALOG_SQUARE:
-    case SOUND_FX_HYBRID_JUNO_POLY:
-    case SOUND_FX_SAMPLE_ROBBO:
-    case SOUND_FX_HYBRID_SAWSQUARE:
-    case SOUND_FX_SAMPLE_SHUTTER:
+    case SOUND_FX_MULTISAW_SAW:
+    case SOUND_FX_MULTISAW_SINE:
+    case SOUND_FX_MULTISAW_TRIANGLE:
+    case SOUND_FX_MULTISAW_SQUARE:
+    case SOUND_FX_MULTISAW_JUNO_POLY:
+    case SOUND_FX_MULTISAW_ROBBO:
+    case SOUND_FX_MULTISAW_SAWSQUARE:
+    case SOUND_FX_MULTISAW_SHUTTER:
         return ENGINE_MULTISAW;
 
     /* ── EasySynth wavetable timbres ────────────── */
-    case SOUND_FX_SAMPLE_VIBRAPHONE:
-    case SOUND_FX_SAMPLE_BRASS:
-    case SOUND_FX_SAMPLE_CLARINET:
-    case SOUND_FX_SAMPLE_HARP:
+    case SOUND_FX_EASYSYNTH_VIBRAPHONE:
+    case SOUND_FX_EASYSYNTH_BRASS:
+    case SOUND_FX_EASYSYNTH_CLARINET:
+    case SOUND_FX_EASYSYNTH_HARP:
         return ENGINE_EASYSYNTH;
 
     /* ── ML_EPiano physical model ───────────────── */
-    case SOUND_FX_SAMPLE_PIANO:
-    case SOUND_FX_SAMPLE_STRINGS:
-    case SOUND_FX_SAMPLE_FLUTE:
-    case SOUND_FX_SAMPLE_WURLI:
-    case SOUND_FX_SAMPLE_VOX_AHH:
-    case SOUND_FX_SAMPLE_ACOUSTIC:
-    case SOUND_FX_SAMPLE_HUMMING:
-    case SOUND_FX_HYBRID_OCEAN_PAD:
+    case SOUND_FX_EPIANO_PIANO:
+    case SOUND_FX_EPIANO_STRINGS:
+    case SOUND_FX_EPIANO_FLUTE:
+    case SOUND_FX_EPIANO_WURLI:
+    case SOUND_FX_EPIANO_VOX_AHH:
+    case SOUND_FX_EPIANO_ACOUSTIC:
+    case SOUND_FX_EPIANO_HUMMING:
+    case SOUND_FX_EPIANO_OCEAN_PAD:
         return ENGINE_EPIANO;
 
     /* ── FmSynth — 4-op YM2612-style FM ───────── */
-    case SOUND_FX_FM_EPIANO:
-    case SOUND_FX_FM_BELL:
+    case SOUND_FX_FMSYNTH_EPIANO:
+    case SOUND_FX_FMSYNTH_BELL:
         return ENGINE_FMSYNTH;
 
     /* ── Organ — tonewheel drawbar engine ──────── */
@@ -308,49 +321,49 @@ static void apply_multisaw_preset(uint8_t fx_id)
     uint8_t detune, count, profile;
 
     switch (fx_id) {
-    case SOUND_FX_ANALOG_SAW:
+    case SOUND_FX_MULTISAW_SAW:
         /* Bright, buzzy, harmonically rich */
         detune = 20;   count = 3;   profile = 25;
         printf("[BRIDGE] MultiSawSynth → Analog Saw\n");
         break;
 
-    case SOUND_FX_ANALOG_SINE:
+    case SOUND_FX_MULTISAW_SINE:
         /* Pure, clean fundamental tone */
         detune = 2;    count = 1;   profile = 5;
         printf("[BRIDGE] MultiSawSynth → Analog Sine\n");
         break;
 
-    case SOUND_FX_ANALOG_TRIANGLE:
+    case SOUND_FX_MULTISAW_TRIANGLE:
         /* Soft, mellow, flute-like */
         detune = 10;   count = 2;   profile = 12;
         printf("[BRIDGE] MultiSawSynth → Analog Triangle\n");
         break;
 
-    case SOUND_FX_ANALOG_SQUARE:
+    case SOUND_FX_MULTISAW_SQUARE:
         /* Hollow, retro, 8-bit character */
         detune = 30;   count = 3;   profile = 102;
         printf("[BRIDGE] MultiSawSynth → Analog Square\n");
         break;
 
-    case SOUND_FX_HYBRID_JUNO_POLY:
+    case SOUND_FX_MULTISAW_JUNO_POLY:
         /* Classic Juno-106 polysynth pad — wide + chorus-like */
         detune = 38;   count = 4;   profile = 115;
         printf("[BRIDGE] MultiSawSynth → Juno Poly\n");
         break;
 
-    case SOUND_FX_SAMPLE_ROBBO:
+    case SOUND_FX_MULTISAW_ROBBO:
         /* Punchy synth bass — tight detune, heavy low end with sub-octave */
         detune = 12;   count = 2;   profile = 20;
         printf("[BRIDGE] MultiSawSynth → Robbo Bass\n");
         break;
 
-    case SOUND_FX_HYBRID_SAWSQUARE:
+    case SOUND_FX_MULTISAW_SAWSQUARE:
         /* Layered saw + square — wide detune mimics layering */
         detune = 51;   count = 4;   profile = 76;
         printf("[BRIDGE] MultiSawSynth → SawSquare\n");
         break;
 
-    case SOUND_FX_SAMPLE_SHUTTER:
+    case SOUND_FX_MULTISAW_SHUTTER:
         /* Percussive, clicky hit — tight transient, wide detune for
          * noise-like spread */
         detune = 76;   count = 3;   profile = 5;
@@ -384,49 +397,49 @@ static void apply_epiano_preset(uint8_t fx_id)
     float damp, dampThr, mod, curve, curve2;
 
     switch (fx_id) {
-    case SOUND_FX_SAMPLE_PIANO:
+    case SOUND_FX_EPIANO_PIANO:
         /* Upright piano */
         damp = 0.12f; dampThr = 0.50f; mod = 0.02f;
         curve = 0.45f; curve2 = 0.08f;
         printf("[BRIDGE] ML_EPiano → Piano\n");
         break;
-    case SOUND_FX_SAMPLE_STRINGS:
+    case SOUND_FX_EPIANO_STRINGS:
         /* Orchestral string ensemble */
         damp = 0.50f; dampThr = 0.18f; mod = 0.25f;
         curve = 0.20f; curve2 = 0.25f;
         printf("[BRIDGE] ML_EPiano → Strings\n");
         break;
-    case SOUND_FX_SAMPLE_FLUTE:
+    case SOUND_FX_EPIANO_FLUTE:
         /* Airy, breathy woodwind */
         damp = 0.30f; dampThr = 0.12f; mod = 0.04f;
         curve = 0.10f; curve2 = 0.15f;
         printf("[BRIDGE] ML_EPiano → Flute\n");
         break;
-    case SOUND_FX_SAMPLE_WURLI:
+    case SOUND_FX_EPIANO_WURLI:
         /* Wurlitzer electric piano */
         damp = 0.08f; dampThr = 0.60f; mod = 0.30f;
         curve = 0.75f; curve2 = 0.10f;
         printf("[BRIDGE] ML_EPiano → Wurli\n");
         break;
-    case SOUND_FX_SAMPLE_VOX_AHH:
+    case SOUND_FX_EPIANO_VOX_AHH:
         /* Choir vocal pad */
         damp = 0.55f; dampThr = 0.20f; mod = 0.35f;
         curve = 0.12f; curve2 = 0.35f;
         printf("[BRIDGE] ML_EPiano → Vox Ahh\n");
         break;
-    case SOUND_FX_SAMPLE_ACOUSTIC:
+    case SOUND_FX_EPIANO_ACOUSTIC:
         /* Acoustic guitar */
         damp = 0.07f; dampThr = 0.55f; mod = 0.03f;
         curve = 0.50f; curve2 = 0.15f;
         printf("[BRIDGE] ML_EPiano → Acoustic\n");
         break;
-    case SOUND_FX_SAMPLE_HUMMING:
+    case SOUND_FX_EPIANO_HUMMING:
         /* Soft human humming */
         damp = 0.55f; dampThr = 0.08f; mod = 0.14f;
         curve = 0.06f; curve2 = 0.22f;
         printf("[BRIDGE] ML_EPiano → Humming\n");
         break;
-    case SOUND_FX_HYBRID_OCEAN_PAD:
+    case SOUND_FX_EPIANO_OCEAN_PAD:
         /* Ambient noise + FM wash — soft slow swell, wide modulation */
         damp = 0.70f; dampThr = 0.05f; mod = 0.55f;
         curve = 0.08f; curve2 = 0.42f;
@@ -457,7 +470,7 @@ static void apply_epiano_preset(uint8_t fx_id)
 static void apply_easysynth_preset(uint8_t fx_id)
 {
     switch (fx_id) {
-    case SOUND_FX_SAMPLE_VIBRAPHONE:
+    case SOUND_FX_EASYSYNTH_VIBRAPHONE:
         /* Bell-like mallet: triangle wave, long release, bright filter */
         EasySynth_SetWaveForm(0, 1.0f);   /* triangle */
         EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_ATTACK,  0.01f);
@@ -470,7 +483,7 @@ static void apply_easysynth_preset(uint8_t fx_id)
         printf("[BRIDGE] EasySynth → Vibraphone\n");
         break;
 
-    case SOUND_FX_SAMPLE_BRASS:
+    case SOUND_FX_EASYSYNTH_BRASS:
         /* Bright brass: saw wave, fast attack, medium release */
         EasySynth_SetWaveForm(0, 2.0f);   /* saw */
         EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_ATTACK,  0.03f);
@@ -486,7 +499,7 @@ static void apply_easysynth_preset(uint8_t fx_id)
         printf("[BRIDGE] EasySynth → Brass\n");
         break;
 
-    case SOUND_FX_SAMPLE_CLARINET:
+    case SOUND_FX_EASYSYNTH_CLARINET:
         /* Warm woodwind: pulse wave, soft attack, medium resonance */
         EasySynth_SetWaveForm(0, 6.0f);   /* pulse */
         EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_ATTACK,  0.06f);
@@ -501,7 +514,7 @@ static void apply_easysynth_preset(uint8_t fx_id)
         printf("[BRIDGE] EasySynth → Clarinet\n");
         break;
 
-    case SOUND_FX_SAMPLE_HARP:
+    case SOUND_FX_EASYSYNTH_HARP:
         /* Plucked strings: square wave, zero sustain, bright filter */
         EasySynth_SetWaveForm(0, 4.0f);   /* square */
         EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_ATTACK,  0.005f);
@@ -557,7 +570,7 @@ static void apply_fmsynth_preset(uint8_t fx_id)
      */
 
     switch (fx_id) {
-    case SOUND_FX_FM_EPIANO:
+    case SOUND_FX_FMSYNTH_EPIANO:
         /* Bright, percussive FM electric piano — algorithm 5 (classic DX7
          * E.Piano architecture: two stacks OP1→OP2→Out + OP3→OP4→Out),
          * moderate feedback, percussive envelope across all operators. */
@@ -602,7 +615,7 @@ static void apply_fmsynth_preset(uint8_t fx_id)
         printf("[BRIDGE] FmSynth → FM E.Piano (alg 5)\n");
         break;
 
-    case SOUND_FX_FM_BELL:
+    case SOUND_FX_FMSYNTH_BELL:
         /* Bright, long-ringing bell — algorithm 4 (stack: OP1→OP2→OP4,
          * OP3→OP4, OP4→Out), high feedback, sharp attack with long
          * release tail. */
@@ -724,9 +737,12 @@ static void apply_organ_preset(uint8_t fx_id)
         Organ_SetDrawbar(6,  0);   /* 1⅗' */
         Organ_SetDrawbar(7,  0);   /* 1⅓' */
         Organ_SetDrawbar(8,  0);   /* 1'   */
-        /* Percussion: off for classic jazz */
-        Organ_PercussionSet(0);
-        Organ_SetLeslCtrl(64);     /* medium rotary speed */
+        /* ── Match official ml_synth_organ_example init sequence ── */
+        Organ_SetLeslCtrl(96);                  /* fast rotary speed */
+        Organ_PercussionSet(CTRL_ROTARY_ACTIVE); /* enable leslie (1st call
+                                                   * initialises internal state) */
+        Organ_PercussionSet(CTRL_ROTARY_ACTIVE); /* enable leslie (2nd call
+                                                   * required — documented quirk) */
         printf("[BRIDGE] Organ → Jazz\n");
         break;
 
@@ -741,8 +757,9 @@ static void apply_organ_preset(uint8_t fx_id)
         Organ_SetDrawbar(6, 50);   /* 1⅗' */
         Organ_SetDrawbar(7, 40);   /* 1⅓' */
         Organ_SetDrawbar(8, 60);   /* 1'   */
-        Organ_PercussionSet(0);
-        Organ_SetLeslCtrl(96);     /* fast rotary */
+        Organ_SetLeslCtrl(127);                 /* max rotary speed */
+        Organ_PercussionSet(CTRL_ROTARY_ACTIVE); /* enable leslie */
+        Organ_PercussionSet(CTRL_ROTARY_ACTIVE); /* required 2nd call */
         printf("[BRIDGE] Organ → Full\n");
         break;
 
@@ -757,8 +774,9 @@ static void apply_organ_preset(uint8_t fx_id)
         Organ_SetDrawbar(6,  0);   /* 1⅗' */
         Organ_SetDrawbar(7,  0);   /* 1⅓' */
         Organ_SetDrawbar(8,  0);   /* 1'   */
-        Organ_PercussionSet(0);
-        Organ_SetLeslCtrl(32);     /* slow rotary */
+        Organ_SetLeslCtrl(64);                  /* slow rotary speed */
+        Organ_PercussionSet(CTRL_ROTARY_ACTIVE); /* enable leslie */
+        Organ_PercussionSet(CTRL_ROTARY_ACTIVE); /* required 2nd call */
         printf("[BRIDGE] Organ → Soft\n");
         break;
 
@@ -773,8 +791,9 @@ static void apply_organ_preset(uint8_t fx_id)
         Organ_SetDrawbar(6,  0);
         Organ_SetDrawbar(7,  0);
         Organ_SetDrawbar(8,  0);
-        Organ_PercussionSet(0);
         Organ_SetLeslCtrl(64);
+        Organ_PercussionSet(CTRL_ROTARY_ACTIVE);
+        Organ_PercussionSet(CTRL_ROTARY_ACTIVE);
         printf("[BRIDGE] Organ → Default (ID=%d)\n", fx_id);
         break;
     }
@@ -935,14 +954,28 @@ void ml_synth_process(float *left, float *right, int len)
         EasySynth_Process(left, right, (uint32_t)len);
         break;
 
-    case ENGINE_ORGAN:
-        /* Organ_Process returns int16_t per sample; convert to float stereo */
+    case ENGINE_ORGAN: {
+        /* Organ_Process_Buf fills an int32_t mono buffer with int16‑range
+         * samples.  Audio_OutputMono normalises by INT16_MAX (32767);
+         * match that scaling here.
+         *
+         * The organ runs well below full‑scale to leave headroom for
+         * all nine drawbars at maximum.  6× pre‑gain lifts it to
+         * parity with the other engines without hitting the limiter.
+         *
+         * IMPORTANT: the organ is a fully polyphonic tonewheel engine
+         * that manages its own voice levels internally.  Do NOT apply
+         * the per‑voice polyphony gain normalisation below — it would
+         * make chords progressively quieter. */
+        int32_t mono_buf[256];
+        memset(mono_buf, 0, (size_t)len * sizeof(int32_t));
+        Organ_Process_Buf(mono_buf, (uint8_t)len);
         for (int n = 0; n < len; n++) {
-            int16_t s = Organ_Process();
-            left[n]  = (float)s / 32768.0f;
+            left[n]  = (float)mono_buf[n] * (6.0f / 32768.0f);
             right[n] = left[n];
         }
         break;
+    }
 
     case ENGINE_FMSYNTH: {
         /* FmSynth_Process writes mono float in → mono float out */
@@ -963,19 +996,23 @@ void ml_synth_process(float *left, float *right, int len)
     /* ═══════════════════════════════════════════════
      *  Polyphony gain normalization + soft‑clip
      *
-     *  N active notes  →  per‑sample gain = 1 / √N
-     *  (constant‑power assumption; maintains perceptual
-     *   loudness while preventing integer overflow in
-     *   Q1_14 conversion downstream.)
+     *  Engines that sum raw voices (EasySynth, FmSynth,
+     *  MultiSawSynth) need per‑voice gain scaling to prevent
+     *  overflow.  The Organ is a tonewheel engine that manages
+     *  its own polyphonic headroom — skip it.
      *
-     *  After gain, a fast‑tanh soft‑clipper catches any
-     *  remaining transients above ±1.0.
+     *  Gain formula: 1/(0.6·N + 0.4).  See engine case above
+     *  for per‑engine exceptions.
      * ═══════════════════════════════════════════════ */
-    if (s_active_count > 0) {
-        float gain = 1.0f / sqrtf((float)s_active_count);
+    if (s_active_count > 0 && s_active_engine != ENGINE_ORGAN) {
+        float gain = 1.0f / ((float)s_active_count * 0.6f + 0.4f);
         for (int n = 0; n < len; n++) {
-            left[n]  = fast_tanh(left[n]  * gain);
-            right[n] = fast_tanh(right[n] * gain);
+            float vl = fast_tanh(left[n]  * gain);
+            float vr = fast_tanh(right[n] * gain);
+            /* Hard safety clamp — fast_tanh stays within [‑1,1] but
+             * floating‑point rounding can produce ±1.0000001f. */
+            left[n]  = (vl >  1.0f) ?  1.0f : ((vl < -1.0f) ? -1.0f : vl);
+            right[n] = (vr >  1.0f) ?  1.0f : ((vr < -1.0f) ? -1.0f : vr);
         }
     }
 }
