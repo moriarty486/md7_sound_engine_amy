@@ -544,48 +544,145 @@ static void apply_easysynth_preset(uint8_t fx_id)
  */
 static void apply_fmsynth_preset(uint8_t fx_id)
 {
+    /*
+     * IMPORTANT: FmSynth_SetAlgorithm(ALGO, TRIGGER)
+     *   ALGO = algorithm number (0..7, see ml_fm.cpp case-swtich)
+     *   TRIGGER = non-zero to apply (>0)
+     *
+     * FmSynth_SelectOp(OP, TRIGGER) selects which operator (0=OP4..3=OP1)
+     * receives the following param calls.
+     *
+     * Per-operator envelope settings follow the classic DX7 EG model:
+     *   Attack → Decay1 → DecayL(sustain) → Decay2 → Release
+     */
+
     switch (fx_id) {
     case SOUND_FX_FM_EPIANO:
         /* Bright, percussive FM electric piano — algorithm 5 (classic DX7
-         * E.Piano architecture), moderate feedback, percussive envelope */
-        FmSynth_SetAlgorithm(0, 5.0f);
+         * E.Piano architecture: two stacks OP1→OP2→Out + OP3→OP4→Out),
+         * moderate feedback, percussive envelope across all operators. */
+
+        FmSynth_SetAlgorithm(4, 1.0f);   /* alg 5 (DX7 E.Piano 1) */
         FmSynth_Feedback(0, 0.35f);
-        FmSynth_Attack(0, 0.95f);
-        FmSynth_Decay1(0, 0.45f);
-        FmSynth_DecayL(0, 0.60f);
-        FmSynth_Decay2(0, 0.20f);
-        FmSynth_Release(0, 0.55f);
         FmSynth_LfoAM(0, 0.0f);
         FmSynth_LfoFM(0, 0.02f);
-        printf("[BRIDGE] FmSynth → FM E.Piano\n");
+
+        /* OP4 — high carrier, bright percussive hit, moderate decay */
+        FmSynth_SelectOp(0, 1.0f);
+        FmSynth_Attack(0,  0.07f);
+        FmSynth_Decay1(0,  0.45f);
+        FmSynth_DecayL(0,  0.60f);
+        FmSynth_Decay2(0,  0.20f);
+        FmSynth_Release(0,  0.55f);
+
+        /* OP3 — modulator into OP4, similar percussive shape */
+        FmSynth_SelectOp(1, 1.0f);
+        FmSynth_Attack(0,  0.06f);
+        FmSynth_Decay1(0,  0.40f);
+        FmSynth_DecayL(0,  0.55f);
+        FmSynth_Decay2(0,  0.18f);
+        FmSynth_Release(0,  0.50f);
+
+        /* OP2 — high carrier, woody body tone, softer attack */
+        FmSynth_SelectOp(2, 1.0f);
+        FmSynth_Attack(0,  0.10f);
+        FmSynth_Decay1(0,  0.35f);
+        FmSynth_DecayL(0,  0.70f);
+        FmSynth_Decay2(0,  0.22f);
+        FmSynth_Release(0,  0.60f);
+
+        /* OP1 — modulator into OP2, adds harmonic complexity */
+        FmSynth_SelectOp(3, 1.0f);
+        FmSynth_Attack(0,  0.05f);
+        FmSynth_Decay1(0,  0.30f);
+        FmSynth_DecayL(0,  0.50f);
+        FmSynth_Decay2(0,  0.12f);
+        FmSynth_Release(0,  0.45f);
+
+        printf("[BRIDGE] FmSynth → FM E.Piano (alg 5)\n");
         break;
 
     case SOUND_FX_FM_BELL:
-        /* Bright, long-ringing bell — algorithm 4, high feedback, sharp
-         * attack with long release tail */
-        FmSynth_SetAlgorithm(0, 4.0f);
+        /* Bright, long-ringing bell — algorithm 4 (stack: OP1→OP2→OP4,
+         * OP3→OP4, OP4→Out), high feedback, sharp attack with long
+         * release tail. */
+
+        FmSynth_SetAlgorithm(3, 1.0f);   /* alg 4 (strings/chimes) */
         FmSynth_Feedback(0, 0.70f);
-        FmSynth_Attack(0, 0.98f);
-        FmSynth_Decay1(0, 0.30f);
-        FmSynth_DecayL(0, 0.15f);
-        FmSynth_Decay2(0, 0.10f);
-        FmSynth_Release(0, 0.80f);
         FmSynth_LfoAM(0, 0.0f);
         FmSynth_LfoFM(0, 0.10f);
-        printf("[BRIDGE] FmSynth → FM Bell\n");
+
+        /* OP4 — carrier, bright metallic hit, long gentle release */
+        FmSynth_SelectOp(0, 1.0f);
+        FmSynth_Attack(0,  0.04f);
+        FmSynth_Decay1(0,  0.30f);
+        FmSynth_DecayL(0,  0.15f);
+        FmSynth_Decay2(0,  0.10f);
+        FmSynth_Release(0,  0.80f);
+
+        /* OP3 — modulator into OP4, percussive transient */
+        FmSynth_SelectOp(1, 1.0f);
+        FmSynth_Attack(0,  0.03f);
+        FmSynth_Decay1(0,  0.25f);
+        FmSynth_DecayL(0,  0.10f);
+        FmSynth_Decay2(0,  0.08f);
+        FmSynth_Release(0,  0.70f);
+
+        /* OP2 — modulator into OP4 via OP1, adds body */
+        FmSynth_SelectOp(2, 1.0f);
+        FmSynth_Attack(0,  0.06f);
+        FmSynth_Decay1(0,  0.35f);
+        FmSynth_DecayL(0,  0.20f);
+        FmSynth_Decay2(0,  0.15f);
+        FmSynth_Release(0,  0.75f);
+
+        /* OP1 — modulates OP2, enhances harmonic content */
+        FmSynth_SelectOp(3, 1.0f);
+        FmSynth_Attack(0,  0.03f);
+        FmSynth_Decay1(0,  0.20f);
+        FmSynth_DecayL(0,  0.08f);
+        FmSynth_Decay2(0,  0.05f);
+        FmSynth_Release(0,  0.60f);
+
+        printf("[BRIDGE] FmSynth → FM Bell (alg 4)\n");
         break;
 
     default:
-        /* Generic FM tone — algorithm 0, gentle feedback, moderate envelope */
-        FmSynth_SetAlgorithm(0, 0.0f);
+        /* Generic FM tone — algorithm 0 (all-series: OP1→OP2→OP3→OP4→Out),
+         * gentle feedback, moderate envelope on all operators. */
+        FmSynth_SetAlgorithm(0, 1.0f);
         FmSynth_Feedback(0, 0.20f);
-        FmSynth_Attack(0, 0.90f);
-        FmSynth_Decay1(0, 0.30f);
-        FmSynth_DecayL(0, 0.50f);
-        FmSynth_Decay2(0, 0.15f);
-        FmSynth_Release(0, 0.40f);
         FmSynth_LfoAM(0, 0.0f);
         FmSynth_LfoFM(0, 0.0f);
+
+        FmSynth_SelectOp(0, 1.0f);
+        FmSynth_Attack(0,  0.10f);
+        FmSynth_Decay1(0,  0.30f);
+        FmSynth_DecayL(0,  0.50f);
+        FmSynth_Decay2(0,  0.15f);
+        FmSynth_Release(0,  0.40f);
+
+        FmSynth_SelectOp(1, 1.0f);
+        FmSynth_Attack(0,  0.10f);
+        FmSynth_Decay1(0,  0.25f);
+        FmSynth_DecayL(0,  0.45f);
+        FmSynth_Decay2(0,  0.12f);
+        FmSynth_Release(0,  0.35f);
+
+        FmSynth_SelectOp(2, 1.0f);
+        FmSynth_Attack(0,  0.10f);
+        FmSynth_Decay1(0,  0.30f);
+        FmSynth_DecayL(0,  0.50f);
+        FmSynth_Decay2(0,  0.15f);
+        FmSynth_Release(0,  0.40f);
+
+        FmSynth_SelectOp(3, 1.0f);
+        FmSynth_Attack(0,  0.10f);
+        FmSynth_Decay1(0,  0.30f);
+        FmSynth_DecayL(0,  0.50f);
+        FmSynth_Decay2(0,  0.15f);
+        FmSynth_Release(0,  0.40f);
+
         printf("[BRIDGE] FmSynth → Default (ID=%d)\n", fx_id);
         break;
     }
