@@ -226,6 +226,14 @@ static void handle_command(const uint8_t *buf, int len)
         }
         break;
 
+    case CMD_SET_OCTAVE:
+        if (len >= 2) {
+            int8_t oct = (int8_t)buf[1];
+            ml_synth_set_octave(oct);
+            ESP_LOGI(TAG, "DISPATCH: SET_OCTAVE  octave=%d", oct);
+        }
+        break;
+
     case CMD_KEYPRESS_BITS:
         if (len >= 3) {
             uint16_t mask = (uint16_t)buf[1] | ((uint16_t)buf[2] << 8);

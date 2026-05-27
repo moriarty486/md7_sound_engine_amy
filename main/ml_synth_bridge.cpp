@@ -49,6 +49,9 @@ extern "C" {
 static uint8_t s_active_notes[MAX_NOTES];  /* ring buffer of held notes */
 static uint8_t s_active_count = 0;
 
+/* ── Octave shift (from Board A CMD_SET_OCTAVE) ── */
+static int8_t s_octave_shift = 0;
+
 /* ── Fast tanh approximation (no libm on every sample) ── */
 static inline float fast_tanh(float x)
 {
@@ -153,35 +156,35 @@ void ml_synth_init(void)
 
 void ml_synth_note_on(uint8_t note, uint8_t velocity)
 {
+    /* Apply octave shift (Board A knob → CMD_SET_OCTAVE) */
+    int shifted = (int)note + (int)s_octave_shift * 12;
+    if (shifted < 0)   shifted = 0;
+    if (shifted > 127) shifted = 127;
+    uint8_t n = (uint8_t)shifted;
+
+    /* Track the *original* note so note_remove stays consistent
+     * even when the octave changes mid-hold. */
     note_add(note);
 
     switch (s_active_engine) {
     case ENGINE_EPIANO: {
         float vel = (float)velocity / 127.0f;
-        s_epiano.NoteOn(MIDI_CH_EPIANO, note, vel);
+        s_epiano.NoteOn(MIDI_CH_EPIANO, n, vel);
         break;
     }
     case ENGINE_MULTISAW:
-        MultiSawSynth_NoteOn(MIDI_CH_MULTISAW, note, velocity);
+        MultiSawSynth_NoteOn(MIDI_CH_MULTISAW, n, velocity);
         break;
     case ENGINE_EASYSYNTH:
-        /* Pre‑NoteOff prevents voice pile‑up on retriggers.
-         * EasySynth voice_alloc() creates a new voice for every
-         * NoteOn without checking for duplicates — rapid repeated
-         * presses of the same note would otherwise fill all 8 voice
-         * slots with sustaining copies, causing gain overflow and
-         * audible cracking.  Sending NoteOff first transitions any
-         * existing voice for this note into its release phase before
-         * the fresh attack begins. */
-        EasySynth_NoteOff(0, note);
-        EasySynth_NoteOn(0, note, (float)velocity / 127.0f);
+        EasySynth_NoteOff(0, n);
+        EasySynth_NoteOn(0, n, (float)velocity / 127.0f);
         break;
     case ENGINE_ORGAN:
-        Organ_NoteOn(0, note, velocity);
+        Organ_NoteOn(0, n, velocity);
         break;
     case ENGINE_FMSYNTH: {
         float vel = (float)velocity / 127.0f;
-        FmSynth_NoteOn(0, note, vel);
+        FmSynth_NoteOn(0, n, vel);
         break;
     }
     default:
@@ -192,23 +195,31 @@ void ml_synth_note_on(uint8_t note, uint8_t velocity)
 void ml_synth_note_off(uint8_t note, uint8_t velocity)
 {
     (void)velocity;
+
+    /* Apply same octave shift used in ml_synth_note_on() */
+    int shifted = (int)note + (int)s_octave_shift * 12;
+    if (shifted < 0)   shifted = 0;
+    if (shifted > 127) shifted = 127;
+    uint8_t n = (uint8_t)shifted;
+
+    /* Track the *original* note — matches note_add() above */
     note_remove(note);
 
     switch (s_active_engine) {
     case ENGINE_EPIANO:
-        s_epiano.NoteOff(MIDI_CH_EPIANO, note);
+        s_epiano.NoteOff(MIDI_CH_EPIANO, n);
         break;
     case ENGINE_MULTISAW:
-        MultiSawSynth_NoteOff(MIDI_CH_MULTISAW, note);
+        MultiSawSynth_NoteOff(MIDI_CH_MULTISAW, n);
         break;
     case ENGINE_EASYSYNTH:
-        EasySynth_NoteOff(0, note);
+        EasySynth_NoteOff(0, n);
         break;
     case ENGINE_ORGAN:
-        Organ_NoteOff(0, note);
+        Organ_NoteOff(0, n);
         break;
     case ENGINE_FMSYNTH:
-        FmSynth_NoteOff(0, note);
+        FmSynth_NoteOff(0, n);
         break;
     default:
         break;
@@ -893,6 +904,102 @@ void ml_synth_all_notes_off(void)
     for (i = 0; i < 128; i++) FmSynth_NoteOff(0, (uint8_t)i);
 
     note_clear();
+}
+
+/* ── Octave shift ────────────────────────────────── */
+
+/* Forward a NoteOn to the active engine at the given *shifted* note
+ * without touching the polyphony tracking (used for octave retrigger). */
+static void engine_note_on_raw(uint8_t shifted_note, uint8_t velocity)
+{
+    switch (s_active_engine) {
+    case ENGINE_EPIANO: {
+        float vel = (float)velocity / 127.0f;
+        s_epiano.NoteOn(MIDI_CH_EPIANO, shifted_note, vel);
+        break;
+    }
+    case ENGINE_MULTISAW:
+        MultiSawSynth_NoteOn(MIDI_CH_MULTISAW, shifted_note, velocity);
+        break;
+    case ENGINE_EASYSYNTH:
+        EasySynth_NoteOff(0, shifted_note);
+        EasySynth_NoteOn(0, shifted_note, (float)velocity / 127.0f);
+        break;
+    case ENGINE_ORGAN:
+        Organ_NoteOn(0, shifted_note, velocity);
+        break;
+    case ENGINE_FMSYNTH: {
+        float vel = (float)velocity / 127.0f;
+        FmSynth_NoteOn(0, shifted_note, vel);
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+/* Forward a NoteOff to the active engine at the given *shifted* note
+ * without touching the polyphony tracking (used for octave retrigger). */
+static void engine_note_off_raw(uint8_t shifted_note)
+{
+    switch (s_active_engine) {
+    case ENGINE_EPIANO:
+        s_epiano.NoteOff(MIDI_CH_EPIANO, shifted_note);
+        break;
+    case ENGINE_MULTISAW:
+        MultiSawSynth_NoteOff(MIDI_CH_MULTISAW, shifted_note);
+        break;
+    case ENGINE_EASYSYNTH:
+        EasySynth_NoteOff(0, shifted_note);
+        break;
+    case ENGINE_ORGAN:
+        Organ_NoteOff(0, shifted_note);
+        break;
+    case ENGINE_FMSYNTH:
+        FmSynth_NoteOff(0, shifted_note);
+        break;
+    default:
+        break;
+    }
+}
+
+int8_t ml_synth_set_octave(int8_t octave)
+{
+    /* Clamp to reasonable range */
+    if (octave < -1) octave = -1;
+    if (octave >  3) octave =  3;
+
+    if (octave == s_octave_shift) {
+        return octave;  /* no change */
+    }
+
+    int8_t old_octave = s_octave_shift;
+    s_octave_shift = octave;
+
+    /* Retrigger all currently held notes at the new octave.
+     * s_active_notes stores *original* (unshifted) note numbers,
+     * so we compute old and new shifted values from each. */
+    for (int i = 0; i < s_active_count; i++) {
+        uint8_t orig = s_active_notes[i];
+
+        int old_n = (int)orig + (int)old_octave * 12;
+        if (old_n < 0) old_n = 0;
+        if (old_n > 127) old_n = 127;
+
+        int new_n = (int)orig + (int)octave * 12;
+        if (new_n < 0) new_n = 0;
+        if (new_n > 127) new_n = 127;
+
+        engine_note_off_raw((uint8_t)old_n);
+        engine_note_on_raw((uint8_t)new_n, 100);
+    }
+
+    return s_octave_shift;
+}
+
+int8_t ml_synth_get_octave(void)
+{
+    return s_octave_shift;
 }
 
 /* ═══════════════════════════════════════════════════

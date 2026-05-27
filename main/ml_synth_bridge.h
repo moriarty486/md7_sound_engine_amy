@@ -97,6 +97,22 @@ void ml_synth_set_engine_param(uint8_t slider, uint8_t value);
 synth_engine_t ml_synth_get_active_engine(void);
 
 /**
+ * Set the global octave shift (-2 … +2).
+ * Applied automatically in ml_synth_note_on() — the MIDI note is
+ * shifted by octave * 12 before being dispatched to the active engine.
+ * Clamped to keep the resulting note within 0–127.
+ *
+ * @param octave  Signed octave shift (-2 to +2)
+ * @return        The octave value that was actually set
+ */
+int8_t ml_synth_set_octave(int8_t octave);
+
+/**
+ * Get the current octave shift value.
+ */
+int8_t ml_synth_get_octave(void);
+
+/**
  * Render one audio buffer through the active engine.
  * @param left   Left-channel output buffer (float, SAMPLE_BUFFER_SIZE)
  * @param right  Right-channel output buffer (float, SAMPLE_BUFFER_SIZE)
