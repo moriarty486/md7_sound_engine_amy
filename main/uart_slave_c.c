@@ -39,35 +39,80 @@
 
 static const char *TAG = "UART_SLAVE_C";
 
-/* ── Local button (GPIO 16, active-low) ─────────────────── */
-#define LOCAL_BTN_NOTE      72   /* C5 — high octave C */
+/* ── Forward declarations ───────────────────────────── */
+static esp_err_t uart_slave_send_framed_response(uint8_t cmd,
+                                                  const uint8_t *data,
+                                                  uint8_t data_len);
+
+/* ── Board C onboard buttons ──────────────────────────── */
+#define BTN_ID_C_HIGH    0
+#define BTN_ID_FN        1
+#define BTN_ID_AUX1      2
+#define BTN_ID_AUX2      3
+#define BTN_ID_AUX3      4
+#define NUM_BTN          5
+
+#define LOCAL_BTN_NOTE      72   /* C5 — high octave C (BTN_C_HIGH triggers) */
 #define LOCAL_BTN_VELOCITY  100
 #define LOCAL_BTN_DEBOUNCE_MS 30
+#define BTN_RESEND_MS       200  /* periodic full-state re-send */
 
-static bool s_local_btn_pressed = false;
-static int64_t s_local_btn_last_change_us = 0;
+static const int s_btn_pins[NUM_BTN] = {
+    PIN_BTN_C_HIGH, PIN_BTN_FN, PIN_BTN_AUX1, PIN_BTN_AUX2, PIN_BTN_AUX3
+};
+static bool     s_btn_state[NUM_BTN];        /* current debounced state */
+static int64_t  s_btn_last_change_us[NUM_BTN];
+static int64_t  s_btn_last_resend_us = 0;    /* periodic re-send timer */
+
+/* Send a button event frame to Board A */
+static void send_btn_event(uint8_t btn_id, bool pressed)
+{
+    uint8_t data[2] = { btn_id, pressed ? 1 : 0 };
+    uart_slave_send_framed_response(CMD_BTN_EVENT, data, 2);
+}
 
 static void local_btn_poll(void)
 {
-    int level = gpio_get_level(PIN_BTN_C_HIGH);
     int64_t now = esp_timer_get_time();
 
-    if ((now - s_local_btn_last_change_us) < (LOCAL_BTN_DEBOUNCE_MS * 1000)) {
-        return;  /* debounce window active */
+    for (int i = 0; i < NUM_BTN; i++) {
+        if ((now - s_btn_last_change_us[i]) < (LOCAL_BTN_DEBOUNCE_MS * 1000)) {
+            continue;  /* debounce window active */
+        }
+
+        int level = gpio_get_level(s_btn_pins[i]);
+        bool pressed = (level == 0);  /* active-low */
+
+        if (pressed != s_btn_state[i]) {
+            s_btn_state[i] = pressed;
+            s_btn_last_change_us[i] = now;
+
+            /* Send button status to Board A for LED/UI */
+            send_btn_event((uint8_t)i, pressed);
+
+            /* BTN_C_HIGH also triggers a local note on Board C */
+            if (i == BTN_ID_C_HIGH) {
+                if (pressed) {
+                    ESP_LOGI(TAG, "BTN C_HIGH: NOTE_ON  note=%d", LOCAL_BTN_NOTE);
+                    ml_synth_note_on(LOCAL_BTN_NOTE, LOCAL_BTN_VELOCITY);
+                } else {
+                    ESP_LOGI(TAG, "BTN C_HIGH: NOTE_OFF note=%d", LOCAL_BTN_NOTE);
+                    ml_synth_note_off(LOCAL_BTN_NOTE, 0);
+                }
+            } else {
+                ESP_LOGI(TAG, "BTN id=%d %s", i, pressed ? "PRESS" : "RELEASE");
+            }
+        }
     }
 
-    if (level == 0 && !s_local_btn_pressed) {
-        /* Button pressed (active-low) */
-        s_local_btn_pressed = true;
-        s_local_btn_last_change_us = now;
-        ESP_LOGI(TAG, "LOCAL BTN: NOTE_ON  note=%d  vel=%d", LOCAL_BTN_NOTE, LOCAL_BTN_VELOCITY);
-        ml_synth_note_on(LOCAL_BTN_NOTE, LOCAL_BTN_VELOCITY);
-    } else if (level == 1 && s_local_btn_pressed) {
-        /* Button released */
-        s_local_btn_pressed = false;
-        s_local_btn_last_change_us = now;
-        ESP_LOGI(TAG, "LOCAL BTN: NOTE_OFF note=%d", LOCAL_BTN_NOTE);
-        ml_synth_note_off(LOCAL_BTN_NOTE, 0);
+    /* Periodic full-state re-send — prevents missed events if a
+     * UART frame is lost.  Board A always converges to correct state
+     * within BTN_RESEND_MS. */
+    if ((now - s_btn_last_resend_us) >= (BTN_RESEND_MS * 1000)) {
+        s_btn_last_resend_us = now;
+        for (int i = 0; i < NUM_BTN; i++) {
+            send_btn_event((uint8_t)i, s_btn_state[i]);
+        }
     }
 }
 
@@ -387,11 +432,15 @@ esp_err_t uart_slave_c_init(void)
     gpio_set_pull_mode(PIN_UART_TX, GPIO_FLOATING);
     gpio_set_pull_mode(PIN_UART_RX, GPIO_PULLUP_ONLY);
 
-    /* Configure local button GPIO16 as input with pull-up (active-low) */
+    /* Configure onboard buttons as inputs with pull-up (active-low) */
     gpio_config_t btn_cfg = {
         .intr_type    = GPIO_INTR_DISABLE,
         .mode         = GPIO_MODE_INPUT,
-        .pin_bit_mask = (1ULL << PIN_BTN_C_HIGH),
+        .pin_bit_mask = (1ULL << PIN_BTN_C_HIGH) |
+                        (1ULL << PIN_BTN_FN)     |
+                        (1ULL << PIN_BTN_AUX1)   |
+                        (1ULL << PIN_BTN_AUX2)   |
+                        (1ULL << PIN_BTN_AUX3),
         .pull_up_en   = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
     };

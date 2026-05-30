@@ -46,7 +46,8 @@ extern "C" {
  *    duplicate voices on retriggers (see note_on case).
  * ═══════════════════════════════════════════════════ */
 #define MAX_NOTES 24
-static uint8_t s_active_notes[MAX_NOTES];  /* ring buffer of held notes */
+static uint8_t s_active_notes[MAX_NOTES];   /* original (unshifted) notes  */
+static uint8_t s_active_shifted[MAX_NOTES]; /* shifted note sent to engine */
 static uint8_t s_active_count = 0;
 
 /* ── Octave shift (from Board A CMD_SET_OCTAVE) ── */
@@ -83,32 +84,43 @@ static void apply_fmsynth_preset(uint8_t fx_id);
 static void apply_organ_preset(uint8_t fx_id);
 
 /* ── Note‑count helpers ────────────────────────── */
-static void note_add(uint8_t note)
+static void note_add(uint8_t orig_note, uint8_t shifted_note)
 {
-    /* Don't double‑count the same note */
+    /* Don't double‑count the same original note */
     for (int i = 0; i < s_active_count; i++) {
-        if (s_active_notes[i] == note) return;
-    }
-    if (s_active_count < MAX_NOTES) {
-        s_active_notes[s_active_count++] = note;
-    }
-}
-
-static void note_remove(uint8_t note)
-{
-    for (int i = 0; i < s_active_count; i++) {
-        if (s_active_notes[i] == note) {
-            /* Compact by moving last into the slot */
-            s_active_notes[i] = s_active_notes[s_active_count - 1];
-            s_active_count--;
+        if (s_active_notes[i] == orig_note) {
+            s_active_shifted[i] = shifted_note;  /* update shifted value */
             return;
         }
     }
+    if (s_active_count < MAX_NOTES) {
+        s_active_notes[s_active_count]   = orig_note;
+        s_active_shifted[s_active_count] = shifted_note;
+        s_active_count++;
+    }
+}
+
+/* Remove an original note and return the shifted note that was
+ * sent to the engine at NoteOn time.  Returns 0 if not found. */
+static uint8_t note_remove_get_shifted(uint8_t orig_note)
+{
+    for (int i = 0; i < s_active_count; i++) {
+        if (s_active_notes[i] == orig_note) {
+            uint8_t shifted = s_active_shifted[i];
+            /* Compact by moving last into the slot */
+            s_active_notes[i]   = s_active_notes[s_active_count - 1];
+            s_active_shifted[i] = s_active_shifted[s_active_count - 1];
+            s_active_count--;
+            return shifted;
+        }
+    }
+    return 0;
 }
 
 static void note_clear(void)
 {
     s_active_count = 0;
+    /* No need to explicitly zero the arrays — count=0 means they're empty */
 }
 
 /* ═══════════════════════════════════════════════════
@@ -162,9 +174,10 @@ void ml_synth_note_on(uint8_t note, uint8_t velocity)
     if (shifted > 127) shifted = 127;
     uint8_t n = (uint8_t)shifted;
 
-    /* Track the *original* note so note_remove stays consistent
-     * even when the octave changes mid-hold. */
-    note_add(note);
+    /* Track the original note + store its shifted pitch so
+     * NoteOff always targets the exact note that was started,
+     * even if the octave changes mid‑hold (per‑note lock). */
+    note_add(note, n);
 
     switch (s_active_engine) {
     case ENGINE_EPIANO: {
@@ -196,14 +209,11 @@ void ml_synth_note_off(uint8_t note, uint8_t velocity)
 {
     (void)velocity;
 
-    /* Apply same octave shift used in ml_synth_note_on() */
-    int shifted = (int)note + (int)s_octave_shift * 12;
-    if (shifted < 0)   shifted = 0;
-    if (shifted > 127) shifted = 127;
-    uint8_t n = (uint8_t)shifted;
-
-    /* Track the *original* note — matches note_add() above */
-    note_remove(note);
+    /* Use the shifted note that was stored at NoteOn time — NOT the
+     * current octave.  This ensures the release always matches the
+     * pitch the engine is actually playing (per‑note lock). */
+    uint8_t n = note_remove_get_shifted(note);
+    if (n == 0) return;  /* note wasn't tracked, nothing to stop */
 
     switch (s_active_engine) {
     case ENGINE_EPIANO:
@@ -908,92 +918,16 @@ void ml_synth_all_notes_off(void)
 
 /* ── Octave shift ────────────────────────────────── */
 
-/* Forward a NoteOn to the active engine at the given *shifted* note
- * without touching the polyphony tracking (used for octave retrigger). */
-static void engine_note_on_raw(uint8_t shifted_note, uint8_t velocity)
-{
-    switch (s_active_engine) {
-    case ENGINE_EPIANO: {
-        float vel = (float)velocity / 127.0f;
-        s_epiano.NoteOn(MIDI_CH_EPIANO, shifted_note, vel);
-        break;
-    }
-    case ENGINE_MULTISAW:
-        MultiSawSynth_NoteOn(MIDI_CH_MULTISAW, shifted_note, velocity);
-        break;
-    case ENGINE_EASYSYNTH:
-        EasySynth_NoteOff(0, shifted_note);
-        EasySynth_NoteOn(0, shifted_note, (float)velocity / 127.0f);
-        break;
-    case ENGINE_ORGAN:
-        Organ_NoteOn(0, shifted_note, velocity);
-        break;
-    case ENGINE_FMSYNTH: {
-        float vel = (float)velocity / 127.0f;
-        FmSynth_NoteOn(0, shifted_note, vel);
-        break;
-    }
-    default:
-        break;
-    }
-}
-
-/* Forward a NoteOff to the active engine at the given *shifted* note
- * without touching the polyphony tracking (used for octave retrigger). */
-static void engine_note_off_raw(uint8_t shifted_note)
-{
-    switch (s_active_engine) {
-    case ENGINE_EPIANO:
-        s_epiano.NoteOff(MIDI_CH_EPIANO, shifted_note);
-        break;
-    case ENGINE_MULTISAW:
-        MultiSawSynth_NoteOff(MIDI_CH_MULTISAW, shifted_note);
-        break;
-    case ENGINE_EASYSYNTH:
-        EasySynth_NoteOff(0, shifted_note);
-        break;
-    case ENGINE_ORGAN:
-        Organ_NoteOff(0, shifted_note);
-        break;
-    case ENGINE_FMSYNTH:
-        FmSynth_NoteOff(0, shifted_note);
-        break;
-    default:
-        break;
-    }
-}
-
 int8_t ml_synth_set_octave(int8_t octave)
 {
     /* Clamp to reasonable range */
     if (octave < -1) octave = -1;
     if (octave >  3) octave =  3;
 
-    if (octave == s_octave_shift) {
-        return octave;  /* no change */
-    }
-
-    int8_t old_octave = s_octave_shift;
+    /* Per‑note lock: held notes keep their original pitch.
+     * Only new notes (via ml_synth_note_on) will use the new octave.
+     * No retrigger needed — just store the value. */
     s_octave_shift = octave;
-
-    /* Retrigger all currently held notes at the new octave.
-     * s_active_notes stores *original* (unshifted) note numbers,
-     * so we compute old and new shifted values from each. */
-    for (int i = 0; i < s_active_count; i++) {
-        uint8_t orig = s_active_notes[i];
-
-        int old_n = (int)orig + (int)old_octave * 12;
-        if (old_n < 0) old_n = 0;
-        if (old_n > 127) old_n = 127;
-
-        int new_n = (int)orig + (int)octave * 12;
-        if (new_n < 0) new_n = 0;
-        if (new_n > 127) new_n = 127;
-
-        engine_note_off_raw((uint8_t)old_n);
-        engine_note_on_raw((uint8_t)new_n, 100);
-    }
-
     return s_octave_shift;
 }
 

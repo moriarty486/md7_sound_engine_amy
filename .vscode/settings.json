@@ -1,7 +1,7 @@
 {
   "idf.currentSetup": "/Users/steve/.espressif/v5.5.3/esp-idf",
   "idf.flashType": "UART",
-  "idf.port": "/dev/tty.usbmodem124401",
+  "idf.port": "/dev/tty.usbmodem124101",
   "clangd.path": "/Users/steve/.espressif/tools/esp-clang/esp-19.1.2_20250312/esp-clang/bin/clangd",
   "clangd.arguments": [
     "--background-index",
@@ -13,6 +13,6 @@
   ],
   "idf.customExtraVars": {
     "IDF_TARGET": "esp32s3",
-    "OPENOCD_USB_ADAPTER_LOCATION": "0-1.2.4.2"
+    "OPENOCD_USB_ADAPTER_LOCATION": "0-1.2.4.1"
   }
 }
