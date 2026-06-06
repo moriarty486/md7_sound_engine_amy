@@ -63,6 +63,7 @@ static const int s_btn_pins[NUM_BTN] = {
 static bool     s_btn_state[NUM_BTN];        /* current debounced state */
 static int64_t  s_btn_last_change_us[NUM_BTN];
 static int64_t  s_btn_last_resend_us = 0;    /* periodic re-send timer */
+static bool     s_muted = false;             /* Phase 1.1: mute local notes */
 
 /* Send a button event frame to Board A */
 static void send_btn_event(uint8_t btn_id, bool pressed)
@@ -90,11 +91,11 @@ static void local_btn_poll(void)
             /* Send button status to Board A for LED/UI */
             send_btn_event((uint8_t)i, pressed);
 
-            /* BTN_C_HIGH also triggers a local note on Board C */
+            /* BTN_C_HIGH also triggers a local note on Board C (unless muted) */
             if (i == BTN_ID_C_HIGH) {
-                if (pressed) {
+                if (pressed && !s_muted) {
                     ml_synth_note_on(LOCAL_BTN_NOTE, LOCAL_BTN_VELOCITY);
-                } else {
+                } else if (!pressed) {
                     ml_synth_note_off(LOCAL_BTN_NOTE, 0);
                 }
             }
@@ -307,6 +308,13 @@ static void handle_command(const uint8_t *buf, int len)
     case CMD_PING:
         s_last_ping_rx_us = esp_timer_get_time();
         uart_slave_send_pong();
+        break;
+
+    case CMD_SET_MUTE:
+        if (len >= 2) {
+            s_muted = (buf[1] != 0);
+            ESP_LOGI(TAG, "MUTE: %s", s_muted ? "ON" : "OFF");
+        }
         break;
 
     default:

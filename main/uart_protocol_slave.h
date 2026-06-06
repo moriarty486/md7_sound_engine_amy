@@ -30,6 +30,7 @@
 #define CMD_LOOPER_CTL         0x38  /* + track(1) + action(1) */
 #define CMD_SET_DRUM_PATTERN   0x39  /* + pattern(1) */
 #define CMD_ALL_NOTES_OFF      0x3A  /* panic */
+#define CMD_SET_MUTE            0x3B  /* + mute(1): 0=unmute, 1=mute local notes */
 #define CMD_SET_SOUND_FX       0x3C  /* + sound_fx_id(1) — select sound effect engine */
 #define CMD_KEYPRESS_BITS      0x3D  /* + mask_lo(1) + mask_hi(1) — 12-bit keypress bitmask for low‑latency scan‑rate updates */
 #define CMD_BTN_EVENT          0x3E  /* Board C→A: + btn_id(1) + state(1) */
