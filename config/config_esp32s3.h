@@ -41,6 +41,8 @@
 #define SAMPLER_STATIC_BUFFER_SIZE  512
 #define SAMPLER_DYNAMIC_BUFFER_SIZE (1024 * 16)
 // #define REVERB_ENABLED
+/* NOTE: REVERB_ENABLED requires recompiling ML_SynthTools.a with reverb support.
+   Effects parameter UART commands are routed but act as no-ops until then. */
 
 /*
  * include the board configuration

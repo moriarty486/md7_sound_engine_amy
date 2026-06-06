@@ -1,7 +1,7 @@
 {
   "idf.currentSetup": "/Users/steve/.espressif/v5.5.3/esp-idf",
   "idf.flashType": "UART",
-  "idf.port": "/dev/tty.usbmodem124101",
+  "idf.port": "/dev/tty.usbmodem124201",
   "clangd.path": "/Users/steve/.espressif/tools/esp-clang/esp-19.1.2_20250312/esp-clang/bin/clangd",
   "clangd.arguments": [
     "--background-index",

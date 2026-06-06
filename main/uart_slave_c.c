@@ -93,14 +93,10 @@ static void local_btn_poll(void)
             /* BTN_C_HIGH also triggers a local note on Board C */
             if (i == BTN_ID_C_HIGH) {
                 if (pressed) {
-                    ESP_LOGI(TAG, "BTN C_HIGH: NOTE_ON  note=%d", LOCAL_BTN_NOTE);
                     ml_synth_note_on(LOCAL_BTN_NOTE, LOCAL_BTN_VELOCITY);
                 } else {
-                    ESP_LOGI(TAG, "BTN C_HIGH: NOTE_OFF note=%d", LOCAL_BTN_NOTE);
                     ml_synth_note_off(LOCAL_BTN_NOTE, 0);
                 }
-            } else {
-                ESP_LOGI(TAG, "BTN id=%d %s", i, pressed ? "PRESS" : "RELEASE");
             }
         }
     }
@@ -156,8 +152,8 @@ static esp_err_t uart_slave_send_framed_response(uint8_t cmd,
         off += snprintf(hex_buf + off, sizeof(hex_buf) - off,
                         "%02X ", frame[i]);
     }
-    if (cmd != CMD_PONG) {
-        ESP_LOGI(TAG, "TX cmd=0x%02X frame[%d]: %s", cmd, (int)pos, hex_buf);
+    if (cmd != CMD_PONG && cmd != CMD_BTN_EVENT) {
+        ESP_LOGD(TAG, "TX cmd=0x%02X frame[%d]: %s", cmd, (int)pos, hex_buf);
     }
 
     int sent = uart_write_bytes(UART_PORT, (const char *)frame, pos);
@@ -231,7 +227,7 @@ static void handle_command(const uint8_t *buf, int len)
     switch (cmd) {
     case CMD_NOTE_ON:
         if (len >= 3) {
-            ESP_LOGI(TAG, "DISPATCH: NOTE_ON  note=%d  velocity=%d",
+            ESP_LOGD(TAG, "DISPATCH: NOTE_ON  note=%d  velocity=%d",
                      buf[1], buf[2]);
             ml_synth_note_on(buf[1], buf[2]);
             /* ACK back to Board A */
@@ -242,7 +238,7 @@ static void handle_command(const uint8_t *buf, int len)
 
     case CMD_NOTE_OFF:
         if (len >= 3) {
-            ESP_LOGI(TAG, "DISPATCH: NOTE_OFF  note=%d  velocity=%d",
+            ESP_LOGD(TAG, "DISPATCH: NOTE_OFF  note=%d  velocity=%d",
                      buf[1], buf[2]);
             ml_synth_note_off(buf[1], buf[2]);
             /* ACK back to Board A */
@@ -253,20 +249,20 @@ static void handle_command(const uint8_t *buf, int len)
 
     case CMD_SET_PARAM:
         if (len >= 3) {
-            ESP_LOGI(TAG, "DISPATCH: SET_PARAM  id=%d  value=%d",
+            ESP_LOGD(TAG, "DISPATCH: SET_PARAM  id=%d  value=%d",
                      buf[1], buf[2]);
             ml_synth_set_param(buf[1], buf[2]);
         }
         break;
 
     case CMD_ALL_NOTES_OFF:
-        ESP_LOGI(TAG, "DISPATCH: ALL_NOTES_OFF");
+        ESP_LOGD(TAG, "DISPATCH: ALL_NOTES_OFF");
         ml_synth_all_notes_off();
         break;
 
     case CMD_SET_SOUND_FX:
         if (len >= 2) {
-            ESP_LOGI(TAG, "DISPATCH: SET_SOUND_FX  id=%d", buf[1]);
+            ESP_LOGD(TAG, "DISPATCH: SET_SOUND_FX  id=%d", buf[1]);
             ml_synth_set_sound_fx(buf[1]);
         }
         break;
@@ -275,7 +271,7 @@ static void handle_command(const uint8_t *buf, int len)
         if (len >= 2) {
             int8_t oct = (int8_t)buf[1];
             ml_synth_set_octave(oct);
-            ESP_LOGI(TAG, "DISPATCH: SET_OCTAVE  octave=%d", oct);
+            ESP_LOGD(TAG, "DISPATCH: SET_OCTAVE  octave=%d", oct);
         }
         break;
 
@@ -303,7 +299,7 @@ static void handle_command(const uint8_t *buf, int len)
         break;
 
     case CMD_REQ_STATUS: {
-        ESP_LOGI(TAG, "DISPATCH: REQ_STATUS — sending response");
+        ESP_LOGD(TAG, "DISPATCH: REQ_STATUS — sending response");
         uart_slave_send_status_response();
         break;
     }
@@ -324,7 +320,7 @@ static void handle_command(const uint8_t *buf, int len)
 static void uart_slave_rx_task(void *pvParameters)
 {
     (void)pvParameters;
-    ESP_LOGI(TAG, "UART slave RX task started (baud=%d)", UART_BAUD_DEFAULT);
+ESP_LOGD(TAG, "UART slave RX task started (baud=%d)", UART_BAUD_DEFAULT);
 
     typedef enum { RXS_SYNC, RXS_LEN, RXS_DATA, RXS_CS } rx_state_t;
     static rx_state_t state = RXS_SYNC;

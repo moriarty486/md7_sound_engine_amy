@@ -10,6 +10,9 @@
  */
 #include "ml_synth_bridge.h"
 #include "uart_protocol_slave.h"
+#include "esp_log.h"
+
+static const char *BRIDGE_TAG = "ML_BRIDGE";
 
 #include <easySynth.h>
 #include <ml_epiano.h>
@@ -248,6 +251,8 @@ void ml_synth_set_param(uint8_t param_id, uint8_t value)
     case PARAM_VOLUME:
         /* Master volume — handled in audio processing loop */
         break;
+
+    /* ── ML_EPiano engine parameters ──────────── */
     case PARAM_QUICK_DAMP_VALUE:
         s_epiano.SetQuickDamping(val);
         break;
@@ -263,6 +268,35 @@ void ml_synth_set_param(uint8_t param_id, uint8_t value)
     case PARAM_SOUND_C2:
         s_epiano.SetCurve2(val);
         break;
+
+    /* ── Effects chain parameters (Phase 0.2) ────
+     *  ML_SynthTools library is precompiled without REVERB_ENABLED.
+     *  These parameters are received and routed, but audio effect
+     *  processing is a no-op until the library is recompiled with
+     *  reverb/delay support.  The logging below confirms UART→param
+     *  round-trip works end-to-end. */
+    case PARAM_FX_TYPE:
+        ESP_LOGI(BRIDGE_TAG, "FX_TYPE: %d (no-op — library lacks effect support)", value);
+        break;
+    case PARAM_FX_MIX:
+        ESP_LOGI(BRIDGE_TAG, "FX_MIX (reverb wet/dry): %d (no-op)", value);
+        break;
+    case PARAM_FX_TIME:
+        ESP_LOGI(BRIDGE_TAG, "FX_TIME (delay length): %d (no-op)", value);
+        break;
+    case PARAM_FX_FEEDBACK:
+        ESP_LOGI(BRIDGE_TAG, "FX_FEEDBACK (delay feedback): %d (no-op)", value);
+        break;
+    case PARAM_FX_RATE:
+        ESP_LOGI(BRIDGE_TAG, "FX_RATE (mod rate): %d (no-op)", value);
+        break;
+    case PARAM_FILTER_CUTOFF:
+        ESP_LOGI(BRIDGE_TAG, "FILTER_CUTOFF: %d (no-op)", value);
+        break;
+    case PARAM_FILTER_RES:
+        ESP_LOGI(BRIDGE_TAG, "FILTER_RES: %d (no-op)", value);
+        break;
+
     default:
         break;
     }
