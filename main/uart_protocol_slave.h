@@ -34,6 +34,8 @@
 #define CMD_SET_SOUND_FX       0x3C  /* + sound_fx_id(1) — select sound effect engine */
 #define CMD_KEYPRESS_BITS      0x3D  /* + mask_lo(1) + mask_hi(1) — 12-bit keypress bitmask for low‑latency scan‑rate updates */
 #define CMD_BTN_EVENT          0x3E  /* Board C→A: + btn_id(1) + state(1) */
+#define CMD_SET_SPEAKER_VOL     0x3F  /* + vol_pct(1): speaker output volume 0-100 */
+#define CMD_SET_HP_VOL          0x40  /* + vol_pct(1): headphone output volume 0-100 */
 #define CMD_ACK_KEYPRESS       0xFD  /* Board C → A: ack for note on/off, + note(1) (legacy, deprecated) */
 #define CMD_PING               0xFF  /* connection check → PONG */
 #define CMD_PONG               0xFE  /* response to PING */

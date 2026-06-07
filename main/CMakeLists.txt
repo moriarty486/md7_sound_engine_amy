@@ -11,6 +11,7 @@ idf_component_register(
         "uart_slave_c.c"
         "ml_synth_bridge.cpp"
         "es8388_driver.c"
+        "es8388_bridge.cpp"
         "${PROJECT_ROOT}/ml_synth_sampler_example.cpp"
         "${PROJECT_ROOT}/loaddata_examples.cpp"
         "${PROJECT_ROOT}/ml_inline.cpp"

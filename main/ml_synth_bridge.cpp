@@ -77,6 +77,7 @@ static synth_engine_t s_active_engine = ENGINE_EPIANO;
 static uint8_t        s_cpu_load_pct  = 0;
 static bool           s_underrun      = false;
 static uint8_t        s_current_fx    = 0;
+static float          s_master_volume = 1.0f;  /* 0.0–1.0, applied in process */
 
 /* ── Forward declarations ──────────────────────── */
 static void apply_sound_fx_preset(uint8_t fx_id);
@@ -249,7 +250,8 @@ void ml_synth_set_param(uint8_t param_id, uint8_t value)
 
     switch (param_id) {
     case PARAM_VOLUME:
-        /* Master volume — handled in audio processing loop */
+        s_master_volume = val;  /* applied in ml_synth_process */
+        ESP_LOGI(BRIDGE_TAG, "Master volume: %d (%.2f)", value, (double)val);
         break;
 
     /* ── ML_EPiano engine parameters ──────────── */
@@ -1084,10 +1086,16 @@ void ml_synth_process(float *left, float *right, int len)
         for (int n = 0; n < len; n++) {
             float vl = fast_tanh(left[n]  * gain);
             float vr = fast_tanh(right[n] * gain);
-            /* Hard safety clamp — fast_tanh stays within [‑1,1] but
-             * floating‑point rounding can produce ±1.0000001f. */
             left[n]  = (vl >  1.0f) ?  1.0f : ((vl < -1.0f) ? -1.0f : vl);
             right[n] = (vr >  1.0f) ?  1.0f : ((vr < -1.0f) ? -1.0f : vr);
+        }
+    }
+
+    /* Master volume (from Settings → Speaker Vol / HP Vol) */
+    if (s_master_volume < 0.999f) {
+        for (int n = 0; n < len; n++) {
+            left[n]  *= s_master_volume;
+            right[n] *= s_master_volume;
         }
     }
 }

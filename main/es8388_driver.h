@@ -17,6 +17,14 @@ extern "C" {
  */
 esp_err_t es8388_init(void);
 
+/** Set speaker output volume (ROUT2/LOUT2).
+ *  pct: 0–100 (maps to 0.0–1.0 on ES8388) */
+void es8388_set_speaker_vol(uint8_t pct);
+
+/** Set headphone output volume (ROUT1/LOUT1).
+ *  pct: 0–100 (maps to 0.0–1.0 on ES8388) */
+void es8388_set_hp_vol(uint8_t pct);
+
 #ifdef __cplusplus
 }
 #endif

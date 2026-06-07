@@ -37,6 +37,9 @@
 /* C→C++ bridge — forwards commands to the Sampler engine */
 #include "ml_synth_bridge.h"
 
+/* ES8388 codec volume control */
+#include "es8388_driver.h"
+
 static const char *TAG = "UART_SLAVE_C";
 
 /* ── Forward declarations ───────────────────────────── */
@@ -314,6 +317,20 @@ static void handle_command(const uint8_t *buf, int len)
         if (len >= 2) {
             s_muted = (buf[1] != 0);
             ESP_LOGI(TAG, "MUTE: %s", s_muted ? "ON" : "OFF");
+        }
+        break;
+
+    case CMD_SET_SPEAKER_VOL:
+        if (len >= 2) {
+            ESP_LOGI(TAG, "DISPATCH: SET_SPEAKER_VOL  pct=%d", buf[1]);
+            es8388_set_speaker_vol(buf[1]);
+        }
+        break;
+
+    case CMD_SET_HP_VOL:
+        if (len >= 2) {
+            ESP_LOGI(TAG, "DISPATCH: SET_HP_VOL  pct=%d", buf[1]);
+            es8388_set_hp_vol(buf[1]);
         }
         break;
 

@@ -39,6 +39,8 @@
 #define CMD_LOOPER_CTL         0x38  /* + track(1) + action(1) */
 #define CMD_SET_DRUM_PATTERN   0x39  /* + pattern(1) */
 #define CMD_ALL_NOTES_OFF      0x3A  /* panic */
+#define CMD_SET_SPEAKER_VOL     0x3F  /* + vol_pct(1): speaker volume 0-100 */
+#define CMD_SET_HP_VOL          0x40  /* + vol_pct(1): headphone volume 0-100 */
 
 /* ── Enums ──────────────────────────────────────── */
 typedef enum {
