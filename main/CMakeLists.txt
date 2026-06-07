@@ -22,6 +22,8 @@ idf_component_register(
     INCLUDE_DIRS
         "${PROJECT_ROOT}"
         "${PROJECT_ROOT}/config"
+    LDFRAGMENTS
+        "linker.lf"
     PRIV_REQUIRES arduino ML_SynthTools
 )
 
