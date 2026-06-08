@@ -234,9 +234,6 @@ static void handle_command(const uint8_t *buf, int len)
             ESP_LOGD(TAG, "DISPATCH: NOTE_ON  note=%d  velocity=%d",
                      buf[1], buf[2]);
             ml_synth_note_on(buf[1], buf[2]);
-            /* ACK back to Board A */
-            uint8_t ack_data[1] = { buf[1] };
-            uart_slave_send_framed_response(CMD_ACK_KEYPRESS, ack_data, 1);
         }
         break;
 
@@ -245,9 +242,6 @@ static void handle_command(const uint8_t *buf, int len)
             ESP_LOGD(TAG, "DISPATCH: NOTE_OFF  note=%d  velocity=%d",
                      buf[1], buf[2]);
             ml_synth_note_off(buf[1], buf[2]);
-            /* ACK back to Board A */
-            uint8_t ack_data[1] = { buf[1] };
-            uart_slave_send_framed_response(CMD_ACK_KEYPRESS, ack_data, 1);
         }
         break;
 
