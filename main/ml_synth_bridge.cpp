@@ -1262,15 +1262,17 @@ void ml_synth_process(float *left, float *right, int len)
     }
 
     case ENGINE_SAMPLER: {
-        /* Sampler outputs Q1_14 stereo — convert to float */
+        /* Sampler outputs Q1_14 stereo — convert to float.
+         * SoundFont samples are often normalised conservatively;
+         * apply 4× pre-gain to match the other engines' loudness. */
         Q1_14 buf_l[256];
         Q1_14 buf_r[256];
         memset(buf_l, 0, (size_t)len * sizeof(Q1_14));
         memset(buf_r, 0, (size_t)len * sizeof(Q1_14));
         Sampler_Process(buf_l, buf_r, (uint32_t)len);
         for (int n = 0; n < len; n++) {
-            left[n]  = (float)buf_l[n].s16 / 16384.0f;
-            right[n] = (float)buf_r[n].s16 / 16384.0f;
+            left[n]  = (float)buf_l[n].s16 * (4.0f / 16384.0f);
+            right[n] = (float)buf_r[n].s16 * (4.0f / 16384.0f);
         }
         break;
     }
