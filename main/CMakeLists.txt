@@ -10,6 +10,8 @@ idf_component_register(
         "main.cpp"
         "uart_slave_c.c"
         "ml_synth_bridge.cpp"
+        "sd_card_bridge.cpp"
+        "wrap_sampler.cpp"
         "es8388_driver.c"
         "es8388_bridge.cpp"
         "${PROJECT_ROOT}/ml_synth_sampler_example.cpp"

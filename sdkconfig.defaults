@@ -28,6 +28,10 @@ CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 # Partition table - use single factory app (large) to fit the binary
 CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
 
+# FATFS - enable long filename support for SD card
+CONFIG_FATFS_LFN_HEAP=y
+CONFIG_FATFS_MAX_LFN=255
+
 # CPU frequency
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 

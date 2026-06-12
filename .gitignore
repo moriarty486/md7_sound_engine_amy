@@ -47,3 +47,5 @@ sdkconfig.old
 # macOS
 .DS_Store
 .esp_toolbar_cmd.sh
+.esp_toolbar_cmd.sh
+.esp_toolbar_cmd.sh

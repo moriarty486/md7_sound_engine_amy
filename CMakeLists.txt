@@ -16,3 +16,10 @@ add_compile_definitions(
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(ml_synth_sampler_example)
+
+# Wrap Sampler_NewSample/ClearAllSamples to bypass the hardcoded
+# 239-sample limit.  Use C++ mangled names because sf_to_sampler.cpp
+# calls these with C++ linkage (the header lacks extern "C").
+target_link_options(${CMAKE_PROJECT_NAME}.elf PUBLIC
+    -Wl,--wrap=_Z17Sampler_NewSamplev
+    -Wl,--wrap=_Z23Sampler_ClearAllSamplesv)

@@ -19,8 +19,10 @@ static const char *BRIDGE_TAG = "ML_BRIDGE";
 #include <ml_multi_saw.h>
 #include <ml_fm.h>
 #include <ml_organ.h>
+#include <ml_sampler.h>
 #include <ml_types.h>
 
+#include <esp_heap_caps.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -71,13 +73,14 @@ static inline float fast_tanh(float x)
 /* ── Global engine instances ───────────────────── */
 static ML_EPiano     s_epiano;
 static uint8_t       s_multisaw_initialised = 0;
+static uint8_t       s_sampler_initialised  = 0;
 
 /* ── Local state ───────────────────────────────── */
 static synth_engine_t s_active_engine = ENGINE_EPIANO;
 static uint8_t        s_cpu_load_pct  = 0;
 static bool           s_underrun      = false;
 static uint8_t        s_current_fx    = 0;
-static float          s_master_volume = 1.0f;  /* 0.0–1.0, applied in process */
+static float          s_master_volume = 0.88f;  /* -1 dB headroom */
 
 /* ── Forward declarations ──────────────────────── */
 static void apply_sound_fx_preset(uint8_t fx_id);
@@ -86,6 +89,7 @@ static void multisaw_process_to_float(float *left, float *right, int len);
 static void apply_easysynth_preset(uint8_t fx_id);
 static void apply_fmsynth_preset(uint8_t fx_id);
 static void apply_organ_preset(uint8_t fx_id);
+static void apply_sampler_preset(uint8_t fx_id);
 
 /* ── Note‑count helpers ────────────────────────── */
 static void note_add(uint8_t orig_note, uint8_t shifted_note)
@@ -155,6 +159,44 @@ void ml_synth_init(void)
     Organ_Setup(SAMPLE_RATE);
     printf("[BRIDGE] Organ init done @ %.0f Hz\n", (double)SAMPLE_RATE);
 
+    /* Sampler — multi-sample playback engine.
+     * Sampler_Init internally resets the buffer config, so
+     * Sampler_SetSampleBuffer MUST be called AFTER Init. */
+    if (!s_sampler_initialised) {
+        s_sampler_initialised = 1;
+
+        Sampler_Init(SAMPLE_RATE);
+
+        /* Register the buffer that was allocated in setup().
+         * Must happen AFTER Sampler_Init because Init resets
+         * the internal buffer config to zero. */
+        {
+            extern int16_t *sample_buffer;
+            if (sample_buffer != NULL) {
+                /* sample_buffer points to ps_calloc'd memory
+                 * from setup().  Size is all free PSRAM (~8 MB). */
+                Sampler_SetSampleBuffer((uint8_t *)sample_buffer,
+                                        8 * 1024 * 1024);
+                printf("[BRIDGE] Sampler buffer registered (from setup())\n");
+            } else {
+                printf("[BRIDGE] WARNING: sample_buffer is NULL — "
+                       "SF2/WAV loading will fail\n");
+            }
+        }
+
+        printf("[BRIDGE] Sampler init done @ %.0f Hz\n", (double)SAMPLE_RATE);
+        printf("[BRIDGE] Sampler status: max=%" PRIu32
+               " free=%" PRIu32 " used=%" PRIu32 "\n",
+               Sampler_GetMaxSpace(), Sampler_GetFreeSpace(),
+               Sampler_GetUsedSpace());
+
+        /* NOTE: The precompiled libML_SynthTools.a has a hardcoded
+         * limit of 239 samples (movi a8, 239 in Sampler_NewSample).
+         * We do NOT load a built-in sine — every slot is reserved
+         * for SD-card SF2/WAV samples.  If no samples are loaded,
+         * the sampler will be silent until the user loads one. */
+    }
+
     /* ML_EPiano — Init required before use */
     s_epiano.setSampleRate(SAMPLE_RATE);
     printf("[BRIDGE] ML_EPiano init done @ %.0f Hz\n", (double)SAMPLE_RATE);
@@ -204,6 +246,9 @@ void ml_synth_note_on(uint8_t note, uint8_t velocity)
         FmSynth_NoteOn(0, n, vel);
         break;
     }
+    case ENGINE_SAMPLER:
+        Sampler_NoteOn(0, n, velocity);
+        break;
     default:
         break;
     }
@@ -234,6 +279,9 @@ void ml_synth_note_off(uint8_t note, uint8_t velocity)
         break;
     case ENGINE_FMSYNTH:
         FmSynth_NoteOff(0, n);
+        break;
+    case ENGINE_SAMPLER:
+        Sampler_NoteOff(0, n);
         break;
     default:
         break;
@@ -319,48 +367,25 @@ void ml_synth_set_param(uint8_t param_id, uint8_t value)
 static synth_engine_t engine_for_fx(uint8_t fx_id)
 {
     switch (fx_id) {
-    /* ── Analog — MultiSawSynth ────────────────── */
-    case SOUND_FX_MULTISAW_SAW:
-    case SOUND_FX_MULTISAW_SINE:
-    case SOUND_FX_MULTISAW_TRIANGLE:
-    case SOUND_FX_MULTISAW_SQUARE:
-    case SOUND_FX_MULTISAW_JUNO_POLY:
-    case SOUND_FX_MULTISAW_ROBBO:
-    case SOUND_FX_MULTISAW_SAWSQUARE:
-    case SOUND_FX_MULTISAW_SHUTTER:
-        return ENGINE_MULTISAW;
+    /* ── MultiSawSynth (0-4) ── */
+    case 0 ... 4:   return ENGINE_MULTISAW;
 
-    /* ── EasySynth wavetable timbres ────────────── */
-    case SOUND_FX_EASYSYNTH_VIBRAPHONE:
-    case SOUND_FX_EASYSYNTH_BRASS:
-    case SOUND_FX_EASYSYNTH_CLARINET:
-    case SOUND_FX_EASYSYNTH_HARP:
-        return ENGINE_EASYSYNTH;
+    /* ── EasySynth (5-12) ── */
+    case 5 ... 12:  return ENGINE_EASYSYNTH;
 
-    /* ── ML_EPiano physical model ───────────────── */
-    case SOUND_FX_EPIANO_PIANO:
-    case SOUND_FX_EPIANO_STRINGS:
-    case SOUND_FX_EPIANO_FLUTE:
-    case SOUND_FX_EPIANO_WURLI:
-    case SOUND_FX_EPIANO_VOX_AHH:
-    case SOUND_FX_EPIANO_ACOUSTIC:
-    case SOUND_FX_EPIANO_HUMMING:
-    case SOUND_FX_EPIANO_OCEAN_PAD:
-        return ENGINE_EPIANO;
+    /* ── ML_EPiano (13-18) ── */
+    case 13 ... 18: return ENGINE_EPIANO;
 
-    /* ── FmSynth — 4-op YM2612-style FM ───────── */
-    case SOUND_FX_FMSYNTH_EPIANO:
-    case SOUND_FX_FMSYNTH_BELL:
-        return ENGINE_FMSYNTH;
+    /* ── FmSynth (19-26) ── */
+    case 19 ... 26: return ENGINE_FMSYNTH;
 
-    /* ── Organ — tonewheel drawbar engine ──────── */
-    case SOUND_FX_ORGAN_JAZZ:
-    case SOUND_FX_ORGAN_FULL:
-    case SOUND_FX_ORGAN_SOFT:
-        return ENGINE_ORGAN;
+    /* ── Organ (27-30) ── */
+    case 27 ... 30: return ENGINE_ORGAN;
 
-    default:
-        return ENGINE_EPIANO;
+    /* ── Sampler (31-34) ── */
+    case 31 ... 34: return ENGINE_SAMPLER;
+
+    default:        return ENGINE_EPIANO;
     }
 }
 
@@ -378,60 +403,24 @@ static void apply_multisaw_preset(uint8_t fx_id)
     uint8_t detune, count, profile;
 
     switch (fx_id) {
-    case SOUND_FX_MULTISAW_SAW:
-        /* Bright, buzzy, harmonically rich */
-        detune = 20;   count = 3;   profile = 25;
-        printf("[BRIDGE] MultiSawSynth → Analog Saw\n");
-        break;
-
-    case SOUND_FX_MULTISAW_SINE:
-        /* Pure, clean fundamental tone */
-        detune = 2;    count = 1;   profile = 5;
-        printf("[BRIDGE] MultiSawSynth → Analog Sine\n");
-        break;
-
-    case SOUND_FX_MULTISAW_TRIANGLE:
-        /* Soft, mellow, flute-like */
-        detune = 10;   count = 2;   profile = 12;
-        printf("[BRIDGE] MultiSawSynth → Analog Triangle\n");
-        break;
-
-    case SOUND_FX_MULTISAW_SQUARE:
-        /* Hollow, retro, 8-bit character */
-        detune = 30;   count = 3;   profile = 102;
-        printf("[BRIDGE] MultiSawSynth → Analog Square\n");
-        break;
-
-    case SOUND_FX_MULTISAW_JUNO_POLY:
-        /* Classic Juno-106 polysynth pad — wide + chorus-like */
-        detune = 38;   count = 4;   profile = 115;
-        printf("[BRIDGE] MultiSawSynth → Juno Poly\n");
-        break;
-
-    case SOUND_FX_MULTISAW_ROBBO:
-        /* Punchy synth bass — tight detune, heavy low end with sub-octave */
-        detune = 12;   count = 2;   profile = 20;
-        printf("[BRIDGE] MultiSawSynth → Robbo Bass\n");
-        break;
-
-    case SOUND_FX_MULTISAW_SAWSQUARE:
-        /* Layered saw + square — wide detune mimics layering */
-        detune = 51;   count = 4;   profile = 76;
-        printf("[BRIDGE] MultiSawSynth → SawSquare\n");
-        break;
-
-    case SOUND_FX_MULTISAW_SHUTTER:
-        /* Percussive, clicky hit — tight transient, wide detune for
-         * noise-like spread */
-        detune = 76;   count = 3;   profile = 5;
-        printf("[BRIDGE] MultiSawSynth → Shutter\n");
-        break;
-
+    case SOUND_FX_MULTISAW_SAW:   /* 0: bright buzzy saw */
+        detune = 25;   count = 4;   profile = 30;
+        printf("[BRIDGE] MultiSawSynth → Analog Saw\n"); break;
+    case SOUND_FX_MULTISAW_JUNO_POLY: /* 1: ultra-wide chorus */
+        detune = 55;   count = 4;   profile = 127;
+        printf("[BRIDGE] MultiSawSynth → Juno Poly\n"); break;
+    case SOUND_FX_MULTISAW_ROBBO:  /* 2: deep sub bass */
+        detune = 8;    count = 1;   profile = 10;
+        printf("[BRIDGE] MultiSawSynth → Robbo Bass\n"); break;
+    case SOUND_FX_MULTISAW_SAWSQUARE: /* 3: aggressive layered */
+        detune = 70;   count = 4;   profile = 90;
+        printf("[BRIDGE] MultiSawSynth → SawSquare\n"); break;
+    case SOUND_FX_MULTISAW_SHUTTER: /* 4: noise percussion */
+        detune = 100;  count = 4;   profile = 2;
+        printf("[BRIDGE] MultiSawSynth → Shutter\n"); break;
     default:
-        /* Safe default */
         detune = 15;   count = 3;   profile = 25;
-        printf("[BRIDGE] MultiSawSynth → Default (ID=%d)\n", fx_id);
-        break;
+        printf("[BRIDGE] MultiSawSynth → Default\n"); break;
     }
 
     MultiSawSynth_SetDetune(detune);
@@ -466,12 +455,6 @@ static void apply_epiano_preset(uint8_t fx_id)
         curve = 0.20f; curve2 = 0.25f;
         printf("[BRIDGE] ML_EPiano → Strings\n");
         break;
-    case SOUND_FX_EPIANO_FLUTE:
-        /* Airy, breathy woodwind */
-        damp = 0.30f; dampThr = 0.12f; mod = 0.04f;
-        curve = 0.10f; curve2 = 0.15f;
-        printf("[BRIDGE] ML_EPiano → Flute\n");
-        break;
     case SOUND_FX_EPIANO_WURLI:
         /* Wurlitzer electric piano */
         damp = 0.08f; dampThr = 0.60f; mod = 0.30f;
@@ -489,12 +472,6 @@ static void apply_epiano_preset(uint8_t fx_id)
         damp = 0.07f; dampThr = 0.55f; mod = 0.03f;
         curve = 0.50f; curve2 = 0.15f;
         printf("[BRIDGE] ML_EPiano → Acoustic\n");
-        break;
-    case SOUND_FX_EPIANO_HUMMING:
-        /* Soft human humming */
-        damp = 0.55f; dampThr = 0.08f; mod = 0.14f;
-        curve = 0.06f; curve2 = 0.22f;
-        printf("[BRIDGE] ML_EPiano → Humming\n");
         break;
     case SOUND_FX_EPIANO_OCEAN_PAD:
         /* Ambient noise + FM wash — soft slow swell, wide modulation */
@@ -541,49 +518,84 @@ static void apply_easysynth_preset(uint8_t fx_id)
         break;
 
     case SOUND_FX_EASYSYNTH_BRASS:
-        /* Bright brass: saw wave, fast attack, medium release */
         EasySynth_SetWaveForm(0, 2.0f);   /* saw */
-        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_ATTACK,  0.03f);
-        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_DECAY,   0.15f);
-        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_SUSTAIN,  0.75f);
-        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_RELEASE, 0.4f);
-        EasySynth_SetParam(EASYSYNTH_PARAM_FIL_ENV_ATTACK,  0.02f);
-        EasySynth_SetParam(EASYSYNTH_PARAM_FIL_ENV_DECAY,   0.2f);
-        EasySynth_SetParam(EASYSYNTH_PARAM_FIL_ENV_SUSTAIN,  0.1f);
-        EasySynth_SetParam(EASYSYNTH_PARAM_FIL_ENV_RELEASE, 0.3f);
-        EasySynth_SetParam(EASYSYNTH_PARAM_MAIN_FILT_CUTOFF, 0.55f);
-        EasySynth_SetParam(EASYSYNTH_PARAM_MAIN_FILT_RESO,  0.08f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_ATTACK,  0.02f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_DECAY,   0.12f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_SUSTAIN,  0.70f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_RELEASE, 0.35f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_MAIN_FILT_CUTOFF, 0.70f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_MAIN_FILT_RESO,  0.10f);
         printf("[BRIDGE] EasySynth → Brass\n");
         break;
 
     case SOUND_FX_EASYSYNTH_CLARINET:
-        /* Warm woodwind: pulse wave, soft attack, medium resonance */
         EasySynth_SetWaveForm(0, 6.0f);   /* pulse */
-        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_ATTACK,  0.06f);
-        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_DECAY,   0.1f);
-        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_SUSTAIN,  0.7f);
-        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_RELEASE, 0.5f);
-        EasySynth_SetParam(EASYSYNTH_PARAM_FIL_ENV_ATTACK,  0.04f);
-        EasySynth_SetParam(EASYSYNTH_PARAM_FIL_ENV_DECAY,   0.3f);
-        EasySynth_SetParam(EASYSYNTH_PARAM_FIL_ENV_SUSTAIN,  0.05f);
-        EasySynth_SetParam(EASYSYNTH_PARAM_MAIN_FILT_CUTOFF, 0.4f);
-        EasySynth_SetParam(EASYSYNTH_PARAM_MAIN_FILT_RESO,  0.12f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_ATTACK,  0.10f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_DECAY,   0.20f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_SUSTAIN,  0.55f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_RELEASE, 0.60f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_MAIN_FILT_CUTOFF, 0.35f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_MAIN_FILT_RESO,  0.20f);
         printf("[BRIDGE] EasySynth → Clarinet\n");
         break;
 
     case SOUND_FX_EASYSYNTH_HARP:
-        /* Plucked strings: square wave, zero sustain, bright filter */
-        EasySynth_SetWaveForm(0, 4.0f);   /* square */
-        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_ATTACK,  0.005f);
-        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_DECAY,   0.08f);
-        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_SUSTAIN,  0.0f);
-        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_RELEASE, 0.8f);
-        EasySynth_SetParam(EASYSYNTH_PARAM_MAIN_FILT_CUTOFF, 0.65f);
-        EasySynth_SetParam(EASYSYNTH_PARAM_MAIN_FILT_RESO,  0.05f);
-        EasySynth_SetParam(EASYSYNTH_PARAM_VOICE_NOISE_LEVEL, 0.1f);
+        EasySynth_SetWaveForm(0, 4.0f);   /* square — bright transient */
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_ATTACK,  0.002f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_DECAY,   0.30f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_SUSTAIN,  0.0f);  /* plucked — no sustain! */
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_RELEASE, 0.05f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_MAIN_FILT_CUTOFF, 0.80f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_MAIN_FILT_RESO,  0.02f);
         printf("[BRIDGE] EasySynth → Harp\n");
         break;
 
+    case SOUND_FX_EASYSYNTH_STRINGS:
+        EasySynth_SetWaveForm(0, 2.0f);   /* saw */
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_ATTACK,  0.30f);  /* slow swell */
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_DECAY,   0.40f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_SUSTAIN,  0.60f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_RELEASE, 1.50f);  /* long fade */
+        EasySynth_SetParam(EASYSYNTH_PARAM_MAIN_FILT_CUTOFF, 0.35f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_MAIN_FILT_RESO,  0.40f);  /* warm resonance */
+        printf("[BRIDGE] EasySynth → Strings\n");
+        break;
+
+    case SOUND_FX_EASYSYNTH_LEAD:
+        EasySynth_SetWaveForm(0, 3.0f);   /* reverse saw — aggressive */
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_ATTACK,  0.005f); /* instant */
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_DECAY,   0.08f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_SUSTAIN,  0.90f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_RELEASE, 0.15f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_MAIN_FILT_CUTOFF, 0.90f); /* wide open */
+        EasySynth_SetParam(EASYSYNTH_PARAM_MAIN_FILT_RESO,  0.25f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_MODULATION_SPEED, 0.55f);  /* vibrato */
+        printf("[BRIDGE] EasySynth → Lead\n");
+        break;
+
+    case SOUND_FX_EASYSYNTH_FLUTE:
+        EasySynth_SetWaveForm(0, 0.0f);   /* pure sine */
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_ATTACK,  0.12f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_DECAY,   0.25f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_SUSTAIN,  0.50f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_RELEASE, 0.80f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_MAIN_FILT_CUTOFF, 0.55f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_MAIN_FILT_RESO,  0.03f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_VOICE_NOISE_LEVEL, 0.08f); /* breath */
+        printf("[BRIDGE] EasySynth → Flute\n");
+        break;
+
+    case SOUND_FX_EASYSYNTH_ORGAN:
+        EasySynth_SetWaveForm(0, 6.0f);   /* pulse */
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_ATTACK,  0.005f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_DECAY,   0.02f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_SUSTAIN,  0.95f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_VEL_ENV_RELEASE, 0.03f);  /* instant off */
+        EasySynth_SetParam(EASYSYNTH_PARAM_MAIN_FILT_CUTOFF, 0.55f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_MAIN_FILT_RESO,  0.05f);
+        EasySynth_SetParam(EASYSYNTH_PARAM_MODULATION_SPEED, 0.60f);
+        printf("[BRIDGE] EasySynth → Organ\n");
+        break;
     default:
         /* Saw wave, moderate defaults */
         EasySynth_SetWaveForm(0, 2.0f);   /* saw */
@@ -717,6 +729,96 @@ static void apply_fmsynth_preset(uint8_t fx_id)
         printf("[BRIDGE] FmSynth → FM Bell (alg 4)\n");
         break;
 
+    case SOUND_FX_FMSYNTH_BRASS:
+        FmSynth_SetAlgorithm(4, 1.0f);
+        FmSynth_Feedback(0, 0.25f);
+        FmSynth_LfoAM(0, 0.0f);
+        FmSynth_LfoFM(0, 0.03f);
+        FmSynth_SelectOp(0, 1.0f);
+        FmSynth_Attack(0, 0.08f); FmSynth_Decay1(0, 0.20f); FmSynth_DecayL(0, 0.70f);
+        FmSynth_Decay2(0, 0.15f); FmSynth_Release(0, 0.30f);
+        FmSynth_SelectOp(1, 1.0f);
+        FmSynth_Attack(0, 0.06f); FmSynth_Decay1(0, 0.22f); FmSynth_DecayL(0, 0.60f);
+        FmSynth_Decay2(0, 0.12f); FmSynth_Release(0, 0.28f);
+        FmSynth_SelectOp(2, 1.0f);
+        FmSynth_Attack(0, 0.10f); FmSynth_Decay1(0, 0.18f); FmSynth_DecayL(0, 0.65f);
+        FmSynth_Decay2(0, 0.14f); FmSynth_Release(0, 0.35f);
+        FmSynth_SelectOp(3, 1.0f);
+        FmSynth_Attack(0, 0.05f); FmSynth_Decay1(0, 0.15f); FmSynth_DecayL(0, 0.50f);
+        FmSynth_Decay2(0, 0.10f); FmSynth_Release(0, 0.25f);
+        printf("[BRIDGE] FmSynth → FM Brass (alg 5)\n");
+        break;
+
+    case SOUND_FX_FMSYNTH_BASS:
+        FmSynth_SetAlgorithm(1, 1.0f);
+        FmSynth_Feedback(0, 0.60f);
+        FmSynth_LfoAM(0, 0.0f);
+        FmSynth_LfoFM(0, 0.01f);
+        FmSynth_SelectOp(0, 1.0f);
+        FmSynth_Attack(0, 0.02f); FmSynth_Decay1(0, 0.15f); FmSynth_DecayL(0, 0.80f);
+        FmSynth_Decay2(0, 0.08f); FmSynth_Release(0, 0.15f);
+        FmSynth_SelectOp(1, 1.0f);
+        FmSynth_Attack(0, 0.02f); FmSynth_Decay1(0, 0.10f); FmSynth_DecayL(0, 0.70f);
+        FmSynth_Decay2(0, 0.06f); FmSynth_Release(0, 0.12f);
+        printf("[BRIDGE] FmSynth → FM Bass (alg 2)\n");
+        break;
+
+    case SOUND_FX_FMSYNTH_STRINGS:
+        FmSynth_SetAlgorithm(2, 1.0f);
+        FmSynth_Feedback(0, 0.15f);
+        FmSynth_LfoAM(0, 0.02f);
+        FmSynth_LfoFM(0, 0.04f);
+        FmSynth_SelectOp(0, 1.0f);
+        FmSynth_Attack(0, 0.20f); FmSynth_Decay1(0, 0.30f); FmSynth_DecayL(0, 0.60f);
+        FmSynth_Decay2(0, 0.20f); FmSynth_Release(0, 0.80f);
+        FmSynth_SelectOp(1, 1.0f);
+        FmSynth_Attack(0, 0.15f); FmSynth_Decay1(0, 0.25f); FmSynth_DecayL(0, 0.55f);
+        FmSynth_Decay2(0, 0.15f); FmSynth_Release(0, 0.70f);
+        printf("[BRIDGE] FmSynth → FM Strings (alg 3)\n");
+        break;
+
+    case SOUND_FX_FMSYNTH_LEAD:
+        FmSynth_SetAlgorithm(0, 1.0f);
+        FmSynth_Feedback(0, 0.40f);
+        FmSynth_LfoAM(0, 0.0f);
+        FmSynth_LfoFM(0, 0.06f);
+        FmSynth_SelectOp(0, 1.0f);
+        FmSynth_Attack(0, 0.03f); FmSynth_Decay1(0, 0.10f); FmSynth_DecayL(0, 0.90f);
+        FmSynth_Decay2(0, 0.05f); FmSynth_Release(0, 0.20f);
+        FmSynth_SelectOp(1, 1.0f);
+        FmSynth_Attack(0, 0.02f); FmSynth_Decay1(0, 0.08f); FmSynth_DecayL(0, 0.85f);
+        FmSynth_Decay2(0, 0.04f); FmSynth_Release(0, 0.18f);
+        printf("[BRIDGE] FmSynth → FM Lead (alg 1)\n");
+        break;
+
+    case SOUND_FX_FMSYNTH_ORGAN:
+        FmSynth_SetAlgorithm(6, 1.0f);
+        FmSynth_Feedback(0, 0.0f);
+        FmSynth_LfoAM(0, 0.03f);
+        FmSynth_LfoFM(0, 0.02f);
+        FmSynth_SelectOp(0, 1.0f);
+        FmSynth_Attack(0, 0.05f); FmSynth_Decay1(0, 0.05f); FmSynth_DecayL(0, 0.95f);
+        FmSynth_Decay2(0, 0.03f); FmSynth_Release(0, 0.10f);
+        FmSynth_SelectOp(1, 1.0f);
+        FmSynth_Attack(0, 0.05f); FmSynth_Decay1(0, 0.05f); FmSynth_DecayL(0, 0.95f);
+        FmSynth_Decay2(0, 0.03f); FmSynth_Release(0, 0.10f);
+        printf("[BRIDGE] FmSynth → FM Organ (alg 7)\n");
+        break;
+
+    case SOUND_FX_FMSYNTH_STEELDRUM:
+        FmSynth_SetAlgorithm(5, 1.0f);
+        FmSynth_Feedback(0, 0.50f);
+        FmSynth_LfoAM(0, 0.0f);
+        FmSynth_LfoFM(0, 0.08f);
+        FmSynth_SelectOp(0, 1.0f);
+        FmSynth_Attack(0, 0.01f); FmSynth_Decay1(0, 0.08f); FmSynth_DecayL(0, 0.10f);
+        FmSynth_Decay2(0, 0.05f); FmSynth_Release(0, 0.60f);
+        FmSynth_SelectOp(1, 1.0f);
+        FmSynth_Attack(0, 0.01f); FmSynth_Decay1(0, 0.06f); FmSynth_DecayL(0, 0.08f);
+        FmSynth_Decay2(0, 0.04f); FmSynth_Release(0, 0.50f);
+        printf("[BRIDGE] FmSynth → FM Steel Drum (alg 6)\n");
+        break;
+
     default:
         /* Generic FM tone — algorithm 0 (all-series: OP1→OP2→OP3→OP4→Out),
          * gentle feedback, moderate envelope on all operators. */
@@ -837,6 +939,22 @@ static void apply_organ_preset(uint8_t fx_id)
         printf("[BRIDGE] Organ → Soft\n");
         break;
 
+    case SOUND_FX_ORGAN_PERC:
+        Organ_SetDrawbar(0, 80);
+        Organ_SetDrawbar(1,  0);
+        Organ_SetDrawbar(2, 127);
+        Organ_SetDrawbar(3, 110);
+        Organ_SetDrawbar(4,  0);
+        Organ_SetDrawbar(5,  0);
+        Organ_SetDrawbar(6,  0);
+        Organ_SetDrawbar(7,  0);
+        Organ_SetDrawbar(8,  0);
+        Organ_SetLeslCtrl(80);
+        Organ_PercussionSet(CTRL_ROTARY_ACTIVE);
+        Organ_PercussionSet(CTRL_ROTARY_ACTIVE);
+        printf("[BRIDGE] Organ → Perc\n");
+        break;
+
     default:
         /* Default: 888000000 */
         Organ_SetDrawbar(0, 80);
@@ -852,6 +970,76 @@ static void apply_organ_preset(uint8_t fx_id)
         Organ_PercussionSet(CTRL_ROTARY_ACTIVE);
         Organ_PercussionSet(CTRL_ROTARY_ACTIVE);
         printf("[BRIDGE] Organ → Default (ID=%d)\n", fx_id);
+        break;
+    }
+}
+
+/*
+ * Sampler engine presets.
+ *
+ * The Sampler plays back pre-loaded multi-sample instruments.
+ * Presets correspond to different sample banks loaded via
+ * Sampler_ProgramChange().  Use Sampler_ChangeParameter for
+ * hold/release/loop tweaks.
+ */
+static void apply_sampler_preset(uint8_t fx_id)
+{
+    uint8_t bank = 0;  /* default instrument index */
+
+    switch (fx_id) {
+    case 31:  /* Sampler Bank A — Piano / Chromatic */
+        bank = 0; break;
+    case 32:  /* Sampler Bank B — Drums / Percussion */
+        bank = 1; break;
+    case 33:  /* Sampler Bank C — SFX / One-Shots */
+        bank = 2; break;
+    case 34:  /* Sampler Bank D — Custom / User */
+        bank = 3; break;
+    default:
+        bank = 0; break;
+    }
+
+    /* Switch to the requested bank first */
+    Sampler_ProgramChange(0, bank);
+
+    /* If the bank is empty (no samples loaded), fall back to
+     * bank 0 which always has the built-in C4 sine wave.
+     * This prevents a LoadProhibited crash in Sampler_Process. */
+    if (Sampler_GetSampleCount() == 0 && bank != 0) {
+        printf("[BRIDGE] Sampler bank %d is empty — falling back to bank 0\n",
+               bank);
+        bank = 0;
+        Sampler_ProgramChange(0, 0);
+    }
+
+    /* Apply per-bank parameters now that a valid instrument is active */
+    switch (bank) {
+    case 0:
+        Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_HOLD, 0.45f);
+        Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_RELEASE, 0.35f);
+        Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_LOOP_MODE, 1.0f);
+        printf("[BRIDGE] Sampler → Bank A (Piano)\n");
+        break;
+    case 1:
+        Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_HOLD, 0.10f);
+        Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_RELEASE, 0.50f);
+        Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_LOOP_MODE, 0.0f);
+        printf("[BRIDGE] Sampler → Bank B (Drums)\n");
+        break;
+    case 2:
+        Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_HOLD, 0.80f);
+        Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_RELEASE, 0.80f);
+        Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_LOOP_MODE, 0.0f);
+        printf("[BRIDGE] Sampler → Bank C (SFX)\n");
+        break;
+    case 3:
+        Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_HOLD, 0.30f);
+        Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_RELEASE, 0.40f);
+        Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_LOOP_MODE, 1.0f);
+        printf("[BRIDGE] Sampler → Bank D (Custom)\n");
+        break;
+    default:
+        printf("[BRIDGE] Sampler → Default Bank (fx_id=%d)\n", fx_id);
         break;
     }
 }
@@ -888,6 +1076,9 @@ static void apply_sound_fx_preset(uint8_t fx_id)
         break;
     case ENGINE_FMSYNTH:
         apply_fmsynth_preset(fx_id);
+        break;
+    case ENGINE_SAMPLER:
+        apply_sampler_preset(fx_id);
         break;
     default:
         break;
@@ -934,6 +1125,9 @@ static void engine_all_notes_off(synth_engine_t eng)
             FmSynth_NoteOff(0, (uint8_t)i);
         }
         break;
+    case ENGINE_SAMPLER:
+        Sampler_AllNotesOff();
+        break;
     default:
         break;
     }
@@ -948,6 +1142,7 @@ void ml_synth_all_notes_off(void)
     EasySynth_AllNotesOff();
     for (i = 0; i < 128; i++) Organ_NoteOff(0, (uint8_t)i);
     for (i = 0; i < 128; i++) FmSynth_NoteOff(0, (uint8_t)i);
+    Sampler_AllNotesOff();
 
     note_clear();
 }
@@ -1066,6 +1261,20 @@ void ml_synth_process(float *left, float *right, int len)
         break;
     }
 
+    case ENGINE_SAMPLER: {
+        /* Sampler outputs Q1_14 stereo — convert to float */
+        Q1_14 buf_l[256];
+        Q1_14 buf_r[256];
+        memset(buf_l, 0, (size_t)len * sizeof(Q1_14));
+        memset(buf_r, 0, (size_t)len * sizeof(Q1_14));
+        Sampler_Process(buf_l, buf_r, (uint32_t)len);
+        for (int n = 0; n < len; n++) {
+            left[n]  = (float)buf_l[n].s16 / 16384.0f;
+            right[n] = (float)buf_r[n].s16 / 16384.0f;
+        }
+        break;
+    }
+
     default:
         break;
     }
@@ -1081,7 +1290,8 @@ void ml_synth_process(float *left, float *right, int len)
      *  Gain formula: 1/(0.6·N + 0.4).  See engine case above
      *  for per‑engine exceptions.
      * ═══════════════════════════════════════════════ */
-    if (s_active_count > 0 && s_active_engine != ENGINE_ORGAN) {
+    if (s_active_count > 0 && s_active_engine != ENGINE_ORGAN
+                          && s_active_engine != ENGINE_SAMPLER) {
         float gain = 1.0f / ((float)s_active_count * 0.6f + 0.4f);
         for (int n = 0; n < len; n++) {
             float vl = fast_tanh(left[n]  * gain);

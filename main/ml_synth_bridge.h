@@ -36,6 +36,7 @@ typedef enum {
     ENGINE_EASYSYNTH = 2,
     ENGINE_ORGAN     = 3,
     ENGINE_FMSYNTH   = 4,
+    ENGINE_SAMPLER   = 5,
     ENGINE_COUNT
 } synth_engine_t;
 

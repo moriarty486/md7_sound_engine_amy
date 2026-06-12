@@ -27,6 +27,8 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include <stdlib.h>
+#include <string.h>
 
 /* Shared protocol definitions (mirror of i2c_protocol.h from Board A) */
 #include "uart_protocol_slave.h"
@@ -39,6 +41,9 @@
 
 /* ES8388 codec volume control */
 #include "es8388_driver.h"
+
+/* SD card bridge — file listing and sample loading */
+#include "sd_card_bridge.h"
 
 static const char *TAG = "UART_SLAVE_C";
 
@@ -328,6 +333,90 @@ static void handle_command(const uint8_t *buf, int len)
         }
         break;
 
+    /* ── SD Card File Operations ────────────────── */
+    case CMD_SD_LIST: {
+        ESP_LOGI(TAG, "DISPATCH: SD_LIST — scanning /sdcard");
+        /* Heap-allocate — the array is ~2.3 KB, too large for
+         * the RX task stack even at 12 KiB alongside File I/O. */
+        sd_file_entry_t *entries = malloc(sizeof(sd_file_entry_t)
+                                           * SD_LIST_MAX_ENTRIES);
+        int count = 0;
+        esp_err_t ret = ESP_ERR_NO_MEM;
+        if (entries) {
+            ret = sd_card_list_dir(entries, SD_LIST_MAX_ENTRIES, &count);
+        } else {
+            ESP_LOGE(TAG, "SD_LIST: out of memory for file list");
+        }
+
+        /* Send response header: [count(1)] */
+        uint8_t hdr[1] = { (uint8_t)count };
+        uart_slave_send_framed_response(CMD_SD_LIST_RESP, hdr, 1);
+
+        /* Send each file entry as a separate framed response */
+        if (entries) {
+            for (int i = 0; i < count; i++) {
+                uint8_t entry_data[2 + SD_MAX_FILENAME];
+                uint8_t flags = 0;
+                if (entries[i].is_wav)  flags |= 0x01;
+                if (entries[i].is_sf2)  flags |= 0x02;
+                if (entries[i].is_dir)  flags |= 0x04;
+                entry_data[0] = flags;
+                uint8_t name_len = (uint8_t)strlen(entries[i].name);
+                if (name_len > SD_MAX_FILENAME - 2) name_len = SD_MAX_FILENAME - 2;
+                entry_data[1] = name_len;
+                memcpy(&entry_data[2], entries[i].name, name_len);
+                uart_slave_send_framed_response(CMD_SD_LIST_RESP,
+                                                 entry_data, 2 + name_len);
+            }
+            free(entries);
+        }
+
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "SD_LIST completed with errors");
+        }
+        break;
+    }
+
+    case CMD_SD_LOAD: {
+        /* Payload: [bank(1)] [filename_len(1)] [filename(N)] */
+        if (len < 3) break;
+        uint8_t bank = buf[1];
+        uint8_t fname_len = buf[2];
+        if ((int)(3 + fname_len) > len) break;
+
+        char fname[SD_MAX_FILENAME];
+        size_t copy_len = (fname_len < SD_MAX_FILENAME - 1)
+                          ? fname_len : SD_MAX_FILENAME - 1;
+        memcpy(fname, &buf[3], copy_len);
+        fname[copy_len] = '\0';
+
+        ESP_LOGI(TAG, "DISPATCH: SD_LOAD bank=%d file=%s", bank, fname);
+
+        /* Determine type from extension */
+        esp_err_t load_ret;
+        size_t flen = strlen(fname);
+        if (flen >= 4 && strcasecmp(fname + flen - 4, ".wav") == 0) {
+            load_ret = sd_card_load_wav(fname, bank);
+        } else if (flen >= 4 && strcasecmp(fname + flen - 4, ".sf2") == 0) {
+            load_ret = sd_card_load_sf2(fname, bank);
+        } else {
+            ESP_LOGE(TAG, "SD_LOAD: unsupported file type: %s", fname);
+            load_ret = ESP_ERR_NOT_SUPPORTED;
+        }
+
+        /* Send response: [bank(1)] [result(1)] [name_len(1)] [name(N)] */
+        uint8_t resp[2 + SD_MAX_FILENAME];
+        resp[0] = bank;
+        resp[1] = (load_ret == ESP_OK) ? 0x00 : 0x01;
+        const char *loaded = sd_card_get_loaded_name(bank);
+        uint8_t nl = (uint8_t)strlen(loaded);
+        if (nl > SD_MAX_FILENAME - 3) nl = SD_MAX_FILENAME - 3;
+        resp[2] = nl;
+        memcpy(&resp[3], loaded, nl);
+        uart_slave_send_framed_response(CMD_SD_LOAD_RESP, resp, 3 + nl);
+        break;
+    }
+
     default:
         ESP_LOGW(TAG, "DISPATCH: unknown command 0x%02X (ignored)", cmd);
         break;
@@ -461,14 +550,19 @@ esp_err_t uart_slave_c_init(void)
     };
     gpio_config(&btn_cfg);
 
-    /* Launch UART receive task */
+    /* Launch UART receive task — needs 12 KiB stack because
+     * handle_command may process SD card listing/loading ops
+     * which use Arduino File objects and temporary buffers. */
     BaseType_t ret = xTaskCreate(uart_slave_rx_task, "uart_slave_rx",
-                                 4096, NULL, 3, NULL);
+                                 12288, NULL, 3, NULL);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create UART slave RX task");
         uart_driver_delete(UART_PORT);
         return ESP_ERR_NO_MEM;
     }
+
+    /* Hardcoded: initialise SD card for sample loading */
+    sd_card_init();
 
     /* Hardcoded: initialise synth engine with default sound effect preset */
     ml_synth_init();

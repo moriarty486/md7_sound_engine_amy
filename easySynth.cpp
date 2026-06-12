@@ -50,7 +50,7 @@
 #define EASY_OSC_PER_VOICE 2
 
 /* Wavetable size (power of two) */
-#define EASY_WT_BITS      10
+#define EASY_WT_BITS      11
 #define EASY_WT_LEN       (1 << EASY_WT_BITS)
 #define EASY_WT_MASK      (EASY_WT_LEN - 1)
 
@@ -386,8 +386,8 @@ void EasySynth_Init(float sampleRate)
     /* Main filter */
     g.main_filt_l.sr = sampleRate;
     g.main_filt_r.sr = sampleRate;
-    filt_set(&g.main_filt_l, 8000.0f, 0.1f);
-    filt_set(&g.main_filt_r, 8000.0f, 0.1f);
+    filt_set(&g.main_filt_l, 16000.0f, 0.1f);
+    filt_set(&g.main_filt_r, 16000.0f, 0.1f);
 
     /* Init voice filters */
     for (int v = 0; v < EASY_VOICE_CNT; v++) {
@@ -396,7 +396,7 @@ void EasySynth_Init(float sampleRate)
         g.voices[v].voice_filt.sr = sampleRate;
         g.voices[v].osc_wt       = wt_saw;
         g.voices[v].osc_wave     = 2; /* saw */
-        filt_set(&g.voices[v].voice_filt, 6000.0f, 0.2f);
+        filt_set(&g.voices[v].voice_filt, 10000.0f, 0.2f);
     }
 
     /* Reset channel waveforms to saw */
@@ -455,7 +455,7 @@ void EasySynth_NoteOn(uint8_t ch, uint8_t note, float vel)
     /* Reset voice filter state */
     v->voice_filt.z1 = 0;
     v->voice_filt.z2 = 0;
-    filt_set(&v->voice_filt, 4000.0f + vel * 8000.0f, 0.2f);
+    filt_set(&v->voice_filt, 4000.0f + vel * 12000.0f, 0.2f);
 
     g.active_voices++;
 }
@@ -606,7 +606,7 @@ void EasySynth_Process(float *left, float *right, uint32_t len)
     for (int v = 0; v < EASY_VOICE_CNT; v++) {
         easy_voice_t *pv = &g.voices[v];
         if (!pv->active) continue;
-        float fc = 200.0f + pv->fil_env.out * 8000.0f;
+        float fc = 200.0f + pv->fil_env.out * 12000.0f;
         filt_set(&pv->voice_filt, fc, pv->voice_filt.reso);
     }
 

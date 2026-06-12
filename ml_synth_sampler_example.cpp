@@ -55,6 +55,7 @@
  * Library can be found on https://github.com/marcel-licence/ML_SynthTools
  */
 #include <ml_types.h>
+#include <ml_sampler.h>
 
 #ifdef REVERB_ENABLED
 #include <ml_reverb.h>
@@ -237,6 +238,39 @@ void setup(void) {
 	delay(250);
 
 	Serial.printf("Multi-Engine Synth Example\n");
+
+	/*
+	 * Pre-allocate sample storage from PSRAM so the global
+	 * sample_buffer pointer is valid.  Sampler_SetSampleBuffer
+	 * is called later in ml_synth_init() AFTER Sampler_Init
+	 * (the Init function resets internal buffer state).
+	 */
+#ifdef ESP32
+	if (ESP.getFreePsram() == 0) {
+		while (true) {
+			Serial.printf("PSRAM has no free Memory! "
+				      "Please ensure PSRAM is enabled\n");
+			delay(1000);
+		}
+	}
+	{
+		uint32_t storageBytes = ESP.getFreePsram();
+		Serial.printf("Allocating %" PRIu32 " bytes PSRAM...\n", storageBytes);
+
+		uint8_t *storage = (uint8_t *)ps_calloc(storageBytes, 1);
+		if (storage == NULL) {
+			while (storage == NULL && storageBytes > 0) {
+				storageBytes -= 1024;
+				storage = (uint8_t *)ps_calloc(storageBytes, 1);
+			}
+		}
+
+		/* Store in the global for later use by ml_synth_init() */
+		extern int16_t *sample_buffer;
+		sample_buffer = (int16_t *)storage;
+		Serial.printf("PSRAM buffer allocated: %" PRIu32 " bytes\n", storageBytes);
+	}
+#endif
 
 	/*
 	 * Initialize all three synthesis engines via the bridge.

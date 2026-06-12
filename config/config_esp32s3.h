@@ -35,11 +35,11 @@
 
 #define LED_PIN     BLINK_LED_PIN
 
-#define SAMPLE_HDR_CNT  32
+#define SAMPLE_HDR_CNT  256
 #define SAMPLE_SIZE_16BIT
 #define MAX_DELAY_Q 12000
 #define SAMPLER_STATIC_BUFFER_SIZE  512
-#define SAMPLER_DYNAMIC_BUFFER_SIZE (1024 * 16)
+#define SAMPLER_DYNAMIC_BUFFER_SIZE (1024 * 1024 * 4)  /* 4 MB for SF2 */
 // #define REVERB_ENABLED
 /* NOTE: REVERB_ENABLED requires recompiling ML_SynthTools.a with reverb support.
    Effects parameter UART commands are routed but act as no-ops until then. */

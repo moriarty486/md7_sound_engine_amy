@@ -53,7 +53,7 @@
 #include <ml_boards.h>
 
 
-#define SAMPLE_BUFFER_SIZE  48
+#define SAMPLE_BUFFER_SIZE  128
 #define SAMPLE_RATE 48000
 
 //#define OUTPUT_SAW_TEST
