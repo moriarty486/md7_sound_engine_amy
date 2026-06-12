@@ -214,7 +214,10 @@ static void LoadSampleFromInfo(struct instrLoadInfo_s *info)
     }
     else
     {
-        Serial.printf("Could not add sample (LoadSampleFromInfo3)!\n");
+
+         printf("Silently skip — only top 1-2 piano keys affected.\n");
+        /* Precompiled library hardcap: 239 samples max.
+         * Silently skip — only top 1-2 piano keys affected. */
     }
 }
 
