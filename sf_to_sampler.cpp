@@ -57,15 +57,15 @@
 #include <ml_sampler.h>
 
 
-#define SF2_INFO_MESSAGES
+//#define SF2_INFO_MESSAGES  /* disabled for speed — uncomment for debug */
 
 /*
  * data types
  */
 union wavSampleS16
 {
-    uint8_t data[256];
-    Q1_14 samples[128];
+    uint8_t data[8192];   /* 8 KB read buffer (was 256 — 32× faster) */
+    Q1_14 samples[4096];
 };
 
 
@@ -86,31 +86,41 @@ static void TransferSampleData(uint32_t start, uint32_t end)
     uint32_t data_to_read = (end - start) * 2;
     fileSeekTo((start) * 2 /* + sampleDataFileOffset */);
 
-    wavSampleS16 sampleData;
+    /* Heap-allocate — 8 KB on the UART RX task stack (12 KB) would
+     * overflow and corrupt the sampler's internal state, causing
+     * audible static during playback. */
+    wavSampleS16 *sampleData = (wavSampleS16 *)malloc(sizeof(wavSampleS16));
+    if (!sampleData) {
+        Sampler_EndTransfer();
+        return;
+    }
     uint32_t bytesRead;
 
     while (data_to_read > 0)
     {
-        if (data_to_read >= 256)
+        if (data_to_read >= sizeof(sampleData->data))
         {
-            bytesRead = readBytes(sampleData.data, 256);
+            bytesRead = readBytes(sampleData->data, sizeof(sampleData->data));
         }
         else
         {
-            bytesRead = readBytes(sampleData.data, data_to_read);
+            bytesRead = readBytes(sampleData->data, data_to_read);
         }
-        if (Sampler_AddSamples(sampleData.samples, bytesRead / 2))
+        if (Sampler_AddSamples(sampleData->samples, bytesRead / 2))
         {
             //Serial.printf("added %d samples, %u left\n", bytesRead, data_to_read);
         }
         else
         {
+#ifdef SF2_INFO_MESSAGES
             Serial.printf("Failed to add %" PRIu32 " samples, %" PRIu32 " left\n", bytesRead, data_to_read);
+#endif
             break;
         }
         data_to_read -= bytesRead;
     }
     Sampler_EndTransfer();
+    free(sampleData);
 }
 
 static void LoadAllSamples(void)
@@ -132,12 +142,14 @@ static void LoadAllSamples(void)
 
 static void SF2ToSmpl_LoadAllInstrumentsMultiCB(struct instrLoadInfo_s *infoPtr)
 {
+#ifdef SF2_INFO_MESSAGES
     Serial.printf("Instrument found: %s\n", infoPtr->name);
     Serial.printf("sample modus: %" PRIu8 "\n", infoPtr->sampleModus);
     Serial.printf("startLoop: %" PRIu32 "\n", infoPtr->startLoop);
     Serial.printf("endLoop: %" PRIu32 "\n", infoPtr->endLoop);
     Serial.printf("start: %" PRIu32 "\n", infoPtr->start);
     Serial.printf("end: %" PRIu32 "\n", infoPtr->end);
+#endif
     LoadSampleFromInfo(infoPtr);
 }
 
@@ -214,8 +226,6 @@ static void LoadSampleFromInfo(struct instrLoadInfo_s *info)
     }
     else
     {
-
-         printf("Silently skip — only top 1-2 piano keys affected.\n");
         /* Precompiled library hardcap: 239 samples max.
          * Silently skip — only top 1-2 piano keys affected. */
     }
@@ -240,7 +250,9 @@ void SF2ToSmpl_LoadAllInstrumentsMulti(void)
         }
         else
         {
+#ifdef SF2_INFO_MESSAGES
             Serial.printf("loadInstr failed!\n");
+#endif
         }
     }
 }
@@ -261,7 +273,9 @@ void SF2ToSmpl_LoadAllInstruments(void)
         }
         else
         {
+#ifdef SF2_INFO_MESSAGES
             Serial.printf("loadInstr failed!\n");
+#endif
         }
     }
 }
@@ -280,7 +294,9 @@ void SF2ToSmpl_LoadCompleteSoundFont(void)
         }
         else
         {
+#ifdef SF2_INFO_MESSAGES
             Serial.printf("loadPresetMultiBag failed!\n");
+#endif
         }
     }
 }
@@ -328,6 +344,33 @@ void SF2ToSmpl_LoadCompleteSoundFont(fs_id_t fs_id, const char *filename)
     {
         Status_ValueChangedStr("Complete Soundfont", "Loading failed!", filename);
     }
+}
+
+void SF2ToSmpl_LoadCompleteSoundFontSorted(fs_id_t fs_id, const char *filename,
+                                            const uint8_t *indices, uint8_t count)
+{
+    if (!FS_OpenFile(fs_id, filename)) {
+        Status_ValueChangedStr("Complete Soundfont", "Loading failed!", filename);
+        return;
+    }
+
+    struct sf2_soundfont_info_s *offset = ML_SF2_GetSoundFontInfo();
+
+    /* Load all sample data first (same as unsorted path) */
+    TransferSampleData(offset->smpl / 2, offset->smpl / 2 + offset->smpl_cnt / 2);
+
+    /* Load presets in the caller-specified order */
+    for (uint8_t i = 0; i < count; i++) {
+        uint32_t preset_idx = indices[i];
+        if (preset_idx < offset->phdr_cnt - 1) {
+            if (ML_SF2_LoadPresetMultiBag(preset_idx, LoadSampleFromInfo)) {
+                Sampler_InstrumentDone();
+            }
+        }
+    }
+
+    FS_CloseFile();
+    Status_ValueChangedStr("Complete Soundfont", "Loaded", filename);
 }
 
 void SF2ToSmpl_LoadAllSamplesFromSF(fs_id_t fs_id, const char *filename)

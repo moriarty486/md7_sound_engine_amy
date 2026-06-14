@@ -265,7 +265,7 @@ static void handle_command(const uint8_t *buf, int len)
 
     case CMD_SET_SOUND_FX:
         if (len >= 2) {
-            ESP_LOGD(TAG, "DISPATCH: SET_SOUND_FX  id=%d", buf[1]);
+            printf("[DISP_DBG] SET_SOUND_FX  id=%d\n", buf[1]);
             ml_synth_set_sound_fx(buf[1]);
         }
         break;
@@ -284,14 +284,20 @@ static void handle_command(const uint8_t *buf, int len)
             uint16_t changed = mask ^ s_prev_key_mask;
 
             if (changed != 0) {
+                printf("[KEY_DBG] mask=0x%03X  prev=0x%03X  changed=0x%03X\n",
+                       mask, s_prev_key_mask, changed);
                 for (int i = 0; i < 12; i++) {
                     uint16_t bit = (1U << i);
                     if (changed & bit) {
                         if (mask & bit) {
                             /* Key pressed */
+                            printf("[KEY_DBG]   → NoteOn  i=%d  note=%d\n",
+                                   i, s_key_note_map[i]);
                             ml_synth_note_on(s_key_note_map[i], 100);
                         } else {
                             /* Key released */
+                            printf("[KEY_DBG]   → NoteOff i=%d  note=%d\n",
+                                   i, s_key_note_map[i]);
                             ml_synth_note_off(s_key_note_map[i], 0);
                         }
                     }
@@ -404,16 +410,32 @@ static void handle_command(const uint8_t *buf, int len)
             load_ret = ESP_ERR_NOT_SUPPORTED;
         }
 
-        /* Send response: [bank(1)] [result(1)] [name_len(1)] [name(N)] */
-        uint8_t resp[2 + SD_MAX_FILENAME];
-        resp[0] = bank;
-        resp[1] = (load_ret == ESP_OK) ? 0x00 : 0x01;
+        /* Send response:
+         *   [bank(1)] [result(1)] [preset_count(1)] [name_len(1)] [name(N)]
+         *   [p0_len(1)] [p0_name(N)] [p1_len(1)] [p1_name(N)] ...  (up to 4) */
+        uint8_t resp[3 + SD_MAX_FILENAME + 4 * (1 + 20)];
+        uint8_t rp = 0;
+        resp[rp++] = bank;
+        resp[rp++] = (load_ret == ESP_OK) ? 0x00 : 0x01;
+        resp[rp++] = sd_card_get_preset_count();
         const char *loaded = sd_card_get_loaded_name(bank);
         uint8_t nl = (uint8_t)strlen(loaded);
-        if (nl > SD_MAX_FILENAME - 3) nl = SD_MAX_FILENAME - 3;
-        resp[2] = nl;
-        memcpy(&resp[3], loaded, nl);
-        uart_slave_send_framed_response(CMD_SD_LOAD_RESP, resp, 3 + nl);
+        if (nl > SD_MAX_FILENAME - 4) nl = SD_MAX_FILENAME - 4;
+        resp[rp++] = nl;
+        memcpy(&resp[rp], loaded, nl);
+        rp += nl;
+        /* Append up to 4 preset names */
+        uint8_t pc = sd_card_get_preset_count();
+        if (pc > 4) pc = 4;
+        for (uint8_t p = 0; p < pc; p++) {
+            const char *pname = sd_card_get_preset_name(p);
+            uint8_t pl = (uint8_t)strlen(pname);
+            if (pl > 20) pl = 20;
+            resp[rp++] = pl;
+            memcpy(&resp[rp], pname, pl);
+            rp += pl;
+        }
+        uart_slave_send_framed_response(CMD_SD_LOAD_RESP, resp, rp);
         break;
     }
 

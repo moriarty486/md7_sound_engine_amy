@@ -10,6 +10,7 @@
  */
 #include "ml_synth_bridge.h"
 #include "uart_protocol_slave.h"
+#include "sd_card_bridge.h"
 #include "esp_log.h"
 
 static const char *BRIDGE_TAG = "ML_BRIDGE";
@@ -214,11 +215,17 @@ void ml_synth_init(void)
 
 void ml_synth_note_on(uint8_t note, uint8_t velocity)
 {
+    printf("[NOTE_DBG] → ml_synth_note_on  raw_note=%d  vel=%d  eng=%d  oct=%d\n",
+           note, velocity, s_active_engine, s_octave_shift);
+
     /* Apply octave shift (Board A knob → CMD_SET_OCTAVE) */
     int shifted = (int)note + (int)s_octave_shift * 12;
     if (shifted < 0)   shifted = 0;
     if (shifted > 127) shifted = 127;
     uint8_t n = (uint8_t)shifted;
+
+    /* Save count before tracking — used below to detect retrigger */
+    uint8_t active_before = s_active_count;
 
     /* Track the original note + store its shifted pitch so
      * NoteOff always targets the exact note that was started,
@@ -247,6 +254,20 @@ void ml_synth_note_on(uint8_t note, uint8_t velocity)
         break;
     }
     case ENGINE_SAMPLER:
+        /* Only kill the old voice if this exact note was already
+         * active (retrigger).  For genuinely new notes, let the
+         * SF2's natural release ring underneath — that's how a
+         * real piano works.  Calling NoteOff for a non-playing
+         * note can corrupt the precompiled library's voice table. */
+        if (s_active_count == active_before) {
+            /* Count didn't grow → retrigger or voice-steal */
+            Sampler_NoteOff(0, n);
+            printf("[NOTE_DBG] SAMPLER retrig NoteOff+NoteOn  note=%d  active=%d\n",
+                   note, s_active_count);
+        } else {
+            printf("[NOTE_DBG] SAMPLER NoteOn  note=%d  shifted=%d  vel=%d  active=%d\n",
+                   note, n, velocity, s_active_count);
+        }
         Sampler_NoteOn(0, n, velocity);
         break;
     default:
@@ -282,6 +303,8 @@ void ml_synth_note_off(uint8_t note, uint8_t velocity)
         break;
     case ENGINE_SAMPLER:
         Sampler_NoteOff(0, n);
+        printf("[NOTE_DBG] SAMPLER NoteOff note=%d  shifted=%d  active=%d\n",
+               note, n, s_active_count);
         break;
     default:
         break;
@@ -977,71 +1000,37 @@ static void apply_organ_preset(uint8_t fx_id)
 /*
  * Sampler engine presets.
  *
- * The Sampler plays back pre-loaded multi-sample instruments.
- * Presets correspond to different sample banks loaded via
- * Sampler_ProgramChange().  Use Sampler_ChangeParameter for
- * hold/release/loop tweaks.
+ * Sampler_ProgramChange(ch, program_number) selects a PRESET
+ * from the loaded soundfont — NOT a "bank."  The SF2 loader
+ * iterates every preset in the file and assigns each to a
+ * sequential program number.  Program 0 = first preset in SF2,
+ * program 3 = fourth preset, etc.
+ *
+ * The LVGL "bank" selector (fx_id 31→prog 0, 32→prog 1, …)
+ * is really a PROGRAM selector — each slot plays a different
+ * instrument from the same soundfont.  This is why they sound
+ * different: they ARE different instruments.
  */
 static void apply_sampler_preset(uint8_t fx_id)
 {
-    uint8_t bank = 0;  /* default instrument index */
+    uint8_t prog = 0;
 
     switch (fx_id) {
-    case 31:  /* Sampler Bank A — Piano / Chromatic */
-        bank = 0; break;
-    case 32:  /* Sampler Bank B — Drums / Percussion */
-        bank = 1; break;
-    case 33:  /* Sampler Bank C — SFX / One-Shots */
-        bank = 2; break;
-    case 34:  /* Sampler Bank D — Custom / User */
-        bank = 3; break;
-    default:
-        bank = 0; break;
+    case 31: prog = 0; break;
+    case 32: prog = 1; break;
+    case 33: prog = 2; break;
+    case 34: prog = 3; break;
+    default: prog = 0; break;
     }
 
-    /* Switch to the requested bank first */
-    Sampler_ProgramChange(0, bank);
+    /* File-order loading: program 0 = first preset in SF2 file.
+     * If the SF2 has presets in the desired order (Piano 1 first,
+     * Dark Piano last), this just works. */
+    int sc = Sampler_GetSampleCount();
+    printf("[SAMP_DBG] apply_sampler_preset  fx_id=%d → prog=%d  samples=%d\n",
+           fx_id, prog, sc);
 
-    /* If the bank is empty (no samples loaded), fall back to
-     * bank 0 which always has the built-in C4 sine wave.
-     * This prevents a LoadProhibited crash in Sampler_Process. */
-    if (Sampler_GetSampleCount() == 0 && bank != 0) {
-        printf("[BRIDGE] Sampler bank %d is empty — falling back to bank 0\n",
-               bank);
-        bank = 0;
-        Sampler_ProgramChange(0, 0);
-    }
-
-    /* Apply per-bank parameters now that a valid instrument is active */
-    switch (bank) {
-    case 0:
-        Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_HOLD, 0.45f);
-        Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_RELEASE, 0.35f);
-        Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_LOOP_MODE, 1.0f);
-        printf("[BRIDGE] Sampler → Bank A (Piano)\n");
-        break;
-    case 1:
-        Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_HOLD, 0.10f);
-        Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_RELEASE, 0.50f);
-        Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_LOOP_MODE, 0.0f);
-        printf("[BRIDGE] Sampler → Bank B (Drums)\n");
-        break;
-    case 2:
-        Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_HOLD, 0.80f);
-        Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_RELEASE, 0.80f);
-        Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_LOOP_MODE, 0.0f);
-        printf("[BRIDGE] Sampler → Bank C (SFX)\n");
-        break;
-    case 3:
-        Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_HOLD, 0.30f);
-        Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_RELEASE, 0.40f);
-        Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_LOOP_MODE, 1.0f);
-        printf("[BRIDGE] Sampler → Bank D (Custom)\n");
-        break;
-    default:
-        printf("[BRIDGE] Sampler → Default Bank (fx_id=%d)\n", fx_id);
-        break;
-    }
+    Sampler_ProgramChange(0, prog);
 }
 
 /*
@@ -1051,6 +1040,19 @@ static void apply_sampler_preset(uint8_t fx_id)
 static void apply_sound_fx_preset(uint8_t fx_id)
 {
     synth_engine_t new_eng = engine_for_fx(fx_id);
+
+    printf("[ENG_DBG] apply_sound_fx_preset  fx_id=%d  old_eng=%d → new_eng=%d\n",
+           fx_id, s_active_engine, new_eng);
+
+    /* When switching WITHIN the sampler, just change the program.
+     * AllNotesOff resets the program to 0, which defeats ProgramChange.
+     * Cross-engine switches still need full cleanup. */
+    if (new_eng == ENGINE_SAMPLER && s_active_engine == ENGINE_SAMPLER) {
+        note_clear();
+        apply_sampler_preset(fx_id);
+        s_current_fx = fx_id;
+        return;
+    }
 
     /* Silently stop all notes on the OLD engine */
     engine_all_notes_off(s_active_engine);
@@ -1126,6 +1128,8 @@ static void engine_all_notes_off(synth_engine_t eng)
         }
         break;
     case ENGINE_SAMPLER:
+        printf("[ENG_DBG] engine_all_notes_off(SAMPLER)  active_count was %d\n",
+               s_active_count);
         Sampler_AllNotesOff();
         break;
     default:
@@ -1263,16 +1267,39 @@ void ml_synth_process(float *left, float *right, int len)
 
     case ENGINE_SAMPLER: {
         /* Sampler outputs Q1_14 stereo — convert to float.
-         * SoundFont samples are often normalised conservatively;
-         * apply 4× pre-gain to match the other engines' loudness. */
+         * 4× pre-gain + noise gate + per-block release fade.
+         * When no notes are active, fade to zero over ~50 ms
+         * to eliminate the DC-offset static on note-off. */
         Q1_14 buf_l[256];
         Q1_14 buf_r[256];
         memset(buf_l, 0, (size_t)len * sizeof(Q1_14));
         memset(buf_r, 0, (size_t)len * sizeof(Q1_14));
         Sampler_Process(buf_l, buf_r, (uint32_t)len);
+
+        /* Release fade: ramp down when no notes held */
+        static int   s_samp_silent_blocks = 0;
+        #define       SAMP_FADE_BLOCKS    10   /* ~53 ms at 128-sample blocks */
+        if (s_active_count == 0) {
+            if (s_samp_silent_blocks < SAMP_FADE_BLOCKS)
+                s_samp_silent_blocks++;
+        } else {
+            s_samp_silent_blocks = 0;
+        }
+        float fade_gain = 1.0f;
+        if (s_samp_silent_blocks > 0) {
+            fade_gain = 1.0f - (float)s_samp_silent_blocks
+                              / (float)SAMP_FADE_BLOCKS;
+            if (fade_gain < 0.0f) fade_gain = 0.0f;
+        }
+
         for (int n = 0; n < len; n++) {
-            left[n]  = (float)buf_l[n].s16 * (4.0f / 16384.0f);
-            right[n] = (float)buf_r[n].s16 * (4.0f / 16384.0f);
+            float sl = (float)buf_l[n].s16;
+            float sr = (float)buf_r[n].s16;
+            /* Noise gate at ~-48 dBFS (16/16384) */
+            if (sl > -16.0f && sl < 16.0f) sl = 0.0f;
+            if (sr > -16.0f && sr < 16.0f) sr = 0.0f;
+            left[n]  = sl * (4.0f / 16384.0f) * fade_gain;
+            right[n] = sr * (4.0f / 16384.0f) * fade_gain;
         }
         break;
     }

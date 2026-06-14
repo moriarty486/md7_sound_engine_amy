@@ -51,6 +51,20 @@
  * function declarations
  */
 void SF2ToSmpl_LoadCompleteSoundFont(fs_id_t fs_id, const char *filename);
+
+/**
+ * Load a complete soundfont, iterating presets in the given order.
+ * This allows sorting by MIDI wPreset so program 0 = lowest preset
+ * number (e.g. "Piano 1") regardless of phdr file order.
+ *
+ * @param fs_id      Filesystem ID (FS_ID_SD_MMC)
+ * @param filename   Path to .sf2 file
+ * @param indices    Sorted array of preset indices to load
+ * @param count      Number of presets to load (max 4)
+ */
+void SF2ToSmpl_LoadCompleteSoundFontSorted(fs_id_t fs_id, const char *filename,
+                                            const uint8_t *indices, uint8_t count);
+
 void SF2ToSmpl_LoadAllSamplesFromSF(fs_id_t fs_id, const char *filename);
 void SF2ToSmpl_LoadCompleteSoundFont(void);
 void SF2ToSmpl_LoadAllInstruments(void);

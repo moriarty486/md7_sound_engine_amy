@@ -79,6 +79,28 @@ esp_err_t sd_card_load_sf2(const char *filename, uint8_t bank);
  */
 const char *sd_card_get_loaded_name(uint8_t bank);
 
+/**
+ * Get the bank index (0-3) that was most recently loaded.
+ * This is the bank whose per-sample parameters (hold/release
+ * from SF2) are active.  Always use this bank for playback.
+ */
+uint8_t sd_card_get_loaded_bank(void);
+
+/**
+ * Get the number of presets in the most recently loaded SF2.
+ * Returns 0 if no SF2 has been loaded or if the count is
+ * unknown (e.g. after a WAV load).
+ */
+uint8_t sd_card_get_preset_count(void);
+
+/**
+ * Get the name of a preset from the most recently loaded SF2.
+ * Names are in file order (phdr order).  Program 0 = index 0, etc.
+ * @param index  0-based preset index (0..3)
+ * @return preset name (max 20 chars), or "" if out of range
+ */
+const char *sd_card_get_preset_name(uint8_t index);
+
 #ifdef __cplusplus
 }
 #endif
