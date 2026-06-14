@@ -64,14 +64,14 @@ esp_err_t sd_card_list_dir(sd_file_entry_t *entries, int max_entries,
 esp_err_t sd_card_load_wav(const char *filename, uint8_t bank);
 
 /**
- * Load a SoundFont (.sf2) file from SD card into the sampler engine.
- * Loads all instruments from the soundfont.
+ * Load a single preset from a SoundFont (.sf2) file.
  *
- * @param filename  Full path, e.g. "/synth.sf2"
- * @param bank      Sampler bank index (0-3) to load into
+ * @param filename   Full path, e.g. "/Piano.sf2"
+ * @param bank       Sampler bank index (0-3) for display tracking
+ * @param preset_idx File-order phdr index of the preset to load (0..N-1)
  * @return ESP_OK on success
  */
-esp_err_t sd_card_load_sf2(const char *filename, uint8_t bank);
+esp_err_t sd_card_load_sf2(const char *filename, uint8_t bank, uint8_t preset_idx);
 
 /**
  * Get the name of the currently loaded sample in a given bank.
@@ -87,6 +87,12 @@ const char *sd_card_get_loaded_name(uint8_t bank);
 uint8_t sd_card_get_loaded_bank(void);
 
 /**
+ * Get the program number of the active preset (file-order index).
+ * Use with Sampler_ProgramChange(0, prog) to select a preset.
+ */
+uint8_t sd_card_get_loaded_program(void);
+
+/**
  * Get the number of presets in the most recently loaded SF2.
  * Returns 0 if no SF2 has been loaded or if the count is
  * unknown (e.g. after a WAV load).
@@ -100,6 +106,24 @@ uint8_t sd_card_get_preset_count(void);
  * @return preset name (max 20 chars), or "" if out of range
  */
 const char *sd_card_get_preset_name(uint8_t index);
+
+/** Translate LVGL slot (0-3) → file-order program number for ProgramChange */
+uint8_t sd_card_get_slot_program(uint8_t slot);
+
+/**
+ * Parse an SF2 file and return sorted preset names + file indices.
+ * Does NOT load any samples — just reads phdr headers.
+ *
+ * @param filename   Path to .sf2 file
+ * @param out_count  [out] Number of presets found
+ * @param out_names  [out] Array of preset names (caller allocates 4×21)
+ * @param out_idx    [out] File-order index for each sorted preset
+ * @return ESP_OK on success
+ */
+esp_err_t sd_card_list_presets(const char *filename,
+                                uint8_t *out_count,
+                                char (*out_names)[21],
+                                uint8_t *out_idx);
 
 #ifdef __cplusplus
 }

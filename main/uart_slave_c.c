@@ -384,58 +384,90 @@ static void handle_command(const uint8_t *buf, int len)
     }
 
     case CMD_SD_LOAD: {
-        /* Payload: [bank(1)] [filename_len(1)] [filename(N)] */
-        if (len < 3) break;
+        /* Payload: [bank(1)] [preset_idx(1)] [filename_len(1)] [filename(N)] */
+        if (len < 4) break;
         uint8_t bank = buf[1];
-        uint8_t fname_len = buf[2];
-        if ((int)(3 + fname_len) > len) break;
+        uint8_t preset_idx = buf[2];
+        uint8_t fname_len = buf[3];
+        if ((int)(4 + fname_len) > len) break;
 
         char fname[SD_MAX_FILENAME];
         size_t copy_len = (fname_len < SD_MAX_FILENAME - 1)
                           ? fname_len : SD_MAX_FILENAME - 1;
-        memcpy(fname, &buf[3], copy_len);
+        memcpy(fname, &buf[4], copy_len);
         fname[copy_len] = '\0';
 
-        ESP_LOGI(TAG, "DISPATCH: SD_LOAD bank=%d file=%s", bank, fname);
+        ESP_LOGI(TAG, "DISPATCH: SD_LOAD bank=%d preset=%d file=%s",
+                 bank, preset_idx, fname);
 
-        /* Determine type from extension */
         esp_err_t load_ret;
         size_t flen = strlen(fname);
         if (flen >= 4 && strcasecmp(fname + flen - 4, ".wav") == 0) {
             load_ret = sd_card_load_wav(fname, bank);
         } else if (flen >= 4 && strcasecmp(fname + flen - 4, ".sf2") == 0) {
-            load_ret = sd_card_load_sf2(fname, bank);
+            load_ret = sd_card_load_sf2(fname, bank, preset_idx);
         } else {
             ESP_LOGE(TAG, "SD_LOAD: unsupported file type: %s", fname);
             load_ret = ESP_ERR_NOT_SUPPORTED;
         }
 
-        /* Send response:
-         *   [bank(1)] [result(1)] [preset_count(1)] [name_len(1)] [name(N)]
-         *   [p0_len(1)] [p0_name(N)] [p1_len(1)] [p1_name(N)] ...  (up to 4) */
-        uint8_t resp[3 + SD_MAX_FILENAME + 4 * (1 + 20)];
-        uint8_t rp = 0;
-        resp[rp++] = bank;
-        resp[rp++] = (load_ret == ESP_OK) ? 0x00 : 0x01;
-        resp[rp++] = sd_card_get_preset_count();
+        /* Send response: [bank][result][preset_cnt][name_len][name] */
+        uint8_t resp[3 + SD_MAX_FILENAME];
+        resp[0] = bank;
+        resp[1] = (load_ret == ESP_OK) ? 0x00 : 0x01;
+        resp[2] = sd_card_get_preset_count();
         const char *loaded = sd_card_get_loaded_name(bank);
         uint8_t nl = (uint8_t)strlen(loaded);
-        if (nl > SD_MAX_FILENAME - 4) nl = SD_MAX_FILENAME - 4;
-        resp[rp++] = nl;
-        memcpy(&resp[rp], loaded, nl);
-        rp += nl;
-        /* Append up to 4 preset names */
-        uint8_t pc = sd_card_get_preset_count();
-        if (pc > 4) pc = 4;
-        for (uint8_t p = 0; p < pc; p++) {
-            const char *pname = sd_card_get_preset_name(p);
-            uint8_t pl = (uint8_t)strlen(pname);
-            if (pl > 20) pl = 20;
-            resp[rp++] = pl;
-            memcpy(&resp[rp], pname, pl);
-            rp += pl;
+        if (nl > SD_MAX_FILENAME - 3) nl = SD_MAX_FILENAME - 3;
+        resp[3] = nl;
+        memcpy(&resp[4], loaded, nl);
+        printf("[SD_RESP] Sending SD_LOAD_RESP bank=%d name=\"%s\" nl=%d payload=%d\n",
+               bank, loaded, nl, 4 + nl);
+        uart_slave_send_framed_response(CMD_SD_LOAD_RESP, resp, 4 + nl);
+        break;
+    }
+
+    case CMD_SD_LIST_PRESETS: {
+        /* Payload: [filename_len(1)] [filename(N)] */
+        if (len < 2) break;
+        uint8_t fname_len = buf[1];
+        if ((int)(2 + fname_len) > len) break;
+
+        char fname[SD_MAX_FILENAME];
+        size_t copy_len = (fname_len < SD_MAX_FILENAME - 1)
+                          ? fname_len : SD_MAX_FILENAME - 1;
+        memcpy(fname, &buf[2], copy_len);
+        fname[copy_len] = '\0';
+
+        ESP_LOGI(TAG, "DISPATCH: SD_LIST_PRESETS file=%s", fname);
+
+        uint8_t preset_count = 0;
+        char    preset_names[4][21];
+        uint8_t preset_idx[4];
+        esp_err_t ret = sd_card_list_presets(fname, &preset_count,
+                                              preset_names, preset_idx);
+        printf("[SD_LIST_DBG] ret=%d count=%d\n", ret, preset_count);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "SD_LIST_PRESETS failed: %d", ret);
         }
-        uart_slave_send_framed_response(CMD_SD_LOAD_RESP, resp, rp);
+
+        /* Response: [total(1)] [file_idx(1)+name_len(1)+name(N)]... */
+        uint8_t resp[1 + 4 * (1 + 1 + 20)];
+        uint8_t rp = 0;
+        resp[rp++] = preset_count;
+        uint8_t pc = (preset_count < 4) ? preset_count : 4;
+        for (uint8_t p = 0; p < pc; p++) {
+            resp[rp++] = preset_idx[p];
+            uint8_t nl = (uint8_t)strlen(preset_names[p]);
+            if (nl > 20) nl = 20;
+            resp[rp++] = nl;
+            memcpy(&resp[rp], preset_names[p], nl);
+            rp += nl;
+        }
+        printf("[SD_LIST_DBG] Sending PRESETS_RESP: total=%d rp=%d\n",
+               preset_count, rp);
+        uart_slave_send_framed_response(CMD_SD_LIST_PRESETS_RESP, resp, rp);
+        printf("[SD_LIST_DBG] Sent OK\n");
         break;
     }
 

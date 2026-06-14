@@ -1013,23 +1013,12 @@ static void apply_organ_preset(uint8_t fx_id)
  */
 static void apply_sampler_preset(uint8_t fx_id)
 {
-    uint8_t prog = 0;
-
-    switch (fx_id) {
-    case 31: prog = 0; break;
-    case 32: prog = 1; break;
-    case 33: prog = 2; break;
-    case 34: prog = 3; break;
-    default: prog = 0; break;
-    }
-
-    /* File-order loading: program 0 = first preset in SF2 file.
-     * If the SF2 has presets in the desired order (Piano 1 first,
-     * Dark Piano last), this just works. */
-    int sc = Sampler_GetSampleCount();
-    printf("[SAMP_DBG] apply_sampler_preset  fx_id=%d → prog=%d  samples=%d\n",
-           fx_id, prog, sc);
-
+    /* Official project pattern: after LoadCompleteSoundFont,
+     * presets are assigned program numbers matching their
+     * file-order indices (0,1,2,3).  Use Sampler_ProgramChange
+     * to select the active preset. */
+    (void)fx_id;
+    uint8_t prog = sd_card_get_loaded_program();
     Sampler_ProgramChange(0, prog);
 }
 

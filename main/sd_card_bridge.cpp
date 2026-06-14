@@ -32,8 +32,10 @@ static bool s_sd_mounted = false;
 /* ── Loaded sample names per bank ─────────────── */
 static char s_loaded_name[4][SD_MAX_FILENAME] = {0};
 static uint8_t s_last_loaded_bank = 0;  /* bank with actual sample data */
+static uint8_t s_last_loaded_program = 0; /* active program# for Sampler_ProgramChange */
 static uint8_t s_loaded_preset_count = 0;  /* presets in last loaded SF2 */
 static char s_loaded_preset_names[4][21] = {{0}};  /* first 4 preset names */
+static uint8_t s_slot_to_prog[4] = {0,1,2,3};      /* LVGL slot → file program */
 
 /* ═══════════════════════════════════════════════
  *  SD CARD INITIALISATION
@@ -224,7 +226,7 @@ esp_err_t sd_card_load_wav(const char *filename, uint8_t bank)
  *  SF2 — delegates to official SF2 loader
  * ═══════════════════════════════════════════════ */
 
-esp_err_t sd_card_load_sf2(const char *filename, uint8_t bank)
+esp_err_t sd_card_load_sf2(const char *filename, uint8_t bank, uint8_t preset_idx)
 {
     if (!s_sd_mounted) return ESP_ERR_INVALID_STATE;
     if (bank > 3) return ESP_ERR_INVALID_ARG;
@@ -255,97 +257,50 @@ esp_err_t sd_card_load_sf2(const char *filename, uint8_t bank)
         }
     }
 
-    /* Read preset count directly from the SF2 file header.
-     * ML_SF2_GetSoundFontInfo() also reads the file, but it
-     * only works when called from inside LoadCompleteSoundFont
-     * (which holds the file open).  We parse the phdr chunk
-     * ourselves so we can report the count before loading. */
-    {
-        File f = SD_MMC.open(fullpath);
-        if (f) {
-            uint8_t hdr[12];
-            if (f.read(hdr, 12) == 12
-                && memcmp(hdr, "RIFF", 4) == 0
-                && memcmp(hdr + 8, "sfbk", 4) == 0)
-            {
-                /* Scan chunks for "phdr" */
-                uint8_t ck[8];
-                uint32_t phdr_size = 0;
-                while (f.read(ck, 8) == 8) {
-                    uint32_t ck_size = (uint32_t)ck[4]
-                                     | ((uint32_t)ck[5] << 8)
-                                     | ((uint32_t)ck[6] << 16)
-                                     | ((uint32_t)ck[7] << 24);
-                    if (memcmp(ck, "phdr", 4) == 0) {
-                        phdr_size = ck_size;
-                        break;
-                    }
-                    /* LIST chunks contain sub-chunks — skip payload */
-                    if (memcmp(ck, "LIST", 4) == 0) {
-                        f.seek(4, SeekCur);  /* skip list type id */
-                        continue;            /* read first sub-chunk next */
-                    }
-                    /* Skip this chunk's data */
-                    f.seek(ck_size, SeekCur);
-                }
-                if (phdr_size >= 38) {
-                    s_loaded_preset_count = (uint8_t)(phdr_size / 38);
-                    if (s_loaded_preset_count > 0) {
-                        s_loaded_preset_count--;  /* terminal record */
-                    }
+    /* Read preset info from SF2 header (no samples loaded yet) */
+    uint8_t preset_count = 0;
+    char    preset_names[4][21];
+    uint8_t file_indices[4];
+    sd_card_list_presets(fullpath, &preset_count, preset_names, file_indices);
 
-                    /* Sort presets by wPreset (MIDI program number) so
-                     * program 0 = lowest wPreset, matching Polyphone. */
-                    uint8_t max_p = (s_loaded_preset_count < 4)
-                                     ? s_loaded_preset_count : 4;
-                    uint16_t wp[4];
-                    char     nm[4][21];
-                    uint8_t  idx[4];
+    /* Store for UART / display */
+    s_loaded_preset_count = preset_count;
+    for (uint8_t p = 0; p < 4; p++) {
+        memcpy(s_loaded_preset_names[p], preset_names[p], 21);
+        s_slot_to_prog[p] = file_indices[p];
+    }
 
-                    for (uint8_t p = 0; p < max_p; p++) {
-                        uint8_t rec[38];
-                        if (f.read(rec, 38) != 38) break;
-                        wp[p] = (uint16_t)rec[0x14] | ((uint16_t)rec[0x15] << 8);
-                        memcpy(nm[p], rec, 20);
-                        nm[p][20] = '\0';
-                        idx[p] = p;
-                        printf("[PHDR] raw[%d] wPreset=%d name=%.20s\n", p, wp[p], nm[p]);
-                    }
+    /* Find display slot for this file-order index (before loading) */
+    uint8_t disp_slot = 0;
+    for (uint8_t p = 0; p < 4; p++) {
+        if (file_indices[p] == preset_idx) { disp_slot = p; break; }
+    }
 
-                    /* Bubble sort by wPreset ascending */
-                    for (uint8_t i = 0; i < max_p; i++) {
-                        for (uint8_t j = i + 1; j < max_p; j++) {
-                            if (wp[j] < wp[i]) {
-                                uint16_t tw = wp[i]; wp[i] = wp[j]; wp[j] = tw;
-                                char tn[21]; memcpy(tn, nm[i], 21);
-                                memcpy(nm[i], nm[j], 21);
-                                memcpy(nm[j], tn, 21);
-                                uint8_t ti = idx[i]; idx[i] = idx[j]; idx[j] = ti;
-                            }
-                        }
-                    }
+    /* Load ALL presets in file order (official project pattern).
+     * Program numbers are assigned sequentially: prog 0 = file idx 0,
+     * prog 1 = file idx 1, etc.  We use Sampler_ProgramChange to
+     * select the requested preset after loading. */
+    SF2ToSmpl_LoadCompleteSoundFont(FS_ID_SD_MMC, fullpath);
 
-                    /* Store sorted names, build load order */
-                    for (uint8_t p = 0; p < max_p; p++) {
-                        memcpy(s_loaded_preset_names[p], nm[p], 21);
-                    }
-
-                    /* Load in sorted order so prog 0 = lowest wPreset */
-                    SF2ToSmpl_LoadCompleteSoundFontSorted(FS_ID_SD_MMC, fullpath,
-                                                           idx, max_p);
-                }
-            }
-            f.close();
-        }
-    }  /* end phdr parse + sorted load */
+    printf("\n########################################\n");
+    printf(" LOADED ALL  preset_idx=%d  slot=%d  name=%s\n",
+           preset_idx, disp_slot,
+           preset_count > disp_slot ? preset_names[disp_slot] : "?");
+    printf(" Samples: %d   Presets: %d\n",
+           Sampler_GetSampleCount(), preset_count);
+    for (uint8_t p = 0; p < preset_count && p < 4; p++) {
+        printf("  prog %d → slot %d : %s\n",
+               file_indices[p], p, preset_names[p]);
+    }
+    printf("########################################\n\n");
 
     printf("\n========================================\n");
     printf(" SF2 LOADED: %s\n", fullpath);
     printf(" Samples: %d   Presets: %d\n",
-           Sampler_GetSampleCount(), s_loaded_preset_count);
-    for (uint8_t p = 0; p < 4 && s_loaded_preset_names[p][0]; p++) {
-        printf("   [%d] %s\n", p, s_loaded_preset_names[p]);
-    }
+           Sampler_GetSampleCount(), preset_count);
+    printf(" Active: %s  (prog=%d)\n",
+           preset_count > disp_slot ? preset_names[disp_slot] : "?",
+           (int)preset_idx);
     printf(" Memory:  used=%" PRIu32 "  free=%" PRIu32 "  max=%" PRIu32 "\n",
            Sampler_GetUsedSpace(), Sampler_GetFreeSpace(),
            Sampler_GetMaxSpace());
@@ -356,20 +311,14 @@ esp_err_t sd_card_load_sf2(const char *filename, uint8_t bank)
     strncpy(s_loaded_name[bank], shortName, SD_MAX_FILENAME - 1);
     s_loaded_name[bank][SD_MAX_FILENAME - 1] = '\0';
 
-    /* Quick test: verify each program is selectable.
-     * ProgramChange should be a no-op if the sampler has
-     * instruments at that program number. */
-    printf("[BRIDGE] Testing program select: ");
-    for (uint8_t p = 0; p < s_loaded_preset_count && p < 4; p++) {
-        Sampler_ProgramChange(0, p);
-        printf("p%d=%d ", p, Sampler_GetSampleCount());
-    }
-    printf("\n");
-
-    /* Default to the bank that was requested */
-    Sampler_ProgramChange(0, bank);
+    /* Select the requested preset.  preset_idx IS the program number
+     * because LoadCompleteSoundFont assigns them in file order.
+     * This is the official project pattern. */
+    s_last_loaded_program = preset_idx;
+    Sampler_ProgramChange(0, preset_idx);
     s_last_loaded_bank = bank;
-    ESP_LOGI(SD_TAG, "Loaded SF2 → slot %d: %s", bank, s_loaded_name[bank]);
+    ESP_LOGI(SD_TAG, "Loaded SF2 → slot %d: %s (prog %d)", bank,
+             s_loaded_name[bank], (int)preset_idx);
     return ESP_OK;
 }
 
@@ -388,6 +337,11 @@ uint8_t sd_card_get_loaded_bank(void)
     return s_last_loaded_bank;
 }
 
+uint8_t sd_card_get_loaded_program(void)
+{
+    return s_last_loaded_program;
+}
+
 uint8_t sd_card_get_preset_count(void)
 {
     return s_loaded_preset_count;
@@ -397,4 +351,90 @@ const char *sd_card_get_preset_name(uint8_t index)
 {
     if (index >= 4) return "";
     return s_loaded_preset_names[index];
+}
+
+uint8_t sd_card_get_slot_program(uint8_t slot)
+{
+    if (slot >= 4) return slot;
+    return s_slot_to_prog[slot];
+}
+
+esp_err_t sd_card_list_presets(const char *filename,
+                                uint8_t *out_count,
+                                char (*out_names)[21],
+                                uint8_t *out_idx)
+{
+    if (!s_sd_mounted) {
+        ESP_LOGE(SD_TAG, "list_presets: SD not mounted");
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!out_count || !out_names || !out_idx) return ESP_ERR_INVALID_ARG;
+
+    *out_count = 0;
+
+    char fullpath[SD_MAX_FILENAME + 2];
+    if (filename[0] != '/') snprintf(fullpath, sizeof(fullpath), "/%s", filename);
+    else snprintf(fullpath, sizeof(fullpath), "%s", filename);
+
+    ESP_LOGI(SD_TAG, "list_presets: opening %s", fullpath);
+    File f = SD_MMC.open(fullpath);
+    if (!f) {
+        ESP_LOGE(SD_TAG, "list_presets: open failed for %s", fullpath);
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    uint8_t hdr[12];
+    if (f.read(hdr, 12) != 12 || memcmp(hdr, "RIFF", 4) != 0
+                              || memcmp(hdr + 8, "sfbk", 4) != 0) {
+        f.close();
+        return ESP_FAIL;
+    }
+
+    /* Scan chunks for "phdr" */
+    uint8_t ck[8];
+    uint32_t phdr_size = 0;
+    while (f.read(ck, 8) == 8) {
+        uint32_t ck_size = (uint32_t)ck[4] | ((uint32_t)ck[5] << 8)
+                         | ((uint32_t)ck[6] << 16) | ((uint32_t)ck[7] << 24);
+        if (memcmp(ck, "phdr", 4) == 0) { phdr_size = ck_size; break; }
+        if (memcmp(ck, "LIST", 4) == 0) { f.seek(4, SeekCur); continue; }
+        f.seek(ck_size, SeekCur);
+    }
+
+    if (phdr_size < 38) { f.close(); return ESP_FAIL; }
+
+    uint8_t total = (uint8_t)(phdr_size / 38);
+    if (total > 0) total--;
+    uint8_t max_p = (total < 4) ? total : 4;
+
+    uint16_t wp[4];
+    uint8_t  file_idx[4];
+
+    for (uint8_t p = 0; p < max_p; p++) {
+        uint8_t rec[38];
+        if (f.read(rec, 38) != 38) break;
+        wp[p] = (uint16_t)rec[0x14] | ((uint16_t)rec[0x15] << 8);
+        memcpy(out_names[p], rec, 20);
+        out_names[p][20] = '\0';
+        file_idx[p] = p;
+    }
+    f.close();
+
+    /* Sort by wPreset ascending */
+    for (uint8_t i = 0; i < max_p; i++) {
+        for (uint8_t j = i + 1; j < max_p; j++) {
+            if (wp[j] < wp[i]) {
+                uint16_t tw = wp[i]; wp[i] = wp[j]; wp[j] = tw;
+                char tn[21]; memcpy(tn, out_names[i], 21);
+                memcpy(out_names[i], out_names[j], 21);
+                memcpy(out_names[j], tn, 21);
+                uint8_t ti = file_idx[i]; file_idx[i] = file_idx[j]; file_idx[j] = ti;
+            }
+        }
+    }
+
+    for (uint8_t p = 0; p < max_p; p++) out_idx[p] = file_idx[p];
+    *out_count = total;
+    ESP_LOGI(SD_TAG, "list_presets: found %d presets", total);
+    return ESP_OK;
 }

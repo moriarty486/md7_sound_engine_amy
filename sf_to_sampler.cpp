@@ -155,6 +155,15 @@ static void SF2ToSmpl_LoadAllInstrumentsMultiCB(struct instrLoadInfo_s *infoPtr)
 
 static void LoadSampleFromInfo(struct instrLoadInfo_s *info)
 {
+    static int load_cnt = 0;
+    printf("[SMPL_LOAD] #%d  start=%" PRIu32 " end=%" PRIu32
+           " root=%d  keyLo=%d keyHi=%d  velLo=%d velHi=%d  tune=%d\n",
+           load_cnt++, info->start, info->end,
+           info->rootKey,
+           info->keyRange.lowest, info->keyRange.highest,
+           info->velRange.lowest, info->velRange.highest,
+           info->tune);
+
     if ((info->start == 0) && (info->end == 0))
     {
         return;
@@ -373,6 +382,120 @@ void SF2ToSmpl_LoadCompleteSoundFontSorted(fs_id_t fs_id, const char *filename,
     Status_ValueChangedStr("Complete Soundfont", "Loaded", filename);
 }
 
+void SF2ToSmpl_LoadSinglePreset(fs_id_t fs_id, const char *filename,
+                                 uint32_t preset_idx)
+{
+    if (!FS_OpenFile(fs_id, filename)) {
+        Status_ValueChangedStr("Single Preset", "Loading failed!", filename);
+        return;
+    }
+
+    struct sf2_soundfont_info_s *offset = ML_SF2_GetSoundFontInfo();
+
+    printf("[LOAD_SINGLE] file=%s  preset_idx=%" PRIu32
+           "  phdr_cnt=%" PRIu32 "  inst_cnt=%" PRIu32
+           "  smpl_cnt=%" PRIu32 "\n",
+           filename, preset_idx,
+           offset->phdr_cnt, offset->inst_cnt,
+           offset->smpl_cnt);
+
+    /* ── Print preset bag indices (phdr parse) ── */
+    {
+        /* The phdr records are at a known offset after the phdr chunk
+         * header.  We'll re-parse quickly to get bag indices. */
+        fileSeekTo(12);
+        uint8_t ck[8];
+        uint32_t phdr_pos = 0, phdr_size = 0;
+        while (readBytes(ck, 8) == 8) {
+            uint32_t ck_sz = (uint32_t)ck[4] | ((uint32_t)ck[5] << 8)
+                           | ((uint32_t)ck[6] << 16) | ((uint32_t)ck[7] << 24);
+            if (memcmp(ck, "phdr", 4) == 0) { phdr_pos = getStaticPos(); phdr_size = ck_sz; break; }
+            if (memcmp(ck, "LIST", 4) == 0) { fileSeekTo(getStaticPos() + 4); continue; }
+            fileSeekTo(getStaticPos() + ck_sz);
+        }
+        if (phdr_size >= 38) {
+            uint32_t total = phdr_size / 38;
+            uint32_t limit = (total < 12) ? total : 12;
+            printf("[PHDR] %" PRIu32 " presets:\n", total - 1);
+            for (uint32_t i = 0; i < limit; i++) {
+                uint8_t rec[38];
+                fileSeekTo(phdr_pos + i * 38);
+                if (readBytes(rec, 38) == 38) {
+                    char name[21] = {0};
+                    memcpy(name, rec, 20);
+                    uint16_t wPreset = (uint16_t)rec[0x14] | ((uint16_t)rec[0x15] << 8);
+                    uint16_t wBank   = (uint16_t)rec[0x16] | ((uint16_t)rec[0x17] << 8);
+                    uint16_t bagNdx  = (uint16_t)rec[0x18] | ((uint16_t)rec[0x19] << 8);
+                    const char *term = (wPreset == 0xFFFF && wBank == 0xFFFF)
+                                       ? " (EOP)" : "";
+                    printf("[PHDR]   #%" PRIu32 " \"%s\"  preset=%d bank=%d"
+                           "  bagNdx=%u%s\n",
+                           i, name, wPreset, wBank, bagNdx, term);
+                }
+            }
+        }
+    }
+
+    if (preset_idx >= offset->phdr_cnt - 1) {
+        printf("[LOAD_SINGLE] BAD preset_idx >= phdr_cnt-1 (%" PRIu32 ")\n",
+               offset->phdr_cnt - 1);
+        FS_CloseFile();
+        return;
+    }
+
+    /* ── Dump instrument names by scanning the inst chunk ── */
+    {
+        /* Rewind and scan for 'inst' chunk */
+        fileSeekTo(12);  /* skip RIFF header */
+        uint8_t ck[8];
+        uint32_t inst_size = 0;
+        uint32_t inst_pos = 0;
+        while (readBytes(ck, 8) == 8) {
+            uint32_t ck_sz = (uint32_t)ck[4] | ((uint32_t)ck[5] << 8)
+                           | ((uint32_t)ck[6] << 16) | ((uint32_t)ck[7] << 24);
+            if (memcmp(ck, "inst", 4) == 0) {
+                inst_size = ck_sz;
+                inst_pos = getStaticPos();
+                break;
+            }
+            if (memcmp(ck, "LIST", 4) == 0) { fileSeekTo(getStaticPos() + 4); continue; }
+            fileSeekTo(getStaticPos() + ck_sz);
+        }
+        if (inst_size >= 22) {
+            uint32_t inst_cnt = inst_size / 22;  /* 22 = 20 name + 2 bagIdx */
+            printf("[INSTS] %" PRIu32 " instruments:\n", inst_cnt);
+            for (uint32_t i = 0; i < inst_cnt && i < 20; i++) {
+                uint8_t rec[22];
+                fileSeekTo(inst_pos + i * 22);
+                if (readBytes(rec, 22) == 22) {
+                    char name[21] = {0};
+                    memcpy(name, rec, 20);
+                    uint16_t bagIdx = (uint16_t)rec[20] | ((uint16_t)rec[21] << 8);
+                    printf("[INSTS]   #%" PRIu32 " \"%s\"  bagIdx=%u\n",
+                           i, name, bagIdx);
+                }
+            }
+        }
+        /* Seek back to where we were (ML_SF2_GetSoundFontInfo may have
+         * left the file pointer wherever — TransferSampleData handles
+         * its own seek, but we should be safe since we seek inside it) */
+    }
+
+    TransferSampleData(offset->smpl / 2, offset->smpl / 2 + offset->smpl_cnt / 2);
+
+    printf("[LOAD_SINGLE] samples transferred, loading preset %" PRIu32 "...\n",
+           preset_idx);
+    if (ML_SF2_LoadPresetMultiBag(preset_idx, LoadSampleFromInfo)) {
+        Sampler_InstrumentDone();
+        printf("[LOAD_SINGLE] preset loaded OK, InstrumentDone called\n");
+    } else {
+        printf("[LOAD_SINGLE] LoadPresetMultiBag FAILED\n");
+    }
+
+    FS_CloseFile();
+    Status_ValueChangedStr("Single Preset", "Loaded", filename);
+}
+
 void SF2ToSmpl_LoadAllSamplesFromSF(fs_id_t fs_id, const char *filename)
 {
     if (FS_OpenFile(fs_id, filename))
@@ -393,18 +516,8 @@ void SF2ToSmpl_LoadAllSamplesFromSF(fs_id_t fs_id, const char *filename)
  */
 void sf2_preset_indication(union preset_hdr_s *preset, uint32_t idx)
 {
-#ifdef SF2_INFO_MESSAGES
-    Serial.printf("presetName[%" PRIu32 "]: %s\n", idx, preset->presetName);
-    Serial.printf("  preset: %d\n", preset->preset);
-    Serial.printf("  bank: %d\n", preset->bank);
-    Serial.printf("  presetBagIndex: %d\n", preset->presetBagIndex);
-    Serial.printf("  library: %" PRIu32 "\n", preset->library);
-    Serial.printf("  genre: %" PRIu32 "\n", preset->genre);
-    Serial.printf("  morphology: %" PRIu32 "\n", preset->morphology);
-#else
-    (void)preset;
-    (void)idx;
-#endif
+    printf("[PRESET] #%" PRIu32 " name=\"%s\" preset=%d bank=%d\n",
+           idx, preset->presetName, preset->preset, preset->bank);
 }
 
 /**
@@ -439,16 +552,10 @@ void sf2_sample_indication(union sf2_sample_hdr_s *sample, uint32_t idx)
  */
 void sf2_instrument_indication(union SF2Instrument_u *inst, uint32_t idx)
 {
-#ifdef SF2_INFO_MESSAGES
     char instName[21] = {0};
     strncpy(instName, inst->name, 20);
-    Serial.printf("instrument[%" PRIu32 "]:\n", idx);
-    Serial.printf("  instName: %s\n", instName);
-    Serial.printf("  bagIndex: %u\n", inst->bagIndex);
-#else
-    (void)inst;
-    (void)idx;
-#endif
+    printf("[INST] #%" PRIu32 " name=\"%s\" bagIndex=%u\n",
+           idx, instName, inst->bagIndex);
 }
 
 /**

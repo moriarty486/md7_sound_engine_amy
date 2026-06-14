@@ -65,6 +65,14 @@ void SF2ToSmpl_LoadCompleteSoundFont(fs_id_t fs_id, const char *filename);
 void SF2ToSmpl_LoadCompleteSoundFontSorted(fs_id_t fs_id, const char *filename,
                                             const uint8_t *indices, uint8_t count);
 
+/**
+ * Load a single preset from a soundfont.
+ * Only one program (program 0) is created — much lighter than
+ * loading all presets.  Use preset_idx = file-order phdr index.
+ */
+void SF2ToSmpl_LoadSinglePreset(fs_id_t fs_id, const char *filename,
+                                 uint32_t preset_idx);
+
 void SF2ToSmpl_LoadAllSamplesFromSF(fs_id_t fs_id, const char *filename);
 void SF2ToSmpl_LoadCompleteSoundFont(void);
 void SF2ToSmpl_LoadAllInstruments(void);

@@ -39,9 +39,11 @@
 
 /* ── SD Card / Sampler File Ops ───────────────── */
 #define CMD_SD_LIST             0x41  /* Board A→C: request file listing */
-#define CMD_SD_LOAD             0x42  /* Board A→C: + bank(1) + filename(N) load sample */
+#define CMD_SD_LOAD             0x42  /* Board A→C: + bank(1)+preset_idx(1)+fname_len(1)+fname(N) */
 #define CMD_SD_LIST_RESP        0x43  /* Board C→A: file listing entry */
-#define CMD_SD_LOAD_RESP        0x44  /* Board C→A: + bank(1) + result(1) + name(N) */
+#define CMD_SD_LOAD_RESP        0x44  /* Board C→A: + bank(1)+result(1)+preset_cnt(1)+name_len(1)+name(N)+[pN_len(1)+pN_name(N)...] */
+#define CMD_SD_LIST_PRESETS     0x45  /* Board A→C: + fname_len(1)+fname(N) — list presets in SF2 */
+#define CMD_SD_LIST_PRESETS_RESP 0x46 /* Board C→A: + total(1)+[file_idx(1)+name_len(1)+name(N)...] */
 
 #define CMD_ACK_KEYPRESS       0xFD  /* Board C → A: ack for note on/off, + note(1) (legacy, deprecated) */
 #define CMD_PING               0xFF  /* connection check → PONG */
