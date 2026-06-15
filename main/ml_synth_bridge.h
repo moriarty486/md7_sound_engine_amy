@@ -77,6 +77,13 @@ void ml_synth_set_param(uint8_t param_id, uint8_t value);
 void ml_synth_all_notes_off(void);
 
 /**
+ * Sustain pedal (MIDI CC64).  When ON, NoteOff events are deferred —
+ * notes continue ringing until sustain is released.
+ * @param on  true = pedal down (sustain), false = pedal up
+ */
+void ml_synth_set_sustain(bool on);
+
+/**
  * Select a sound effect engine by ID (see sound_fx_t enum).
  * Switches the active engine and loads the appropriate preset.
  * @param fx_id  Sound effect ID (SOUND_FX_* enum values)

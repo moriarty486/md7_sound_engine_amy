@@ -263,6 +263,14 @@ static void handle_command(const uint8_t *buf, int len)
         ml_synth_all_notes_off();
         break;
 
+    case CMD_SET_SUSTAIN:
+        if (len >= 2) {
+            bool on = (buf[1] != 0);
+            ml_synth_set_sustain(on);
+            ESP_LOGI(TAG, "DISPATCH: SUSTAIN %s", on ? "ON" : "OFF");
+        }
+        break;
+
     case CMD_SET_SOUND_FX:
         if (len >= 2) {
             printf("[DISP_DBG] SET_SOUND_FX  id=%d\n", buf[1]);

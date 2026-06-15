@@ -15,6 +15,11 @@
 
 static const char *BRIDGE_TAG = "ML_BRIDGE";
 
+/* ── U7 (0-127) → float (0.0–1.0) ─────────────── */
+static inline float u7_to_float(uint8_t v) {
+    return (float)v / 127.0f;
+}
+
 #include <easySynth.h>
 #include <ml_epiano.h>
 #include <ml_multi_saw.h>
@@ -54,7 +59,17 @@ extern "C" {
 #define MAX_NOTES 24
 static uint8_t s_active_notes[MAX_NOTES];   /* original (unshifted) notes  */
 static uint8_t s_active_shifted[MAX_NOTES]; /* shifted note sent to engine */
-static uint8_t s_active_count = 0;
+static volatile uint8_t s_active_count = 0;
+
+/* ── Sustain pedal (CC64) ─────────────────────── */
+static bool    s_sustain_on = false;
+static uint8_t s_sustained_notes[128];   /* shifted notes waiting for sustain release */
+static uint8_t s_sustained_vels[128];    /* velocity at NoteOn time */
+static uint8_t s_sustained_count = 0;
+
+/* ── Deferred NoteOff for fade-out ── */
+static uint8_t s_pending_off[128];
+static uint8_t s_pending_off_count = 0;
 
 /* ── Octave shift (from Board A CMD_SET_OCTAVE) ── */
 static int8_t s_octave_shift = 0;
@@ -86,6 +101,7 @@ static float          s_master_volume = 0.88f;  /* -1 dB headroom */
 /* ── Forward declarations ──────────────────────── */
 static void apply_sound_fx_preset(uint8_t fx_id);
 static void engine_all_notes_off(synth_engine_t eng);
+static void engine_note_off_direct(uint8_t n);
 static void multisaw_process_to_float(float *left, float *right, int len);
 static void apply_easysynth_preset(uint8_t fx_id);
 static void apply_fmsynth_preset(uint8_t fx_id);
@@ -231,6 +247,15 @@ void ml_synth_note_on(uint8_t note, uint8_t velocity)
      * even if the octave changes mid‑hold (per‑note lock). */
     note_add(note, n);
 
+    /* Kill all fading voices — new note starts clean */
+    if (s_pending_off_count > 0) {
+        printf("[FADE_DBG] NoteOn flush: killing %d pending\n", s_pending_off_count);
+        for (uint8_t i = 0; i < s_pending_off_count; i++) {
+            engine_note_off_direct(s_pending_off[i]);
+        }
+        s_pending_off_count = 0;
+    }
+
     switch (s_active_engine) {
     case ENGINE_EPIANO: {
         float vel = (float)velocity / 127.0f;
@@ -263,13 +288,24 @@ void ml_synth_note_on(uint8_t note, uint8_t velocity)
 void ml_synth_note_off(uint8_t note, uint8_t velocity)
 {
     (void)velocity;
-
-    /* Use the shifted note that was stored at NoteOn time — NOT the
-     * current octave.  This ensures the release always matches the
-     * pitch the engine is actually playing (per‑note lock). */
     uint8_t n = note_remove_get_shifted(note);
-    if (n == 0) return;  /* note wasn't tracked, nothing to stop */
+    if (n == 0) return;
 
+    if (s_sustain_on) {
+        if (s_sustained_count < 128) s_sustained_notes[s_sustained_count++] = n;
+        return;
+    }
+
+    /* Defer all NoteOffs — envelope fades the playing voices */
+    if (s_pending_off_count < 128) {
+        s_pending_off[s_pending_off_count++] = n;
+        printf("[FADE_DBG] deferred NoteOff n=%d  pending=%d  active=%d\n",
+               n, s_pending_off_count, s_active_count);
+    }
+}
+
+static void engine_note_off_direct(uint8_t n)
+{
     switch (s_active_engine) {
     case ENGINE_EPIANO:
         s_epiano.NoteOff(MIDI_CH_EPIANO, n);
@@ -287,8 +323,6 @@ void ml_synth_note_off(uint8_t note, uint8_t velocity)
         FmSynth_NoteOff(0, n);
         break;
     case ENGINE_SAMPLER:
-        /* NoteOn with velocity=0 properly stops the voice.
-         * Sampler_NoteOff only triggers release (long tail). */
         Sampler_NoteOn(0, n, 0);
         break;
     default:
@@ -337,13 +371,29 @@ void ml_synth_set_param(uint8_t param_id, uint8_t value)
         ESP_LOGI(BRIDGE_TAG, "FX_TYPE: %d (no-op — library lacks effect support)", value);
         break;
     case PARAM_FX_MIX:
-        ESP_LOGI(BRIDGE_TAG, "FX_MIX (reverb wet/dry): %d (no-op)", value);
+        /* Delay wet/dry: 0=off, 127=full (uint8_t API) */
+#ifdef MAX_DELAY_Q
+        DelayQ_SetOutputLevel((uint8_t)0, value);
+#endif
+        ESP_LOGI(BRIDGE_TAG, "FX_MIX (delay level): %d", value);
         break;
     case PARAM_FX_TIME:
-        ESP_LOGI(BRIDGE_TAG, "FX_TIME (delay length): %d (no-op)", value);
+        /* Delay time: 0=~50ms, 127=~600ms */
+#ifdef MAX_DELAY_Q
+        {
+            uint32_t samples = 2400 + (uint32_t)value * 200;
+            DelayQ_SetLength((uint8_t)0, samples);
+            ESP_LOGI(BRIDGE_TAG, "FX_TIME (delay): %d → %" PRIu32 " samples",
+                     value, samples);
+        }
+#endif
         break;
     case PARAM_FX_FEEDBACK:
-        ESP_LOGI(BRIDGE_TAG, "FX_FEEDBACK (delay feedback): %d (no-op)", value);
+        /* Delay feedback: 0=none, 127=max (uint8_t API) */
+#ifdef MAX_DELAY_Q
+        DelayQ_SetFeedback((uint8_t)0, value);
+#endif
+        ESP_LOGI(BRIDGE_TAG, "FX_FEEDBACK (delay): %d", value);
         break;
     case PARAM_FX_RATE:
         ESP_LOGI(BRIDGE_TAG, "FX_RATE (mod rate): %d (no-op)", value);
@@ -998,17 +1048,13 @@ static void apply_organ_preset(uint8_t fx_id)
  */
 static void apply_sampler_preset(uint8_t fx_id)
 {
-    /* Official project pattern: after LoadCompleteSoundFont,
-     * presets are assigned program numbers matching their
-     * file-order indices (0,1,2,3).  Use Sampler_ProgramChange
-     * to select the active preset.
-     *
-     * Envelope (hold/release) is set per-sample during loading
-     * from SF2 data, capped in LoadSampleFromInfo.  No global
-     * override — matches official project behaviour. */
     (void)fx_id;
     uint8_t prog = sd_card_get_loaded_program();
     Sampler_ProgramChange(0, prog);
+
+    /* Long release for musical fade-out */
+    Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_HOLD, (uint8_t)127);
+    Sampler_ChangeParameter((uint8_t)SAMPLER_PARAM_RELEASE, (uint8_t)110);
 }
 
 /*
@@ -1127,6 +1173,21 @@ void ml_synth_all_notes_off(void)
     Sampler_AllNotesOff();
 
     note_clear();
+    s_sustained_count = 0;
+}
+
+/* ── Sustain pedal (CC64) ────────────────────────── */
+
+void ml_synth_set_sustain(bool on)
+{
+    s_sustain_on = on;
+    if (!on && s_sustained_count > 0) {
+        /* Pedal released — send deferred NoteOffs */
+        for (uint8_t i = 0; i < s_sustained_count; i++) {
+            engine_note_off_direct(s_sustained_notes[i]);
+        }
+        s_sustained_count = 0;
+    }
 }
 
 /* ── Octave shift ────────────────────────────────── */
@@ -1256,7 +1317,7 @@ void ml_synth_process(float *left, float *right, int len)
 
         /* Release fade: ramp down when no notes held */
         static int   s_samp_silent_blocks = 0;
-        #define       SAMP_FADE_BLOCKS    10   /* ~53 ms at 128-sample blocks */
+        #define       SAMP_FADE_BLOCKS    100  /* ~533 ms musical fade-out */
         if (s_active_count == 0) {
             if (s_samp_silent_blocks < SAMP_FADE_BLOCKS)
                 s_samp_silent_blocks++;
@@ -1284,6 +1345,33 @@ void ml_synth_process(float *left, float *right, int len)
 
     default:
         break;
+    }
+
+    /* ── 1s fade-out when all notes released ── */
+    {
+        static float s_env_gain = 0.0f;
+        static int   s_env_dbg2 = 0;
+        if (s_active_count > 0) {
+            if (s_env_gain < 0.5f) {
+                s_env_gain = 1.0f;
+                if (s_env_dbg2 < 2) { s_env_dbg2++; printf("[ENV] jumped to 1.0\n"); }
+            } else {
+                s_env_gain += (1.0f - s_env_gain) * 0.1f;
+            }
+        } else {
+            s_env_gain *= 0.996f;
+            if (s_env_dbg2 == 2) { s_env_dbg2++; printf("[ENV] decaying start %.3f\n", (double)s_env_gain); }
+        }
+        for (int n = 0; n < len; n++) {
+            left[n]  *= s_env_gain;
+            right[n] *= s_env_gain;
+        }
+        if (s_env_gain < 0.01f && s_pending_off_count > 0) {
+            printf("[FADE_DBG] fade complete, flushing %d pending\n", s_pending_off_count);
+            for (uint8_t i = 0; i < s_pending_off_count; i++)
+                engine_note_off_direct(s_pending_off[i]);
+            s_pending_off_count = 0;
+        }
     }
 
     /* ═══════════════════════════════════════════════

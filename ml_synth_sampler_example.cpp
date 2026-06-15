@@ -316,6 +316,15 @@ void setup(void) {
 	static int16_t delBuffer2[MAX_DELAY_Q];
 #endif
 	DelayQ_Init2(delBuffer1, delBuffer2, MAX_DELAY_Q);
+
+	/* Echo disabled — using sustain instead */
+	DelayQ_SetOutputLevel((uint8_t)0, (uint8_t)0);
+	DelayQ_SetFeedback((uint8_t)0, (uint8_t)0);
+	DelayQ_SetLength((uint8_t)0, (uint32_t)9600);
+	Serial.printf("Echo: off\n");
+#else
+	#warning "MAX_DELAY_Q not defined — delay disabled"
+	Serial.printf("WARNING: MAX_DELAY_Q not defined, no delay\n");
 #endif
 
 	/* ── Initialize UART slave ── */

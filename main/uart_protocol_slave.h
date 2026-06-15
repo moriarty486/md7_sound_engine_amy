@@ -44,6 +44,7 @@
 #define CMD_SD_LOAD_RESP        0x44  /* Board C→A: + bank(1)+result(1)+preset_cnt(1)+name_len(1)+name(N)+[pN_len(1)+pN_name(N)...] */
 #define CMD_SD_LIST_PRESETS     0x45  /* Board A→C: + fname_len(1)+fname(N) — list presets in SF2 */
 #define CMD_SD_LIST_PRESETS_RESP 0x46 /* Board C→A: + total(1)+[file_idx(1)+name_len(1)+name(N)...] */
+#define CMD_SET_SUSTAIN        0x47  /* Board A→C: + pedal(1): 0=off, 1=on */
 
 #define CMD_ACK_KEYPRESS       0xFD  /* Board C → A: ack for note on/off, + note(1) (legacy, deprecated) */
 #define CMD_PING               0xFF  /* connection check → PONG */
@@ -63,6 +64,7 @@
 #define PARAM_MODULATION_DEPTH   0x0A
 #define PARAM_SOUND_C1           0x0B
 #define PARAM_SOUND_C2           0x0C
+#define PARAM_SUSTAIN            0x0D  /* 0=off, 1-127=on — piano-style sustain pedal */
 
 /* ── Sound Effect IDs (for CMD_SET_SOUND_FX) ─────── */
 typedef enum {
