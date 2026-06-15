@@ -95,10 +95,9 @@ static void apply_sampler_preset(uint8_t fx_id);
 /* ── Note‑count helpers ────────────────────────── */
 static void note_add(uint8_t orig_note, uint8_t shifted_note)
 {
-    /* Don't double‑count the same original note */
     for (int i = 0; i < s_active_count; i++) {
         if (s_active_notes[i] == orig_note) {
-            s_active_shifted[i] = shifted_note;  /* update shifted value */
+            s_active_shifted[i] = shifted_note;
             return;
         }
     }
@@ -254,20 +253,6 @@ void ml_synth_note_on(uint8_t note, uint8_t velocity)
         break;
     }
     case ENGINE_SAMPLER:
-        /* Only kill the old voice if this exact note was already
-         * active (retrigger).  For genuinely new notes, let the
-         * SF2's natural release ring underneath — that's how a
-         * real piano works.  Calling NoteOff for a non-playing
-         * note can corrupt the precompiled library's voice table. */
-        if (s_active_count == active_before) {
-            /* Count didn't grow → retrigger or voice-steal */
-            Sampler_NoteOff(0, n);
-            printf("[NOTE_DBG] SAMPLER retrig NoteOff+NoteOn  note=%d  active=%d\n",
-                   note, s_active_count);
-        } else {
-            printf("[NOTE_DBG] SAMPLER NoteOn  note=%d  shifted=%d  vel=%d  active=%d\n",
-                   note, n, velocity, s_active_count);
-        }
         Sampler_NoteOn(0, n, velocity);
         break;
     default:
@@ -302,9 +287,9 @@ void ml_synth_note_off(uint8_t note, uint8_t velocity)
         FmSynth_NoteOff(0, n);
         break;
     case ENGINE_SAMPLER:
-        Sampler_NoteOff(0, n);
-        printf("[NOTE_DBG] SAMPLER NoteOff note=%d  shifted=%d  active=%d\n",
-               note, n, s_active_count);
+        /* NoteOn with velocity=0 properly stops the voice.
+         * Sampler_NoteOff only triggers release (long tail). */
+        Sampler_NoteOn(0, n, 0);
         break;
     default:
         break;
@@ -1016,7 +1001,11 @@ static void apply_sampler_preset(uint8_t fx_id)
     /* Official project pattern: after LoadCompleteSoundFont,
      * presets are assigned program numbers matching their
      * file-order indices (0,1,2,3).  Use Sampler_ProgramChange
-     * to select the active preset. */
+     * to select the active preset.
+     *
+     * Envelope (hold/release) is set per-sample during loading
+     * from SF2 data, capped in LoadSampleFromInfo.  No global
+     * override — matches official project behaviour. */
     (void)fx_id;
     uint8_t prog = sd_card_get_loaded_program();
     Sampler_ProgramChange(0, prog);
