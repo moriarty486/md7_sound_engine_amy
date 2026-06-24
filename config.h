@@ -46,20 +46,11 @@
 #define CONFIG_H_
 
 
-#define STATUS_SIMPLE
-//#define BOARD_ESP32_AUDIO_KIT_ES8388
-
-// #define MIDI_STREAM_PLAYER_ENABLED /* activate this to use the midi stream playback module */
-#include <ml_boards.h>
-
-
+// ── MD-7 Board C: AMY synth engine ──
 #define SAMPLE_BUFFER_SIZE  128
-#define SAMPLE_RATE 48000
-
-//#define OUTPUT_SAW_TEST
+#define SAMPLE_RATE 44100
 
 #define SERIAL_BAUDRATE 115200
-#define MIDI_FMT_INT
 
 #define ARDUINO_ESP32S3_DEV
 #define ESP32

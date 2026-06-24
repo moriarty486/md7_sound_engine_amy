@@ -48,11 +48,11 @@
  * include the board configuration
  * there you will find the most hardware depending pin settings
  */
-#include <ml_boards.h>
+// #include <ml_boards.h>  /* replaced by pin_config_c.h */
 
-#ifdef BOARD_ESP32_AUDIO_KIT_ES8388
-/* ES8388 board specific settings are inherited from ml_boards.h */
-#endif
+// #ifdef BOARD_ESP32_AUDIO_KIT_ES8388
+/* ES8388 board specific settings are inherited from pin_config_c.h */
+// #endif
 
 /* SAMPLE_BUFFER_SIZE and SAMPLE_RATE are defined in config.h
  * which includes this file — avoid redefinition warnings */

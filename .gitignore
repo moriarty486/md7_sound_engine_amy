@@ -50,3 +50,4 @@ sdkconfig.old
 .esp_toolbar_cmd.sh
 .esp_toolbar_cmd.sh
 *.sh
+*.sh

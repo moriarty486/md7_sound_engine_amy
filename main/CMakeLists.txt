@@ -9,23 +9,41 @@ idf_component_register(
     SRCS
         "main.cpp"
         "uart_slave_c.c"
-        "ml_synth_bridge.cpp"
+        "amy_bridge.cpp"
         "sd_card_bridge.cpp"
         "es8388_driver.c"
         "es8388_bridge.cpp"
-        "${PROJECT_ROOT}/ml_synth_sampler_example.cpp"
-        "${PROJECT_ROOT}/loaddata_examples.cpp"
-        "${PROJECT_ROOT}/ml_inline.cpp"
-        "${PROJECT_ROOT}/z_config.cpp"
-        "${PROJECT_ROOT}/sf_to_sampler.cpp"
-        "${PROJECT_ROOT}/wav_to_sampler.cpp"
-        "${PROJECT_ROOT}/easySynth.cpp"
+        "${PROJECT_ROOT}/main.cpp"
+        # ── AMY synth engine (MIT, github.com/shorepine/amy) ──
+        "amy/algorithms.c"
+        "amy/amy.c"
+        "amy/amy_midi.c"
+        "amy/amy-message.c"
+        "amy/amy-piano.c"
+        "amy/api.c"
+        "amy/custom.c"
+        "amy/cv_trigger.c"
+        "amy/delay.c"
+        "amy/envelope.c"
+        "amy/filters.c"
+        "amy/i2s.c"
+        "amy/instrument.c"
+        "amy/interp_partials.c"
+        "amy/log2_exp2.c"
+        "amy/midi_mappings.c"
+        "amy/oscillators.c"
+        "amy/parse.c"
+        "amy/patches.c"
+        "amy/pcm.c"
+        "amy/sequencer.c"
+        "amy/transfer.c"
     INCLUDE_DIRS
         "${PROJECT_ROOT}"
         "${PROJECT_ROOT}/config"
+        "amy"
     LDFRAGMENTS
         "linker.lf"
-    PRIV_REQUIRES arduino ML_SynthTools
+    PRIV_REQUIRES arduino
 )
 
 # Define BOARD_HAS_PSRAM so the PSRAM code paths are enabled

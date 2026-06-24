@@ -36,8 +36,8 @@
 /* Board C pin definitions */
 #include "pin_config_c.h"
 
-/* C→C++ bridge — forwards commands to the Sampler engine */
-#include "ml_synth_bridge.h"
+/* C→C++ bridge — forwards commands to the AMY synth engine */
+#include "amy_bridge.h"
 
 /* ES8388 codec volume control */
 #include "es8388_driver.h"
@@ -102,9 +102,9 @@ static void local_btn_poll(void)
             /* BTN_C_HIGH also triggers a local note on Board C (unless muted) */
             if (i == BTN_ID_C_HIGH) {
                 if (pressed && !s_muted) {
-                    ml_synth_note_on(LOCAL_BTN_NOTE, LOCAL_BTN_VELOCITY);
+                    amy_bridge_note_on(LOCAL_BTN_NOTE, LOCAL_BTN_VELOCITY);
                 } else if (!pressed) {
-                    ml_synth_note_off(LOCAL_BTN_NOTE, 0);
+                    amy_bridge_note_off(LOCAL_BTN_NOTE);
                 }
             }
         }
@@ -178,8 +178,8 @@ static esp_err_t uart_slave_send_framed_response(uint8_t cmd,
 static esp_err_t uart_slave_send_status_response(void)
 {
     uint8_t data[2];
-    data[0] = ml_synth_get_cpu_load_pct();
-    data[1] = ml_synth_get_underrun() ? 1 : 0;
+    data[0] = 0;  /* CPU load — AMY doesn't expose this easily */
+    data[1] = 0;  /* no underrun */
     return uart_slave_send_framed_response(CMD_REQ_STATUS, data, 2);
 }
 
@@ -188,8 +188,8 @@ static esp_err_t uart_slave_send_pong(void)
 {
     /* Piggyback CPU load and underrun status onto the PONG response */
     uint8_t data[2];
-    data[0] = ml_synth_get_cpu_load_pct();
-    data[1] = ml_synth_get_underrun() ? 1 : 0;
+    data[0] = 0;  /* CPU load */
+    data[1] = 0;  /* no underrun */
     return uart_slave_send_framed_response(CMD_PONG, data, 2);
 }
 
@@ -238,7 +238,7 @@ static void handle_command(const uint8_t *buf, int len)
         if (len >= 3) {
             ESP_LOGD(TAG, "DISPATCH: NOTE_ON  note=%d  velocity=%d",
                      buf[1], buf[2]);
-            ml_synth_note_on(buf[1], buf[2]);
+            amy_bridge_note_on(buf[1], buf[2]);
         }
         break;
 
@@ -246,7 +246,7 @@ static void handle_command(const uint8_t *buf, int len)
         if (len >= 3) {
             ESP_LOGD(TAG, "DISPATCH: NOTE_OFF  note=%d  velocity=%d",
                      buf[1], buf[2]);
-            ml_synth_note_off(buf[1], buf[2]);
+            amy_bridge_note_off(buf[1]);
         }
         break;
 
@@ -254,19 +254,20 @@ static void handle_command(const uint8_t *buf, int len)
         if (len >= 3) {
             ESP_LOGD(TAG, "DISPATCH: SET_PARAM  id=%d  value=%d",
                      buf[1], buf[2]);
-            ml_synth_set_param(buf[1], buf[2]);
+            /* Volume parameter: 0x0C = master volume → amy_bridge */
+            if (buf[1] == 0x0C) amy_bridge_set_volume(buf[2]);
         }
         break;
 
     case CMD_ALL_NOTES_OFF:
         ESP_LOGD(TAG, "DISPATCH: ALL_NOTES_OFF");
-        ml_synth_all_notes_off();
+        amy_bridge_all_notes_off();
         break;
 
     case CMD_SET_SUSTAIN:
         if (len >= 2) {
             bool on = (buf[1] != 0);
-            ml_synth_set_sustain(on);
+            amy_bridge_set_sustain(on);
             ESP_LOGI(TAG, "DISPATCH: SUSTAIN %s", on ? "ON" : "OFF");
         }
         break;
@@ -274,14 +275,14 @@ static void handle_command(const uint8_t *buf, int len)
     case CMD_SET_SOUND_FX:
         if (len >= 2) {
             printf("[DISP_DBG] SET_SOUND_FX  id=%d\n", buf[1]);
-            ml_synth_set_sound_fx(buf[1]);
+            amy_bridge_set_sound_fx(buf[1]);
         }
         break;
 
     case CMD_SET_OCTAVE:
         if (len >= 2) {
             int8_t oct = (int8_t)buf[1];
-            ml_synth_set_octave(oct);
+            amy_bridge_set_octave(oct);
             ESP_LOGD(TAG, "DISPATCH: SET_OCTAVE  octave=%d", oct);
         }
         break;
@@ -301,12 +302,12 @@ static void handle_command(const uint8_t *buf, int len)
                             /* Key pressed */
                             printf("[KEY_DBG]   → NoteOn  i=%d  note=%d\n",
                                    i, s_key_note_map[i]);
-                            ml_synth_note_on(s_key_note_map[i], 100);
+                            amy_bridge_note_on(s_key_note_map[i], 100);
                         } else {
                             /* Key released */
                             printf("[KEY_DBG]   → NoteOff i=%d  note=%d\n",
                                    i, s_key_note_map[i]);
-                            ml_synth_note_off(s_key_note_map[i], 0);
+                            amy_bridge_note_off(s_key_note_map[i]);
                         }
                     }
                 }
@@ -626,8 +627,8 @@ esp_err_t uart_slave_c_init(void)
     /* Hardcoded: initialise SD card for sample loading */
     sd_card_init();
 
-    /* Hardcoded: initialise synth engine with default sound effect preset */
-    ml_synth_init();
+    /* AMY engine initialisation is handled in amy_bridge_init() from setup() */
+    /* SD card init remains here for WAV streaming */
 
     s_initialised = true;
 

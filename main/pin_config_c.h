@@ -17,10 +17,13 @@
 #define PIN_SD_DET            8   /* Card detect switch */
 
 /* ── ES8388 Audio Codec (I²S + I²C) ─────────────── */
-#define PIN_I2S_DIN           10
+/* NOTE: pin naming follows ESP32 perspective.
+ *   ESP32 DOUT(10) → ES8388 DIN  (codec receives audio)
+ *   ESP32 DIN(13)  ← ES8388 DOUT (codec sends audio)  */
+#define PIN_I2S_DIN           13
 #define PIN_I2S_BCLK          11
 #define PIN_I2S_LRCK          12
-#define PIN_I2S_DOUT          13
+#define PIN_I2S_DOUT          10
 #define PIN_I2S_MCLK          14
 #define PIN_ES8388_SDA        21
 #define PIN_ES8388_SCL        47
