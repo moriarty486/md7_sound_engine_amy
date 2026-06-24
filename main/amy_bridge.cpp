@@ -27,6 +27,7 @@ extern "C" {
 #define ES8388_DACCONTROL3     0x19
 #define ES8388_DACCONTROL4     0x1a
 #define ES8388_DACCONTROL5     0x1b
+#define ES8388_DACCONTROL6     0x1c
 #define ES8388_DACCONTROL16    0x26
 #define ES8388_DACCONTROL17    0x27
 #define ES8388_DACCONTROL20    0x2a
@@ -125,7 +126,7 @@ void es8388_init_i2c(void)
     /* ── DAC single speed ── */
     es8388_write_reg(ES8388_DACCONTROL2, 0x02);
 
-    /* ── DAC volume: max ── */
+    /* ── DAC volume: 0x00 = 0 dB (max, Arduino reference) ── */
     es8388_write_reg(ES8388_DACCONTROL4, 0x00);
     es8388_write_reg(ES8388_DACCONTROL5, 0x00);
 
@@ -134,14 +135,17 @@ void es8388_init_i2c(void)
     es8388_write_reg(ES8388_DACCONTROL17, 0x90);   /* LD2LO=1, LI2LO=0 */
     es8388_write_reg(ES8388_DACCONTROL20, 0x90);   /* RD2RO=1, RI2RO=0 */
 
-    /* ── Output volumes: 0x21 (verified working default) ── */
+    /* ── Output volumes: Arduino reference 0x21 ── */
     es8388_write_reg(ES8388_DACCONTROL24, 0x21);   /* LOUT1 */
     es8388_write_reg(ES8388_DACCONTROL25, 0x21);   /* ROUT1 */
     es8388_write_reg(ES8388_DACCONTROL26, 0x21);   /* LOUT2 */
     es8388_write_reg(ES8388_DACCONTROL27, 0x21);   /* ROUT2 */
 
-    /* ── Unmute DAC ── */
-    es8388_write_reg(ES8388_DACCONTROL3, 0x00);
+    /* ── DAC soft-ramp (bit5) + slowest rate (bits6-7=3), unmuted (bit2=0) ── */
+    es8388_write_reg(ES8388_DACCONTROL3, 0xE0);   /* soft-ramp on, 128 LRCK rate */
+
+    /* ── Click-free enable (DACCONTROL6 bit3) ── */
+    es8388_write_reg(ES8388_DACCONTROL6, 0x08);   /* eliminates ticks */
 
     /* ── Power up everything ── */
     es8388_write_reg(ES8388_CHIPPOWER, 0x00);
@@ -285,6 +289,16 @@ void amy_bridge_init(void)
 void amy_bridge_update(void)
 {
     int16_t *buf = amy_update();
+
+    /* ── Dither: prevent absolute-zero output to avoid cap discharge pop ── */
+    {
+        static uint8_t s_dither;  /* LFSR for noise shaping */
+        s_dither = (s_dither << 1) ^ ((s_dither >> 7) ? 0x1D : 0);
+        int16_t d = (int16_t)(s_dither & 3) - 1;  /* -1, 0, +1, +2 LSB */
+        for (int i = 0; i < AMY_BLOCK_SIZE * 2; i++) {
+            if (buf[i] == 0) buf[i] = d;
+        }
+    }
 
     /* Write rendered audio to our I2S driver */
     if (s_tx_handle) {
