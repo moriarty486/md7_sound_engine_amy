@@ -120,7 +120,7 @@ void es8388_init_i2c(void)
     es8388_write_reg(ES8388_ADCPOWER, 0xFF);
 
     /* ── I2S format: 16-bit Philips ── */
-    es8388_write_reg(ES8388_DACCONTROL1, 0x18);
+    es8388_write_reg(ES8388_DACCONTROL1, 0x18);   /* 16-bit I2S */
 
     /* ── DAC single speed ── */
     es8388_write_reg(ES8388_DACCONTROL2, 0x02);
@@ -236,17 +236,18 @@ void amy_bridge_init(void)
 
     amy_start(cfg);
 
-    /* ── Set up our OWN I2S driver (16-bit, MCLK from APLL) ── */
+    /* ── Set up our OWN I2S driver (32-bit slots, MCLK from APLL) ── */
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
+    chan_cfg.dma_desc_num = 12;   /* more DMA buffers → ~60ms buffer */
     i2s_new_channel(&chan_cfg, &s_tx_handle, NULL);
 
     i2s_std_config_t std_cfg = {
         .clk_cfg = {
-            .sample_rate_hz = 44100,                  /* match verified Arduino config */
+            .sample_rate_hz = 48000,
             .clk_src = I2S_CLK_SRC_DEFAULT,           /* PLL_160M → MCLK */
-            .mclk_multiple = I2S_MCLK_MULTIPLE_256,   /* 256 × fs = 11.2896 MHz */
+            .mclk_multiple = I2S_MCLK_MULTIPLE_256,   /* 256 × fs = 12.288 MHz */
         },
-        .slot_cfg = I2S_STD_MSB_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
         .gpio_cfg = {
             .mclk = (gpio_num_t)PIN_I2S_MCLK,
             .bclk = (gpio_num_t)PIN_I2S_BCLK,
@@ -261,9 +262,20 @@ void amy_bridge_init(void)
         },
     };
     i2s_channel_init_std_mode(s_tx_handle, &std_cfg);
+
+    /* ── Pre-fill DMA with silence to prevent startup underruns ── */
+    {
+        int16_t silence[AMY_BLOCK_SIZE * 2];
+        memset(silence, 0, sizeof(silence));
+        for (int i = 0; i < 12; i++) {
+            size_t w;
+            i2s_channel_preload_data(s_tx_handle, silence, sizeof(silence), &w);
+        }
+    }
+
     i2s_channel_enable(s_tx_handle);
 
-    printf("[AMY_BRIDGE] I2S driver: 16-bit, MCLK=256fs, bclk=%d lrc=%d dout=%d mclk=%d\n",
+    printf("[AMY_BRIDGE] I2S: 48kHz 16-bit, bclk=%d lrc=%d dout=%d mclk=%d\n",
            PIN_I2S_BCLK, PIN_I2S_LRCK, PIN_I2S_DOUT, PIN_I2S_MCLK);
 
     s_active_synth = 1;

@@ -48,7 +48,7 @@
 
 // ── MD-7 Board C: AMY synth engine ──
 #define SAMPLE_BUFFER_SIZE  128
-#define SAMPLE_RATE 44100
+#define SAMPLE_RATE 48000
 
 #define SERIAL_BAUDRATE 115200
 
