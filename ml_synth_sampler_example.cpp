@@ -135,12 +135,14 @@ const char shortName[] = "ML_Sampler";
  * Called once during setup and periodically from loop() for hot-plug.
  */
 static void pa_update_from_hp_detect(void) {
+#if 0  /* temporarily disabled — always keep amp on */
 	int hp_state = digitalRead(HP_DETECT_PIN);
 	if (hp_state == LOW) {
 		digitalWrite(PA_ENABLE_PIN, LOW);
 	} else {
 		digitalWrite(PA_ENABLE_PIN, HIGH);
 	}
+#endif
 }
 
 /**
@@ -151,9 +153,10 @@ void pa_enable(void) {
 	pinMode(PA_ENABLE_PIN, OUTPUT);
 	pinMode(HP_DETECT_PIN, INPUT_PULLUP);
 
-	pa_update_from_hp_detect();
+	/* Force amp always on while headphone detect is disabled */
+	digitalWrite(PA_ENABLE_PIN, HIGH);
 
-	Serial.printf("PA enabled, HP_DET GPIO%d = %d, PA GPIO%d = %d\n",
+	Serial.printf("PA forced ON, HP_DET GPIO%d = %d, PA GPIO%d = %d\n",
 	              HP_DETECT_PIN, digitalRead(HP_DETECT_PIN),
 	              PA_ENABLE_PIN, digitalRead(PA_ENABLE_PIN));
 }
