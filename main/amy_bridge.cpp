@@ -157,7 +157,7 @@ void es8388_init_i2c(void)
 /* ── Sound FX ID → AMY patch mapping ──────────── */
 /*
  * 258 stock AMY patches (0-257) mapped by range:
- *   0-127: Juno-6 (synth 1, 4 voices — 5 oscs/voice = 20 oscs total)
+ *   0-127: Juno-6 (synth 1, 6 voices — 5 oscs/voice = 30 oscs total)
  * 128-255: DX7 FM (synth 2, 4 voices)
  *     256: dpwe piano (synth 0, partials engine, 1 voice)
  *     257: amyboard default (synth 0, 4 voices)
@@ -310,7 +310,7 @@ void amy_bridge_set_sound_fx(uint16_t fx_id)
 
     /* Range-based mapping to AMY synth engines */
     if (fx_id < 128) {
-        /* Juno-6 patches (0-127) — 5 oscs/voice, 4 voices max to avoid underruns */
+        /* Juno-6 patches (0-127) — 5 oscs/voice, 4 voices */
         amy_synth  = 1;
         num_voices = 4;
     } else if (fx_id < 256) {
