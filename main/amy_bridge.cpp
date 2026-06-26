@@ -155,55 +155,25 @@ void es8388_init_i2c(void)
 }
 
 /* ── Sound FX ID → AMY patch mapping ──────────── */
-struct fx_map_t {
-    uint16_t synth_type;   /* 0 = Juno-6, 1 = DX7, 2 = piano, 3 = PCM */
-    uint16_t patch_number;
-    uint8_t  num_voices;
-    const char *name;
-};
+/*
+ * 258 stock AMY patches (0-257) mapped by range:
+ *   0-127: Juno-6 (synth 1, 4 voices — 5 oscs/voice = 20 oscs total)
+ * 128-255: DX7 FM (synth 2, 4 voices)
+ *     256: dpwe piano (synth 0, partials engine, 1 voice)
+ *     257: amyboard default (synth 0, 4 voices)
+ */
+#define NUM_PATCHES 258
 
-static const fx_map_t s_fx_map[] = {
-    /* 0-4: MultiSawSynth → Juno-6 patches */
-    { 0, 0,   6, "Juno Saw" },
-    { 0, 12,  6, "Juno Poly" },
-    { 0, 24,  6, "Robbo" },
-    { 0, 5,   6, "SawSquare" },
-    { 0, 87,  6, "Shutter" },
-    /* 5-12: EasySynth → DX7 + Juno patches */
-    { 1, 5,   4, "Vibes" },       /* DX7 vibraphone */
-    { 0, 18,  6, "Brass" },
-    { 1, 71,  4, "Clarinet" },
-    { 1, 46,  4, "Harp" },
-    { 0, 49,  6, "Strings" },
-    { 0, 87,  6, "Lead" },
-    { 1, 14,  4, "Bell" },
-    { 0, 53,  6, "Organ" },
-    /* 13-17: ML_EPiano → Piano partials + DX7 */
-    { 2, 0,   8, "E.Piano" },
-    { 1, 1,   4, "FM EP" },
-    { 3, 0,   8, "Ac Piano" },
-    { 1, 5,   4, "Vibes 2" },
-    { 1, 15,  4, "OceanPad" },
-    /* 18-22: FmSynth → DX7 patches */
-    { 1, 19,  4, "Organ 2" },
-    { 1, 29,  4, "Harmonica" },
-    { 1, 32,  4, "Guitar" },
-    { 1, 48,  4, "Strings 2" },
-    { 1, 55,  4, "Brass 2" },
-    /* 23-27: Sampler → PCM drum kits */
-    { 3, 128, 8, "808 Kit" },      /* GM drum bank */
-    { 3, 130, 8, "909 Kit" },
-    { 0, 64,  6, "Juno Bass" },
-    { 0, 67,  6, "Juno Pad" },
-    { 1, 88,  4, "DX7 Bass" },
-    /* 28-30: Bonus */
-    { 0, 10,  6, "Juno Str" },
-    { 1, 11,  4, "DX7 MusicBox" },
-    { 3, 0,   8, "Grand Piano" },
-    /* 31: Sampler (default when sampler mode active) */
-    { 0, 0,   6, "Sampler" },
-};
-#define NUM_FX_MAP (sizeof(s_fx_map) / sizeof(s_fx_map[0]))
+/* Short display names for UART status/debug */
+static const char *s_patch_name(uint16_t fx_id) {
+    if (fx_id >= NUM_PATCHES) return "?";
+    /* Names are embedded in patches.h — Board A has the full list.
+     * Board C just returns a category shorthand. */
+    if (fx_id < 128)      return "Juno";
+    if (fx_id < 256)      return "DX7";
+    if (fx_id == 256)     return "Piano";
+    return "Default";
+}
 
 static uint8_t s_active_synth = 1;  /* AMY synth number (MIDI ch 1) */
 
@@ -242,14 +212,14 @@ void amy_bridge_init(void)
 
     /* ── Set up our OWN I2S driver (32-bit slots, MCLK from APLL) ── */
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
-    chan_cfg.dma_desc_num = 12;   /* more DMA buffers → ~60ms buffer */
+    chan_cfg.dma_desc_num = 16;   /* more DMA buffers → ~80ms buffer, more CPU headroom */
     i2s_new_channel(&chan_cfg, &s_tx_handle, NULL);
 
     i2s_std_config_t std_cfg = {
         .clk_cfg = {
-            .sample_rate_hz = 48000,
-            .clk_src = I2S_CLK_SRC_DEFAULT,           /* PLL_160M → MCLK */
-            .mclk_multiple = I2S_MCLK_MULTIPLE_256,   /* 256 × fs = 12.288 MHz */
+            .sample_rate_hz = 48000,                   /* ESP32-S3 PLL_160M divides cleanly at 48k */
+            .clk_src = I2S_CLK_SRC_DEFAULT,            /* PLL_160M → MCLK */
+            .mclk_multiple = I2S_MCLK_MULTIPLE_256,    /* 256 × fs = 12.288 MHz */
         },
         .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
         .gpio_cfg = {
@@ -271,7 +241,7 @@ void amy_bridge_init(void)
     {
         int16_t silence[AMY_BLOCK_SIZE * 2];
         memset(silence, 0, sizeof(silence));
-        for (int i = 0; i < 12; i++) {
+        for (int i = 0; i < 16; i++) {
             size_t w;
             i2s_channel_preload_data(s_tx_handle, silence, sizeof(silence), &w);
         }
@@ -329,35 +299,47 @@ void amy_bridge_note_off(uint8_t note)
     amy_add_event(&e);
 }
 
-void amy_bridge_set_sound_fx(uint8_t fx_id)
+void amy_bridge_set_sound_fx(uint16_t fx_id)
 {
-    if (fx_id >= NUM_FX_MAP) fx_id = 0;
-    const fx_map_t *fx = &s_fx_map[fx_id];
+    if (fx_id >= NUM_PATCHES) fx_id = 0;
 
-    /* Map synth_type → AMY synth number */
-    uint8_t amy_synth;
-    switch (fx->synth_type) {
-        default:
-        case 0: amy_synth = 1;  break;  /* Juno-6 */
-        case 1: amy_synth = 2;  break;  /* DX7 */
-        case 2: amy_synth = 0;  break;  /* Partials/bleeper (needs custom setup) */
-        case 3: amy_synth = 10; break;  /* PCM/Drums */
+    uint8_t  amy_synth;
+    uint8_t  num_voices;
+    uint16_t patch_number = fx_id;
+    uint8_t  wave_type    = 0;  /* 0 = default (don't set wave) */
+
+    /* Range-based mapping to AMY synth engines */
+    if (fx_id < 128) {
+        /* Juno-6 patches (0-127) — 5 oscs/voice, 4 voices max to avoid underruns */
+        amy_synth  = 1;
+        num_voices = 4;
+    } else if (fx_id < 256) {
+        /* DX7 FM patches (128-255) */
+        amy_synth  = 2;
+        num_voices = 4;
+    } else if (fx_id == 256) {
+        /* dpwe piano — partials engine on synth 0, 25 oscs/voice */
+        amy_synth  = 0;
+        num_voices = 1;  /* 25 oscs/voice — polyphony limited to 1 */
+        wave_type  = PARTIAL;
+    } else {
+        /* 257: amyboard default */
+        amy_synth  = 0;
+        num_voices = 4;
     }
     s_active_synth = amy_synth;
 
     amy_event e = amy_default_event();
     e.synth        = amy_synth;
-    e.patch_number = fx->patch_number;
-    e.num_voices   = fx->num_voices;
-    if (fx->synth_type == 2) {
-        /* Partials/piano: set wave type + preset for custom PCM */
-        e.wave   = PARTIAL;
-        e.preset = fx->patch_number;
+    e.patch_number = patch_number;
+    e.num_voices   = num_voices;
+    if (wave_type != 0) {
+        e.wave = wave_type;
     }
     amy_add_event(&e);
 
-    printf("[AMY_BRIDGE] FX %d → %s (type=%d synth=%d patch=%d voices=%d)\n",
-           fx_id, fx->name, fx->synth_type, amy_synth, fx->patch_number, fx->num_voices);
+    printf("[AMY_BRIDGE] FX %d → synth=%d patch=%d voices=%d (%s)\n",
+           fx_id, amy_synth, patch_number, num_voices, s_patch_name(fx_id));
 }
 
 void amy_bridge_all_notes_off(void)

@@ -31,7 +31,7 @@
 #define CMD_SET_DRUM_PATTERN   0x39  /* + pattern(1) */
 #define CMD_ALL_NOTES_OFF      0x3A  /* panic */
 #define CMD_SET_MUTE            0x3B  /* + mute(1): 0=unmute, 1=mute local notes */
-#define CMD_SET_SOUND_FX       0x3C  /* + sound_fx_id(1) — select sound effect engine */
+#define CMD_SET_SOUND_FX       0x3C  /* + sound_fx_lo(1) + sound_fx_hi(1) — select sound effect (0-257) */
 #define CMD_KEYPRESS_BITS      0x3D  /* + mask_lo(1) + mask_hi(1) — 12-bit keypress bitmask for low‑latency scan‑rate updates */
 #define CMD_BTN_EVENT          0x3E  /* Board C→A: + btn_id(1) + state(1) */
 #define CMD_SET_SPEAKER_VOL     0x3F  /* + vol_pct(1): speaker output volume 0-100 */
@@ -67,53 +67,9 @@
 #define PARAM_SUSTAIN            0x0D  /* 0=off, 1-127=on — piano-style sustain pedal */
 
 /* ── Sound Effect IDs (for CMD_SET_SOUND_FX) ─────── */
-typedef enum {
-    /* ── MultiSawSynth: detuned analog oscillator stack (5) ── */
-    SOUND_FX_MULTISAW_SAW        = 0,   /* bright, buzzy saw */
-    SOUND_FX_MULTISAW_JUNO_POLY  = 1,   /* wide chorus pad */
-    SOUND_FX_MULTISAW_ROBBO      = 2,   /* punchy bass with sub */
-    SOUND_FX_MULTISAW_SAWSQUARE  = 3,   /* layered saw+square */
-    SOUND_FX_MULTISAW_SHUTTER    = 4,   /* percussive noise hit */
-
-    /* ── EasySynth: wavetable polyphonic (8) ── */
-    SOUND_FX_EASYSYNTH_VIBRAPHONE = 5,  /* triangle, bell-like */
-    SOUND_FX_EASYSYNTH_BRASS     = 6,   /* saw, bright attack */
-    SOUND_FX_EASYSYNTH_CLARINET  = 7,   /* pulse, woodwind */
-    SOUND_FX_EASYSYNTH_HARP      = 8,   /* square, plucked */
-    SOUND_FX_EASYSYNTH_STRINGS   = 9,   /* saw, slow pad */
-    SOUND_FX_EASYSYNTH_LEAD      = 10,  /* saw, fast attack */
-    SOUND_FX_EASYSYNTH_FLUTE     = 11,  /* sine, breathy */
-    SOUND_FX_EASYSYNTH_ORGAN     = 12,  /* pulse, hollow */
-
-    /* ── ML_EPiano: physical-model timbres (6) ── */
-    SOUND_FX_EPIANO_PIANO        = 13,  /* upright piano */
-    SOUND_FX_EPIANO_WURLI        = 14,  /* Wurlitzer electric */
-    SOUND_FX_EPIANO_STRINGS      = 15,  /* orchestral strings */
-    SOUND_FX_EPIANO_VOX_AHH      = 16,  /* choir vocal pad */
-    SOUND_FX_EPIANO_OCEAN_PAD    = 17,  /* ambient wash */
-    SOUND_FX_EPIANO_ACOUSTIC     = 18,  /* guitar-like */
-
-    /* ── FmSynth: 4-op FM (8) ── */
-    SOUND_FX_FMSYNTH_EPIANO      = 19,  /* DX7 E.Piano */
-    SOUND_FX_FMSYNTH_BELL        = 20,  /* bright bell */
-    SOUND_FX_FMSYNTH_BRASS       = 21,  /* brass section */
-    SOUND_FX_FMSYNTH_BASS        = 22,  /* FM bass */
-    SOUND_FX_FMSYNTH_STRINGS     = 23,  /* string ensemble */
-    SOUND_FX_FMSYNTH_LEAD        = 24,  /* synth lead */
-    SOUND_FX_FMSYNTH_ORGAN       = 25,  /* pipe organ */
-    SOUND_FX_FMSYNTH_STEELDRUM   = 26,  /* steel drum */
-
-    /* ── Organ: tonewheel drawbar (4) ── */
-    SOUND_FX_ORGAN_JAZZ          = 27,  /* 888000000 */
-    SOUND_FX_ORGAN_FULL          = 28,  /* all drawbars */
-    SOUND_FX_ORGAN_SOFT          = 29,  /* flute 808000000 */
-    SOUND_FX_ORGAN_PERC          = 30,  /* 888 + percussion */
-
-    /* ── Sampler: multi-sample playback (4) ── */
-    SOUND_FX_SAMPLER_BANK_A      = 31,  /* Piano / Chromatic */
-    SOUND_FX_SAMPLER_BANK_B      = 32,  /* Drums / Percussion */
-    SOUND_FX_SAMPLER_BANK_C      = 33,  /* SFX / One-Shots */
-    SOUND_FX_SAMPLER_BANK_D      = 34,  /* Custom / User */
-
-    SOUND_FX_COUNT
-} sound_fx_t;
+/*  0-127: Juno-6 patches
+ * 128-255: DX7 FM patches
+ *     256: dpwe piano (partials engine)
+ *     257: amyboard default
+ * See amy/patches.h for the full list. */
+#define NUM_PATCHES             258

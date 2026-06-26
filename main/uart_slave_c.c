@@ -273,9 +273,10 @@ static void handle_command(const uint8_t *buf, int len)
         break;
 
     case CMD_SET_SOUND_FX:
-        if (len >= 2) {
-            printf("[DISP_DBG] SET_SOUND_FX  id=%d\n", buf[1]);
-            amy_bridge_set_sound_fx(buf[1]);
+        if (len >= 3) {
+            uint16_t fx_id = (uint16_t)buf[1] | ((uint16_t)buf[2] << 8);
+            printf("[DISP_DBG] SET_SOUND_FX  id=%d\n", fx_id);
+            amy_bridge_set_sound_fx(fx_id);
         }
         break;
 

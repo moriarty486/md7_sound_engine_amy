@@ -28,7 +28,7 @@ void amy_bridge_update(void);
 /* ── UART command handlers (called from uart_slave_c.c) ── */
 void amy_bridge_note_on(uint8_t note, uint8_t velocity);
 void amy_bridge_note_off(uint8_t note);
-void amy_bridge_set_sound_fx(uint8_t fx_id);
+void amy_bridge_set_sound_fx(uint16_t fx_id);
 void amy_bridge_all_notes_off(void);
 void amy_bridge_set_volume(uint8_t volume);
 void amy_bridge_set_sustain(bool on);
