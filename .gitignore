@@ -28,6 +28,11 @@
 
 # Executables
 *.exe
+
+# ESP toolbar scripts
+.esp_toolbar_build.sh
+.esp_toolbar_cmd.sh
+cmd.sh
 *.out
 *.app
 
