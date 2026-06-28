@@ -96,13 +96,11 @@ static void local_btn_poll(void)
             /* Send button status to Board A for LED/UI */
             send_btn_event((uint8_t)i, pressed);
 
-            /* BTN_C_HIGH also triggers a local note on Board C (unless muted) */
+            /* BTN_C_HIGH: Board A handles sound via CMD_NOTE_ON with
+             * absolute MIDI note (octave baked in).  Only send button
+             * event — no local note trigger. */
             if (i == BTN_ID_C_HIGH) {
-                if (pressed && !s_muted) {
-                    amy_bridge_note_on(LOCAL_BTN_NOTE, LOCAL_BTN_VELOCITY);
-                } else if (!pressed) {
-                    amy_bridge_note_off(LOCAL_BTN_NOTE);
-                }
+                /* sound handled by Board A */
             }
         }
     }
