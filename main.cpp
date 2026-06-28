@@ -4,7 +4,7 @@
  */
 
 #include "config.h"
-#include "main/uart_slave_c.h"
+#include "main/comm/uart_slave_c.h"
 #include "main/amy_bridge.h"
 #include <Arduino.h>
 

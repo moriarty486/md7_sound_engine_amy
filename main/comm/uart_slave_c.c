@@ -4,12 +4,8 @@
  * Replaces the former I²C slave.  Board A now sends framed packets
  * over UART2 at 115200 baud using the same GPIOs (39=RX, 38=TX).
  *
- * Frame format (identical to sound_comm.c on Board A):
- *   SYNC (0xAA) | LENGTH (1B) | CMD (1B) | DATA… | CHECKSUM (1B)
- *   LENGTH  = 1 + len(DATA)   (CMD byte counted)
- *   CHECKSUM = XOR of LENGTH, CMD, and all DATA bytes
- *
- * Protocol (shared via uart_protocol_slave.h):
+ * Frame format: see uart_frame.h.
+ * Protocol: see uart_protocol_slave.h.
  *   CMD_NOTE_ON        0x30  + note(1) + velocity(1)
  *   CMD_NOTE_OFF       0x31  + note(1) + velocity(1)
  *   CMD_SET_PARAM      0x33  + param_id(1) + value(1)
@@ -30,20 +26,21 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Shared protocol definitions (mirror of i2c_protocol.h from Board A) */
-#include "uart_protocol_slave.h"
+/* Shared protocol definitions (mirror of cmd_protocol.h from Board A) */
+#include "../core/uart_protocol_slave.h"
+#include "../core/uart_frame.h"
 
 /* Board C pin definitions */
-#include "pin_config_c.h"
+#include "../pin_config_c.h"
 
 /* C→C++ bridge — forwards commands to the AMY synth engine */
-#include "amy_bridge.h"
+#include "../amy_bridge.h"
 
 /* ES8388 codec volume control */
-#include "es8388_driver.h"
+#include "../es8388_driver.h"
 
 /* SD card bridge — file listing and sample loading */
-#include "sd_card_bridge.h"
+#include "../sd_card_bridge.h"
 
 static const char *TAG = "UART_SLAVE_C";
 
@@ -122,7 +119,7 @@ static void local_btn_poll(void)
 }
 
 /* ── Frame buffer sizing ─────────────────────────────────── */
-#define FRAME_MAX_TOTAL (3 + 1 + UART_FRAME_MAX_DATA)  /* SYNC+LEN+CMD+DATA+CS */
+/* UART_FRAME_MAX_TOTAL from uart_frame.h */
 
 /* ── Track driver state ──────────────────────────────────── */
 static bool s_initialised = false;
@@ -136,7 +133,7 @@ static esp_err_t uart_slave_send_framed_response(uint8_t cmd,
 {
     if (data_len > UART_FRAME_MAX_DATA) return ESP_ERR_INVALID_ARG;
 
-    uint8_t frame[FRAME_MAX_TOTAL];
+    uint8_t frame[UART_FRAME_MAX_TOTAL];
     uint8_t pos = 0;
     uint8_t len = 1 + data_len;  /* CMD + DATA bytes */
 
@@ -496,7 +493,7 @@ ESP_LOGD(TAG, "UART slave RX task started (baud=%d)", UART_BAUD_DEFAULT);
 
     typedef enum { RXS_SYNC, RXS_LEN, RXS_DATA, RXS_CS } rx_state_t;
     static rx_state_t state = RXS_SYNC;
-    static uint8_t buf[FRAME_MAX_TOTAL];
+    static uint8_t buf[UART_FRAME_MAX_TOTAL];
     static uint8_t data_idx = 0;
     static uint8_t exp_len = 0;
 

@@ -8,7 +8,7 @@ set(PROJECT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
 idf_component_register(
     SRCS
         "main.cpp"
-        "uart_slave_c.c"
+        "comm/uart_slave_c.c"
         "amy_bridge.cpp"
         "sd_card_bridge.cpp"
         "es8388_driver.c"

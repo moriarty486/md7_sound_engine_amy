@@ -14,9 +14,8 @@
 #define I2C_ADDR_AUDIO        0x0A   /* Board C */
 #define I2C_ADDR_AS5600       0x36   /* Magnetic encoder */
 
-/* ── UART frame constants (must match Board A sender) ── */
-#define UART_FRAME_SYNC       0xAA
-#define UART_FRAME_MAX_DATA   128
+/* ── UART frame constants (shared with all boards) ── */
+#include "uart_frame.h"
 
 /* ── Board A → Board C Commands ────────────────── */
 #define CMD_NOTE_ON            0x30  /* + note(1) + velocity(1) */
