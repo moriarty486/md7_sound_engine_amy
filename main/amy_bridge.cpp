@@ -285,7 +285,7 @@ void amy_bridge_note_on(uint8_t note, uint8_t velocity)
 {
     amy_event e = amy_default_event();
     e.synth    = s_active_synth;
-    e.midi_note = note;
+    e.midi_note = note + 11;  /* C4 (60) → C#3 (49) offset compensation */
     e.velocity  = (float)velocity / 127.0f;
     amy_add_event(&e);
 }
@@ -294,7 +294,7 @@ void amy_bridge_note_off(uint8_t note)
 {
     amy_event e = amy_default_event();
     e.synth    = s_active_synth;
-    e.midi_note = note;
+    e.midi_note = note + 11;  /* match note_on offset */
     e.velocity  = 0.0f;
     amy_add_event(&e);
 }
