@@ -476,6 +476,41 @@ static void handle_command(const uint8_t *buf, int len)
         break;
     }
 
+    /* ── Sequencer / Drum Commands ───────────── */
+    case CMD_SET_BPM:
+        if (len >= 3) {
+            uint16_t bpm = (uint16_t)buf[1] | ((uint16_t)buf[2] << 8);
+            amy_bridge_set_bpm(bpm);
+        }
+        break;
+
+    case CMD_SEQUENCER_RUN:
+        if (len >= 2) {
+            amy_bridge_sequencer_run(buf[1] != 0);
+        }
+        break;
+
+    case CMD_SEQUENCER_CLEAR:
+        amy_bridge_sequencer_clear();
+        break;
+
+    case CMD_SET_DRUM_PATTERN:
+        /* [CMD, step, pattern_len, drum_note, velocity, tag] */
+        if (len >= 6) {
+            amy_bridge_schedule_drum(buf[1], buf[2], buf[3], buf[4], buf[5]);
+        }
+        break;
+
+    case CMD_DRUM_NOTE:
+        if (len >= 3) {
+            if (buf[1] == 0 && buf[2] == 0) {
+                amy_bridge_drums_off();  /* all drums off */
+            } else {
+                amy_bridge_drum_note_on(buf[1], buf[2]);
+            }
+        }
+        break;
+
     default:
         ESP_LOGW(TAG, "DISPATCH: unknown command 0x%02X (ignored)", cmd);
         break;

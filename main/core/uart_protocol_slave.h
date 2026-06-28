@@ -45,6 +45,11 @@
 #define CMD_SD_LIST_PRESETS_RESP 0x46 /* Board C→A: + total(1)+[file_idx(1)+name_len(1)+name(N)...] */
 #define CMD_SET_SUSTAIN        0x47  /* Board A→C: + pedal(1): 0=off, 1=on */
 
+/* ── Drum & Sequencer Commands ────────────────── */
+#define CMD_DRUM_NOTE          0x48  /* Board A→C: + drum_note(1) + velocity(1) */
+#define CMD_SEQUENCER_RUN      0x49  /* Board A→C: + run(1): 0=stop, 1=play */
+#define CMD_SEQUENCER_CLEAR    0x4A  /* Board A→C: clear all sequencer events */
+
 #define CMD_ACK_KEYPRESS       0xFD  /* Board C → A: ack for note on/off, + note(1) (legacy, deprecated) */
 #define CMD_PING               0xFF  /* connection check → PONG */
 #define CMD_PONG               0xFE  /* response to PING */

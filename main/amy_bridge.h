@@ -34,6 +34,17 @@ void amy_bridge_set_volume(uint8_t volume);
 void amy_bridge_set_sustain(bool on);
 void amy_bridge_set_octave(int8_t octave);
 
+/* ── Drum & Sequencer (synth 10 + AMY internal sequencer) ── */
+void amy_bridge_drum_note_on(uint8_t drum_note, uint8_t velocity);
+void amy_bridge_set_bpm(uint16_t bpm);
+void amy_bridge_sequencer_run(bool on);
+void amy_bridge_sequencer_clear(void);
+void amy_bridge_drums_off(void);  /* silence all drum voices on synth 10 */
+void amy_bridge_drums_restore(void);  /* restore synth 10 voices */
+void amy_bridge_schedule_drum(uint8_t step, uint8_t pattern_len,
+                               uint8_t drum_note, uint8_t velocity,
+                               uint8_t tag);
+
 /* ── ES8388 I2C-only init (kept separate from AMY) ── */
 void es8388_init_i2c(void);
 

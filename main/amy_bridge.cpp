@@ -10,6 +10,7 @@
 
 extern "C" {
 #include "amy/amy.h"
+#include "amy/sequencer.h"
 }
 
 #include <stdio.h>
@@ -210,6 +211,10 @@ void amy_bridge_init(void)
 
     amy_start(cfg);
 
+    /* ── Initialise sequencer for drum patterns (64 tags max) ── */
+    sequencer_init(64);
+    printf("[AMY_BRIDGE] Sequencer initialised (64 tags)\n");
+
     /* ── Set up our OWN I2S driver (32-bit slots, MCLK from APLL) ── */
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
     chan_cfg.dma_desc_num = 16;   /* more DMA buffers → ~80ms buffer, more CPU headroom */
@@ -378,5 +383,80 @@ void amy_bridge_set_octave(int8_t octave)
     amy_event e = amy_default_event();
     e.synth      = s_active_synth;
     e.pitch_bend = bend;  /* in semitones */
+    amy_add_event(&e);
+}
+
+/* ═══════════════════════════════════════════════
+ *  Drum & Sequencer Bridge
+ * ═══════════════════════════════════════════════ */
+
+void amy_bridge_drum_note_on(uint8_t drum_note, uint8_t velocity)
+{
+    /* GM drums on synth 10 (auto-created by default_synths=1).
+     * drum_note: MIDI drum note 35-81 (35=Kick, 42=Closed HH, etc.) */
+    amy_event e = amy_default_event();
+    e.synth    = 10;
+    e.midi_note = drum_note;
+    e.velocity  = (float)velocity / 127.0f;
+    amy_add_event(&e);
+}
+
+void amy_bridge_set_bpm(uint16_t bpm)
+{
+    if (bpm < 20) bpm = 20;
+    if (bpm > 300) bpm = 300;
+    amy_event e = amy_default_event();
+    e.tempo = (float)bpm;
+    amy_add_event(&e);
+    printf("[AMY_BRIDGE] BPM → %d\n", bpm);
+}
+
+void amy_bridge_sequencer_run(bool on)
+{
+    if (on) {
+        amy_bridge_drums_restore();  /* ensure drum voices are allocated */
+    }
+    amy_add_message(on ? (char *)"q1" : (char *)"q0");
+    printf("[AMY_BRIDGE] Sequencer %s\n", on ? "RUN" : "STOP");
+}
+
+void amy_bridge_sequencer_clear(void)
+{
+    amy_add_message((char *)"R4096");     /* RESET_SEQUENCER */
+    printf("[AMY_BRIDGE] Sequencer cleared\n");
+}
+
+void amy_bridge_drums_off(void)
+{
+    /* Deallocate all voices on synth 10 to instantly kill ringing PCM samples.
+     * Wire: 'i10' = synth 10, 'V0' = num_voices=0 */
+    amy_add_message((char *)"i10V0");
+    printf("[AMY_BRIDGE] Drums off (synth 10 voices → 0)\n");
+}
+
+void amy_bridge_drums_restore(void)
+{
+    /* Restore drum voices after stopping.
+     * Wire: 'i10V6' = synth 10, 6 voices (default for GM drums) */
+    amy_add_message((char *)"i10V6");
+}
+
+void amy_bridge_schedule_drum(uint8_t step, uint8_t pattern_len,
+                               uint8_t drum_note, uint8_t velocity,
+                               uint8_t tag)
+{
+    /* Schedule a drum hit on synth 10 using AMY's internal sequencer.
+     * PPQ = 48 ticks/quarter.  Each step = PPQ/4 = 12 ticks (16th note).
+     * period = pattern_len * 12 ticks. */
+    uint32_t tick   = (uint32_t)step * 12;
+    uint32_t period = (uint32_t)pattern_len * 12;
+
+    amy_event e = amy_default_event();
+    e.synth        = 10;
+    e.midi_note    = drum_note;
+    e.velocity     = (float)velocity / 127.0f;
+    e.sequence[0]  = (int32_t)tick;
+    e.sequence[1]  = (int32_t)period;
+    e.sequence[2]  = (int32_t)tag;
     amy_add_event(&e);
 }
