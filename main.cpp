@@ -62,5 +62,16 @@ void setup(void) {
 
 /* ─── loop ─────────────────────────────────────────────────────────── */
 void loop(void) {
-    amy_bridge_update();//hi
+    amy_bridge_update();
+
+    /* ── Beat sync: check for step boundary from sequencer hook ── */
+    uint8_t beat_step, beat_total;
+    if (amy_bridge_beat_poll(&beat_step, &beat_total)) {
+        static uint8_t s_last_beat = 0xFF;
+        if (beat_step != s_last_beat) {
+            printf("[SYNC] Beat step=%d/%d → Board A\n", beat_step, beat_total);
+            s_last_beat = beat_step;
+        }
+        uart_slave_c_send_beat(beat_step, beat_total);
+    }
 }

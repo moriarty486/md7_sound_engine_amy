@@ -125,7 +125,7 @@ static int64_t s_last_ping_rx_us = 0;
 #define PING_TIMEOUT_US (2 * 1000 * 1000)  /* 2 seconds */
 
 /* ── Helper: build & send a framed UART response ─────────── */
-static esp_err_t uart_slave_send_framed_response(uint8_t cmd,
+esp_err_t uart_slave_send_framed_response(uint8_t cmd,
                                                   const uint8_t *data,
                                                   uint8_t data_len)
 {
@@ -186,6 +186,13 @@ static esp_err_t uart_slave_send_pong(void)
     data[0] = 0;  /* CPU load */
     data[1] = 0;  /* no underrun */
     return uart_slave_send_framed_response(CMD_PONG, data, 2);
+}
+
+/* ── Beat pulse to Board A ────────────────────────────────── */
+esp_err_t uart_slave_c_send_beat(uint8_t step, uint8_t total_steps)
+{
+    uint8_t data[2] = { step, total_steps };
+    return uart_slave_send_framed_response(CMD_BEAT_PULSE, data, 2);
 }
 
 /* ── Debug helpers ────────────────────────────────────────── */
@@ -497,6 +504,7 @@ static void handle_command(const uint8_t *buf, int len)
     case CMD_SET_DRUM_PATTERN:
         /* [CMD, step, pattern_len, drum_note, velocity, tag] */
         if (len >= 6) {
+            amy_bridge_set_pattern_len(buf[2]);  /* sync beat hook to pattern */
             amy_bridge_schedule_drum(buf[1], buf[2], buf[3], buf[4], buf[5]);
         }
         break;

@@ -16,6 +16,10 @@ extern "C" {
  */
 esp_err_t uart_slave_c_init(void);
 
+/** Send a beat pulse frame back to Board A (CMD_BEAT_PULSE).
+ *  Called from amy_bridge_beat_poll() in the main loop. */
+esp_err_t uart_slave_c_send_beat(uint8_t step, uint8_t total_steps);
+
 #ifdef __cplusplus
 }
 #endif

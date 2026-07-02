@@ -215,6 +215,10 @@ void amy_bridge_init(void)
     sequencer_init(64);
     printf("[AMY_BRIDGE] Sequencer initialised (64 tags)\n");
 
+    /* ── Register beat sync hook (fires every PPQ tick from 500µs timer) ── */
+    amy_global.config.amy_external_sequencer_hook = amy_bridge_beat_hook;
+    printf("[AMY_BRIDGE] Beat sync hook registered\n");
+
     /* ── Set up our OWN I2S driver (32-bit slots, MCLK from APLL) ── */
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
     chan_cfg.dma_desc_num = 16;   /* more DMA buffers → ~80ms buffer, more CPU headroom */
@@ -459,4 +463,49 @@ void amy_bridge_schedule_drum(uint8_t step, uint8_t pattern_len,
     e.sequence[1]  = (int32_t)period;
     e.sequence[2]  = (int32_t)tag;
     amy_add_event(&e);
+}
+
+/* ═══════════════════════════════════════════════
+ *  Beat Sync Hook (500µs hardware timer → Board A)
+ * ═══════════════════════════════════════════════ */
+
+static volatile uint8_t  s_beat_step        = 0;
+static volatile uint8_t  s_beat_total_steps = 8;  /* default 8-step pattern */
+static volatile bool     s_beat_pending     = false;
+static volatile uint32_t s_beat_last_tick   = 0;
+
+void amy_bridge_set_pattern_len(uint8_t len)
+{
+    if (len > 0 && len <= 64) s_beat_total_steps = len;
+}
+
+void amy_bridge_beat_hook(uint32_t tick_count)
+{
+    /* PPQ = 48, 1 step = 12 ticks (16th note).
+     * Only fire on step boundaries. */
+    if (tick_count % 12 != 0) return;
+    if (tick_count == s_beat_last_tick) return;  /* dedup */
+    s_beat_last_tick = tick_count;
+
+    uint32_t step_index = (tick_count / 12) % s_beat_total_steps;
+    s_beat_step    = (uint8_t)step_index;
+    s_beat_pending = true;
+
+    /* One-time log on first beat after sequencer start */
+    static bool s_first_beat = true;
+    if (s_first_beat) {
+        s_first_beat = false;
+        /* printf is safe here — esp_timer callback runs in task context, not ISR */
+        printf("[SYNC] Beat hook active — first tick=%" PRIu32 " step=%" PRIu32 "/%d\n",
+               tick_count, step_index, s_beat_total_steps);
+    }
+}
+
+bool amy_bridge_beat_poll(uint8_t *step, uint8_t *total_steps)
+{
+    if (!s_beat_pending) return false;
+    *step        = s_beat_step;
+    *total_steps = s_beat_total_steps;
+    s_beat_pending = false;
+    return true;
 }

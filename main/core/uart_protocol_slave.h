@@ -49,6 +49,7 @@
 #define CMD_DRUM_NOTE          0x48  /* Board A→C: + drum_note(1) + velocity(1) */
 #define CMD_SEQUENCER_RUN      0x49  /* Board A→C: + run(1): 0=stop, 1=play */
 #define CMD_SEQUENCER_CLEAR    0x4A  /* Board A→C: clear all sequencer events */
+#define CMD_BEAT_PULSE         0x4B  /* Board C→A: + step(1) + total_steps(1) — beat sync pulse */
 
 #define CMD_ACK_KEYPRESS       0xFD  /* Board C → A: ack for note on/off, + note(1) (legacy, deprecated) */
 #define CMD_PING               0xFF  /* connection check → PONG */

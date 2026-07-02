@@ -45,6 +45,11 @@ void amy_bridge_schedule_drum(uint8_t step, uint8_t pattern_len,
                                uint8_t drum_note, uint8_t velocity,
                                uint8_t tag);
 
+/* ── Beat sync (500µs hardware timer hook → Board A pulse) ── */
+void amy_bridge_beat_hook(uint32_t tick_count);
+bool amy_bridge_beat_poll(uint8_t *step, uint8_t *total_steps);
+void amy_bridge_set_pattern_len(uint8_t len);
+
 /* ── ES8388 I2C-only init (kept separate from AMY) ── */
 void es8388_init_i2c(void);
 
