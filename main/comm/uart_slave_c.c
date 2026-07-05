@@ -461,6 +461,13 @@ static void handle_command(const uint8_t *buf, int len)
         amy_bridge_drums_restore();
         break;
 
+    case CMD_UART_TEST:
+        /* Echo back payload with ACK command */
+        if (len >= 3) {
+            uart_slave_send_framed_response(CMD_UART_TEST_ACK, &buf[1], (uint8_t)(len - 1));
+        }
+        break;
+
     default:
         ESP_LOGW(TAG, "DISPATCH: unknown command 0x%02X (ignored)", cmd);
         break;
