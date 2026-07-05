@@ -104,7 +104,6 @@ esp_err_t uart_slave_send_framed_response(uint8_t cmd,
         ESP_LOGE(TAG, "short write on response: %d/%d", sent, (int)pos);
         return ESP_FAIL;
     }
-    uart_wait_tx_done(UART_PORT, pdMS_TO_TICKS(10));
     return ESP_OK;
 }
 
@@ -456,6 +455,10 @@ static void handle_command(const uint8_t *buf, int len)
                 amy_bridge_drum_note_on(buf[1], buf[2]);
             }
         }
+        break;
+
+    case CMD_DRUMS_ON:
+        amy_bridge_drums_restore();
         break;
 
     default:
