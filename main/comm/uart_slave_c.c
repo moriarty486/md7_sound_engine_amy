@@ -28,6 +28,7 @@
 
 /* Shared protocol definitions (mirror of cmd_protocol.h from Board A) */
 #include "../core/uart_protocol_slave.h"
+#include "button_handler.h"
 #include "../core/uart_frame.h"
 
 /* Board C pin definitions */
@@ -49,72 +50,10 @@ static esp_err_t uart_slave_send_framed_response(uint8_t cmd,
                                                   const uint8_t *data,
                                                   uint8_t data_len);
 
-/* ── Board C onboard buttons ──────────────────────────── */
-#define BTN_ID_C_HIGH    0
-#define BTN_ID_FN        1
-#define BTN_ID_AUX1      2
-#define BTN_ID_AUX2      3
-#define BTN_ID_AUX3      4
-#define NUM_BTN          5
-
-#define LOCAL_BTN_NOTE      72   /* C5 — high octave C (BTN_C_HIGH triggers) */
-#define LOCAL_BTN_VELOCITY  100
-#define LOCAL_BTN_DEBOUNCE_MS 30
-#define BTN_RESEND_MS       200  /* periodic full-state re-send */
-
-static const int s_btn_pins[NUM_BTN] = {
-    PIN_BTN_C_HIGH, PIN_BTN_FN, PIN_BTN_AUX1, PIN_BTN_AUX2, PIN_BTN_AUX3
-};
-static bool     s_btn_state[NUM_BTN];        /* current debounced state */
-static int64_t  s_btn_last_change_us[NUM_BTN];
-static int64_t  s_btn_last_resend_us = 0;    /* periodic re-send timer */
-static bool     s_muted = false;             /* Phase 1.1: mute local notes */
-
-/* Send a button event frame to Board A */
-static void send_btn_event(uint8_t btn_id, bool pressed)
-{
-    uint8_t data[2] = { btn_id, pressed ? 1 : 0 };
-    uart_slave_send_framed_response(CMD_BTN_EVENT, data, 2);
-}
-
-static void local_btn_poll(void)
-{
-    int64_t now = esp_timer_get_time();
-
-    for (int i = 0; i < NUM_BTN; i++) {
-        if ((now - s_btn_last_change_us[i]) < (LOCAL_BTN_DEBOUNCE_MS * 1000)) {
-            continue;  /* debounce window active */
-        }
-
-        int level = gpio_get_level(s_btn_pins[i]);
-        bool pressed = (level == 0);  /* active-low */
-
-        if (pressed != s_btn_state[i]) {
-            s_btn_state[i] = pressed;
-            s_btn_last_change_us[i] = now;
-
-            /* Send button status to Board A for LED/UI */
-            send_btn_event((uint8_t)i, pressed);
-
-            /* BTN_C_HIGH: Board A handles sound via CMD_NOTE_ON with
-             * absolute MIDI note (octave baked in).  Only send button
-             * event — no local note trigger. */
-            if (i == BTN_ID_C_HIGH) {
-                /* sound handled by Board A */
-            }
-        }
-    }
-
-    /* Periodic full-state re-send — prevents missed events if a
-     * UART frame is lost.  Board A always converges to correct state
-     * within BTN_RESEND_MS. */
-    if ((now - s_btn_last_resend_us) >= (BTN_RESEND_MS * 1000)) {
-        s_btn_last_resend_us = now;
-        for (int i = 0; i < NUM_BTN; i++) {
-            send_btn_event((uint8_t)i, s_btn_state[i]);
-        }
-    }
-}
+/* ── Board C onboard buttons ────────────────────────────
+ * Moved to button_handler.cpp (core 1 task).
+ */
+static bool s_muted = false;  /* Phase 1.1: mute local notes */
 
 /* ── Frame buffer sizing ─────────────────────────────────── */
 /* UART_FRAME_MAX_TOTAL from uart_frame.h */
@@ -544,8 +483,13 @@ ESP_LOGD(TAG, "UART slave RX task started (baud=%d)", UART_BAUD_DEFAULT);
     exp_len = 0;
 
     for (;;) {
-        /* Poll local button on every loop iteration */
-        local_btn_poll();
+        /* ── Poll button events from button_handler task ── */
+        uint8_t  btn_id;
+        bool     btn_pressed;
+        if (button_handler_poll_event(&btn_id, &btn_pressed)) {
+            uint8_t d[2] = { btn_id, (uint8_t)(btn_pressed ? 1 : 0) };
+            uart_slave_send_framed_response(CMD_BTN_EVENT, d, 2);
+        }
 
         uint8_t b;
         int n = uart_read_bytes(UART_PORT, &b, 1, pdMS_TO_TICKS(50));

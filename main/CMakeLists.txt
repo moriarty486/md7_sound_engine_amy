@@ -9,6 +9,7 @@ idf_component_register(
     SRCS
         "main.cpp"
         "comm/uart_slave_c.c"
+        "comm/button_handler.cpp"
         "amy_bridge.cpp"
         "sd_card_bridge.cpp"
         "es8388_driver.c"

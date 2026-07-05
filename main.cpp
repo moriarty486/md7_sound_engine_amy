@@ -5,6 +5,7 @@
 
 #include "config.h"
 #include "main/comm/uart_slave_c.h"
+#include "main/comm/button_handler.h"
 #include "main/amy_bridge.h"
 #include <Arduino.h>
 
@@ -54,6 +55,7 @@ void setup(void) {
     es8388_init_i2c();
     amy_bridge_init();
     uart_slave_c_init();
+    button_handler_init();
 
     xTaskCreatePinnedToCore(core0_loop, "core0", 4096, NULL, 1, &s_core0_task, 0);
 
@@ -67,11 +69,7 @@ void loop(void) {
     /* ── Beat sync: check for step boundary from sequencer hook ── */
     uint8_t beat_step, beat_total;
     if (amy_bridge_beat_poll(&beat_step, &beat_total)) {
-        static uint8_t s_last_beat = 0xFF;
-        if (beat_step != s_last_beat) {
-            printf("[SYNC] Beat step=%d/%d → Board A\n", beat_step, beat_total);
-            s_last_beat = beat_step;
-        }
+        /* [SYNC] beat pulse — silent */
         uart_slave_c_send_beat(beat_step, beat_total);
     }
 }
