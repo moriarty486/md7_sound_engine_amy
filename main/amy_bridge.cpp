@@ -396,12 +396,11 @@ void amy_bridge_set_octave(int8_t octave)
 
 void amy_bridge_drum_note_on(uint8_t drum_note, uint8_t velocity)
 {
-    /* GM drums on synth 10 (auto-created by default_synths=1).
-     * drum_note: MIDI drum note 35-81 (35=Kick, 42=Closed HH, etc.) */
     amy_event e = amy_default_event();
-    e.synth    = 10;
-    e.midi_note = drum_note;
-    e.velocity  = (float)velocity / 127.0f;
+    e.synth       = 10;
+    e.midi_note   = drum_note;
+    e.velocity    = (float)velocity / 127.0f;
+    e.sequence[0] = -1;  /* immediate one-shot — plays even when sequencer stopped */
     amy_add_event(&e);
 }
 
@@ -417,10 +416,11 @@ void amy_bridge_set_bpm(uint16_t bpm)
 
 void amy_bridge_sequencer_run(bool on)
 {
+    /* AMY wire protocol: zY1 = start, zY0 = stop (NOT q1/q0!) */
     if (on) {
-        amy_bridge_drums_restore();  /* ensure drum voices are allocated */
+        amy_bridge_drums_restore();
     }
-    amy_add_message(on ? (char *)"q1" : (char *)"q0");
+    amy_add_message(on ? (char *)"zY1" : (char *)"zY0");
     printf("[AMY_BRIDGE] Sequencer %s\n", on ? "RUN" : "STOP");
 }
 
@@ -432,10 +432,7 @@ void amy_bridge_sequencer_clear(void)
 
 void amy_bridge_drums_off(void)
 {
-    /* Deallocate all voices on synth 10 to instantly kill ringing PCM samples.
-     * Wire: 'i10' = synth 10, 'V0' = num_voices=0 */
     amy_add_message((char *)"i10V0");
-    printf("[AMY_BRIDGE] Drums off (synth 10 voices → 0)\n");
 }
 
 void amy_bridge_drums_restore(void)
