@@ -7,6 +7,7 @@ idf_component_register(
         "comm/button_handler.cpp"
         "amy_bridge.cpp"
         "sd_card_bridge.cpp"
+        "bt_antenna_test.cpp"
         "es8388_driver.c"
         "es8388_bridge.cpp"
         # AMY synth engine (MIT, github.com/shorepine/amy)

@@ -10,6 +10,7 @@
 #include "pin_config_c.h"
 #include "sd_card_bridge.h"
 #include "es8388_driver.h"
+#include "bt_antenna_test.h"
 
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
@@ -58,6 +59,7 @@ extern "C" void app_main(void)
     uart_slave_c_init();
     button_handler_init();
     sd_card_init();
+    bt_antenna_test_init();     /* Bluedroid BLE antenna test */
 
     /* ── PSRAM pre-allocation: reserve REMAINING PSRAM after AMY ── */
     size_t psram_sz = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
