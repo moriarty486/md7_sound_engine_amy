@@ -271,9 +271,9 @@ void amy_bridge_update(void)
 
     /* ── Dither: prevent absolute-zero output to avoid cap discharge pop ── */
     {
-        static uint8_t s_dither;  /* LFSR for noise shaping */
+        static uint8_t s_dither;
         s_dither = (s_dither << 1) ^ ((s_dither >> 7) ? 0x1D : 0);
-        int16_t d = (int16_t)(s_dither & 3) - 1;  /* -1, 0, +1, +2 LSB */
+        int16_t d = (int16_t)(s_dither & 3) - 1;
         for (int i = 0; i < AMY_BLOCK_SIZE * 2; i++) {
             if (buf[i] == 0) buf[i] = d;
         }

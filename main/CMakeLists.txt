@@ -1,9 +1,4 @@
-# Main component CMakeLists.txt
-#
-# All project source files are compiled as separate .cpp translation units.
-# Arduino's app_main() (via CONFIG_AUTOSTART_ARDUINO) calls setup() and loop().
-
-set(PROJECT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
+# Main component CMakeLists.txt — Pure ESP-IDF project (no Arduino)
 
 idf_component_register(
     SRCS
@@ -14,8 +9,7 @@ idf_component_register(
         "sd_card_bridge.cpp"
         "es8388_driver.c"
         "es8388_bridge.cpp"
-        "${PROJECT_ROOT}/main.cpp"
-        # ── AMY synth engine (MIT, github.com/shorepine/amy) ──
+        # AMY synth engine (MIT, github.com/shorepine/amy)
         "amy/algorithms.c"
         "amy/amy.c"
         "amy/amy_midi.c"
@@ -39,13 +33,23 @@ idf_component_register(
         "amy/sequencer.c"
         "amy/transfer.c"
     INCLUDE_DIRS
-        "${PROJECT_ROOT}"
-        "${PROJECT_ROOT}/config"
+        "."
+        ".."
+        "../config"
         "amy"
-    LDFRAGMENTS
-        "linker.lf"
-    PRIV_REQUIRES arduino
+        "comm"
+    REQUIRES
+        nvs_flash
+        bt
+        driver
+        fatfs
+        sdmmc
+        vfs
 )
 
-# Define BOARD_HAS_PSRAM so the PSRAM code paths are enabled
-target_compile_definitions(${COMPONENT_LIB} PRIVATE BOARD_HAS_PSRAM)
+# C++ is stricter about int→enum conversion than C; the pin_config_c.h
+# uses bare integers for GPIO pins. Suppress this for compatibility.
+target_compile_options(${COMPONENT_LIB} PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-fpermissive>
+    -Wno-error=format-truncation
+)
