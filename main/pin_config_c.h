@@ -31,14 +31,17 @@
 /* ── Amplifier & Headphone ──────────────────────── */
 #define PIN_AMP_EN            42
 #define PIN_HP_DET            41
+#define PIN_AVDD_EN           16
+
 
 /* ── Extra Buttons (active-low) ─────────────────── */
+/*
 #define PIN_BTN_C_HIGH        16
 #define PIN_BTN_FN            17
 #define PIN_BTN_AUX1          18
 #define PIN_BTN_AUX3          48
 #define PIN_BTN_AUX2          40
-
+*/
 /* ── UART Inter-Board from Board A (reuses former I²C pins) ── */
 /* Board A TX=GPIO42 → Board C GPIO39(RX), Board A RX=GPIO41 ← Board C GPIO38(TX) */
 #define PIN_UART_RX           39

@@ -28,7 +28,6 @@
 
 /* Shared protocol definitions (mirror of cmd_protocol.h from Board A) */
 #include "../core/uart_protocol_slave.h"
-#include "button_handler.h"
 #include "../core/uart_frame.h"
 
 /* Board C pin definitions */
@@ -50,9 +49,7 @@ static esp_err_t uart_slave_send_framed_response(uint8_t cmd,
                                                   const uint8_t *data,
                                                   uint8_t data_len);
 
-/* ── Board C onboard buttons ────────────────────────────
- * Moved to button_handler.cpp (core 1 task).
- */
+/* ── Board C onboard buttons ──────────────────────────── */
 static bool s_muted = false;  /* Phase 1.1: mute local notes */
 
 /* ── Frame buffer sizing ─────────────────────────────────── */
@@ -493,14 +490,6 @@ ESP_LOGD(TAG, "UART slave RX task started (baud=%d)", UART_BAUD_DEFAULT);
     exp_len = 0;
 
     for (;;) {
-        /* ── Poll button events from button_handler task ── */
-        uint8_t  btn_id;
-        bool     btn_pressed;
-        if (button_handler_poll_event(&btn_id, &btn_pressed)) {
-            uint8_t d[2] = { btn_id, (uint8_t)(btn_pressed ? 1 : 0) };
-            uart_slave_send_framed_response(CMD_BTN_EVENT, d, 2);
-        }
-
         uint8_t b;
         int n = uart_read_bytes(UART_PORT, &b, 1, pdMS_TO_TICKS(50));
         if (n != 1) continue;
@@ -593,7 +582,7 @@ esp_err_t uart_slave_c_init(void)
     gpio_set_pull_mode(PIN_UART_RX, GPIO_PULLUP_ONLY);
 
     /* Configure onboard buttons as inputs with pull-up (active-low) */
-    gpio_config_t btn_cfg = {
+   /* gpio_config_t btn_cfg = {
         .intr_type    = GPIO_INTR_DISABLE,
         .mode         = GPIO_MODE_INPUT,
         .pin_bit_mask = (1ULL << PIN_BTN_C_HIGH) |
@@ -605,7 +594,7 @@ esp_err_t uart_slave_c_init(void)
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
     };
     gpio_config(&btn_cfg);
-
+   */
     /* Launch UART receive task — needs 12 KiB stack because
      * handle_command may process SD card listing/loading ops
      * which use Arduino File objects and temporary buffers. */

@@ -5,7 +5,6 @@
 
 #include "config.h"
 #include "comm/uart_slave_c.h"
-#include "comm/button_handler.h"
 #include "amy_bridge.h"
 #include "pin_config_c.h"
 #include "sd_card_bridge.h"
@@ -29,9 +28,11 @@ static const char *TAG = "MAIN";
 /* ─── PA (Power Amplifier) ─────────────────────────────────────────── */
 static void pa_enable(void) {
     gpio_set_direction(PIN_AMP_EN, GPIO_MODE_OUTPUT);
+    gpio_set_direction(PIN_AVDD_EN, GPIO_MODE_OUTPUT);
     gpio_set_direction(PIN_HP_DET, GPIO_MODE_INPUT);
     gpio_set_pull_mode(PIN_HP_DET, GPIO_PULLUP_ONLY);
     gpio_set_level(PIN_AMP_EN, 1);   /* HIGH = speakers ON */
+    gpio_set_level(PIN_AVDD_EN, 1);   /* HIGH = ES8388 ON */
     printf("PA ON\n");
 }
 
@@ -57,7 +58,6 @@ extern "C" void app_main(void)
     es8388_init_i2c();
     amy_bridge_init();      /* allocates PSRAM for I2S DMA / audio buffers */
     uart_slave_c_init();
-    button_handler_init();
     sd_card_init();
     bt_antenna_test_init();     /* Bluedroid BLE antenna test */
 
