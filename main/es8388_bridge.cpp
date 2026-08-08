@@ -29,8 +29,8 @@ extern "C" {
 void es8388_set_speaker_vol(uint8_t pct)
 {
     if (pct > 100) pct = 100;
-    /* ES8388: 0x00=max, 0x21=min. Map 100%→0x00, 0%→0x21 */
-    uint8_t v = (uint8_t)((float)(100 - pct) / 100.0f * 0x21);
+    /* ES8388: 0x00=min, 0x21=max. Map 0%→0x00, 100%→0x21 */
+    uint8_t v = (uint8_t)((float)pct / 100.0f * 0x21);
     es8388_wr(0x30, v); es8388_wr(0x31, v);
     ESP_LOGI(TAG, "SPK vol: %u%% → 0x%02X", pct, v);
 }
@@ -38,7 +38,7 @@ void es8388_set_speaker_vol(uint8_t pct)
 void es8388_set_hp_vol(uint8_t pct)
 {
     if (pct > 100) pct = 100;
-    uint8_t v = (uint8_t)((float)(100 - pct) / 100.0f * 0x21);
+    uint8_t v = (uint8_t)((float)pct / 100.0f * 0x21);
     es8388_wr(0x2E, v); es8388_wr(0x2F, v);
     ESP_LOGI(TAG, "HP vol: %u%% → 0x%02X", pct, v);
 }
