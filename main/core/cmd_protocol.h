@@ -41,6 +41,7 @@
 #define CMD_ALL_NOTES_OFF      0x3A  /* panic */
 #define CMD_SET_SPEAKER_VOL     0x3F  /* + vol_pct(1): speaker volume 0-100 */
 #define CMD_SET_HP_VOL          0x40  /* + vol_pct(1): headphone volume 0-100 */
+#define CMD_HP_STATUS           0x52  /* Board C→A: + plugged(1): 1=HP plugged, 0=speaker */
 
 /* ── SD Card / Sampler File Ops ───────────────── */
 #define CMD_SD_LIST             0x41  /* Board A→C: request file listing */

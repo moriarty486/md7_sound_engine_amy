@@ -130,6 +130,13 @@ esp_err_t uart_slave_c_send_beat(uint8_t step, uint8_t total_steps)
     return uart_slave_send_framed_response(CMD_BEAT_PULSE, data, 2);
 }
 
+/* ── Headphone detect status to Board A ───────────────────── */
+esp_err_t uart_slave_c_send_hp_status(uint8_t plugged)
+{
+    uint8_t data[1] = { plugged ? 1 : 0 };
+    return uart_slave_send_framed_response(CMD_HP_STATUS, data, 1);
+}
+
 /* ── Debug helpers ────────────────────────────────────────── */
 
 static void print_rx_hex_dump(const uint8_t *buf, size_t len)

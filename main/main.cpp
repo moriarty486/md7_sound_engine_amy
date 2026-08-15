@@ -12,6 +12,7 @@
 #include "bt_antenna_test.h"
 
 #include <stdio.h>
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/gpio.h"
@@ -41,6 +42,32 @@ static void core0_loop(void *param) {
     while (1) { vTaskDelay(pdMS_TO_TICKS(100)); }
 }
 
+/* ─── Headphone detect task: report to Board A on change + 1s heartbeat ──
+ *  Also switches the speaker amp (PIN_AMP_EN) off while headphones are
+ *  plugged in and back on when they are removed. */
+static void hp_detect_task(void *param) {
+    bool last_plugged = !(gpio_get_level(PIN_HP_DET) == 0);
+
+    uint32_t last_sent_ms = 0;
+    while (1) {
+        bool plugged = (gpio_get_level(PIN_HP_DET) == 0);  /* active-low switch */
+        uint32_t now_ms = esp_timer_get_time() / 1000;
+        if (plugged != last_plugged) {
+            last_plugged = plugged;
+            last_sent_ms = now_ms;
+            /* Speaker amp: OFF when HP plugged, ON when unplugged */
+            gpio_set_level(PIN_AMP_EN, plugged ? 0 : 1);
+            ESP_LOGI(TAG, "HP %s → amp %s", plugged ? "plugged" : "unplugged",
+                     plugged ? "OFF" : "ON");
+            uart_slave_c_send_hp_status(plugged ? 1 : 0);
+        } else if ((now_ms - last_sent_ms) >= 1000) {
+            last_sent_ms = now_ms;
+            uart_slave_c_send_hp_status(plugged ? 1 : 0);
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+
 /* ─── app_main ─────────────────────────────────────────────────────── */
 extern "C" void app_main(void)
 {
@@ -60,6 +87,11 @@ extern "C" void app_main(void)
     uart_slave_c_init();
     sd_card_init();
     bt_antenna_test_init();     /* Bluedroid BLE antenna test */
+
+    /* ── Headphone plug detection → Board A ──
+     *  Stack 4096: uart_slave_send_framed_response() builds a frame buffer
+     *  plus a 256-byte hex dump on its stack — 2048 overflowed. */
+    xTaskCreate(hp_detect_task, "hp_detect", 4096, NULL, 5, NULL);
 
     /* ── PSRAM pre-allocation: reserve REMAINING PSRAM after AMY ── */
     size_t psram_sz = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);

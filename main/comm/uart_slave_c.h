@@ -20,6 +20,10 @@ esp_err_t uart_slave_c_init(void);
  *  Called from amy_bridge_beat_poll() in the main loop. */
 esp_err_t uart_slave_c_send_beat(uint8_t step, uint8_t total_steps);
 
+/** Send headphone-detect status to Board A (CMD_HP_STATUS).
+ *  plugged: 1 = headphones plugged, 0 = speaker. */
+esp_err_t uart_slave_c_send_hp_status(uint8_t plugged);
+
 #ifdef __cplusplus
 }
 #endif
