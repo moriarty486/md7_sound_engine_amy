@@ -33,6 +33,7 @@ void amy_bridge_all_notes_off(void);
 void amy_bridge_set_volume(uint8_t volume);
 void amy_bridge_set_sustain(bool on);
 void amy_bridge_set_octave(int8_t octave);
+void amy_bridge_pitch_bend(uint8_t lo, uint8_t hi);
 
 /* ── Drum & Sequencer (synth 10 + AMY internal sequencer) ── */
 void amy_bridge_drum_note_on(uint8_t drum_note, uint8_t velocity);

@@ -77,12 +77,14 @@ extern const uint32_t pcm_wavetable_len;
 #define BLOCK_SIZE_BITS 8 // log2 of BLOCK_SIZE
 #endif
 
-#ifdef AMY_DAISY
-#define AMY_SAMPLE_RATE 48000
-#elif defined __EMSCRIPTEN__
+#if defined(AMY_DAISY) || defined(__EMSCRIPTEN__) || defined(ESP_PLATFORM)
+/* ESP32: the I2S bridge (amy_bridge.cpp) runs the codec at 48 kHz
+ * (MCLK 12.288 MHz = 256 × 48k, clean PLL_160M divide).  AMY MUST
+ * render at the same rate — rendering at 44.1k while the DAC plays at
+ * 48k speeds everything up by 48/44.1 ≈ +1.47 semitones. */
 #define AMY_SAMPLE_RATE 48000
 #else
-#define AMY_SAMPLE_RATE 44100 
+#define AMY_SAMPLE_RATE 44100
 #endif
 
 #define PCM_AMY_SAMPLE_RATE 22050

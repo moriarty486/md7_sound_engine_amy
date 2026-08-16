@@ -198,8 +198,8 @@ static void handle_command(const uint8_t *buf, int len)
         if (len >= 3) {
             ESP_LOGD(TAG, "DISPATCH: SET_PARAM  id=%d  value=%d",
                      buf[1], buf[2]);
-            /* Volume parameter: 0x0C = master volume → amy_bridge */
-            if (buf[1] == 0x0C) amy_bridge_set_volume(buf[2]);
+            /* Master volume: PARAM_VOLUME (0x00) → amy_bridge */
+            if (buf[1] == PARAM_VOLUME) amy_bridge_set_volume(buf[2]);
         }
         break;
 
@@ -463,6 +463,12 @@ static void handle_command(const uint8_t *buf, int len)
 
     case CMD_DRUMS_ON:
         amy_bridge_drums_restore();
+        break;
+
+    case CMD_PITCH_BEND:
+        if (len >= 3) {
+            amy_bridge_pitch_bend(buf[1], buf[2]);
+        }
         break;
 
     case CMD_UART_TEST:

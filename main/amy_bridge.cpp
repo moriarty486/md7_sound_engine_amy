@@ -211,6 +211,16 @@ void amy_bridge_init(void)
 
     amy_start(cfg);
 
+    /* Drums must be immune to the global pitch bend (which CMD_SET_OCTAVE /
+     * M1 BEND from other modes leave stuck non-zero and which would
+     * transpose the whole GM drum kit).  Zero the bend coef at startup. */
+    {
+        amy_event e = amy_default_event();
+        e.synth = 10;
+        e.freq_coefs[COEF_BEND] = 0.0f;
+        amy_add_event(&e);
+    }
+
     /* ── Initialise sequencer for drum patterns (64 tags max) ── */
     sequencer_init(64);
     printf("[AMY_BRIDGE] Sequencer initialised (64 tags)\n");
@@ -294,7 +304,7 @@ void amy_bridge_note_on(uint8_t note, uint8_t velocity)
 {
     amy_event e = amy_default_event();
     e.synth    = s_active_synth;
-    e.midi_note = note + 11;  /* C4 (60) → C#3 (49) offset compensation */
+    e.midi_note = note;  /* standard MIDI — AMY patches are tuned to note 60 = C4 */
     e.velocity  = (float)velocity / 127.0f;
     amy_add_event(&e);
 }
@@ -303,7 +313,7 @@ void amy_bridge_note_off(uint8_t note)
 {
     amy_event e = amy_default_event();
     e.synth    = s_active_synth;
-    e.midi_note = note + 11;  /* match note_on offset */
+    e.midi_note = note;  /* match note_on */
     e.velocity  = 0.0f;
     amy_add_event(&e);
 }
@@ -383,10 +393,21 @@ void amy_bridge_set_sustain(bool on)
 void amy_bridge_set_octave(int8_t octave)
 {
     /* Pitch bend: +/- octaves mapped to +/- 12 semitones per octave */
-    float bend = (float)octave;
+    float bend = (float)octave * 12.0f;
     amy_event e = amy_default_event();
     e.synth      = s_active_synth;
     e.pitch_bend = bend;  /* in semitones */
+    amy_add_event(&e);
+}
+
+void amy_bridge_pitch_bend(uint8_t lo, uint8_t hi)
+{
+    /* 14-bit pitch bend: 0..16383, centre 8192 → ±2 semitones */
+    int32_t raw  = (int32_t)(((uint16_t)hi << 7) | (uint16_t)lo);
+    float   bend = (float)(raw - 8192) / 4096.0f;
+    amy_event e = amy_default_event();
+    e.synth      = s_active_synth;
+    e.pitch_bend = bend;
     amy_add_event(&e);
 }
 
@@ -432,14 +453,56 @@ void amy_bridge_sequencer_clear(void)
 
 void amy_bridge_drums_off(void)
 {
-    amy_add_message((char *)"i10V0");
+    /* Stop all drum voices but KEEP the instrument — deleting it (i10V0)
+     * also drops _SYNTH_FLAGS_MIDI_DRUMS, which makes every drum note
+     * sound wrong after the next restore.  Note-offs are ignored while
+     * IGNORE_NOTE_OFFS is set, so temporarily clear that flag, fire
+     * all-notes-off, then restore the flags. */
+    amy_event e = amy_default_event();
+    e.synth = 10;
+    e.synth_flags = _SYNTH_FLAGS_MIDI_DRUMS;
+    amy_add_event(&e);
+
+    e = amy_default_event();
+    e.synth = 10;
+    e.velocity = 0;
+    amy_add_event(&e);
+
+    e = amy_default_event();
+    e.synth = 10;
+    e.synth_flags = _SYNTH_FLAGS_MIDI_DRUMS | _SYNTH_FLAGS_IGNORE_NOTE_OFFS;
+    amy_add_event(&e);
 }
 
 void amy_bridge_drums_restore(void)
 {
-    /* Restore drum voices after stopping.
-     * Wire: 'i10V6' = synth 10, 6 voices (default for GM drums) */
-    amy_add_message((char *)"i10V6");
+    /* If the GM drum synth still exists, its voices + flags are intact.
+     * Rebuild only if it was torn down (e.g. firmware mismatch or an
+     * old-style i10V0 from another source). */
+    if (!instrument_number_exists(10, NULL)) {
+        /* Recreate the GM drum synth with its special flags.  Bare 'i10V6'
+         * loses _SYNTH_FLAGS_MIDI_DRUMS, so notes stop mapping to drum PCM
+         * (snare etc. sound wrong after a play/pause cycle).  Mirror
+         * amy_default_synths()' drum setup exactly. */
+        amy_event e = amy_default_event();
+        e.synth          = 10;
+        e.num_voices     = 6;
+        e.oscs_per_voice = 1;
+        e.wave           = PCM;
+        e.amp_coefs[COEF_CONST] = 5.0f;  /* MIDI drums need to be louder */
+        e.synth_flags = _SYNTH_FLAGS_MIDI_DRUMS | _SYNTH_FLAGS_IGNORE_NOTE_OFFS;
+        amy_add_event(&e);
+    }
+
+    /* Drums must never track the global pitch bend.  amy_global.pitch_bend
+     * is fed to EVERY osc whose logfreq_coefs[COEF_BEND] is non-zero
+     * (reset_osc_params defaults it to 1.0), and CMD_SET_OCTAVE / M1 BEND
+     * from other modes leave it stuck non-zero — transposing the whole
+     * drum kit until reboot.  Zero the bend coef on all drum voices. */
+    amy_event e = amy_default_event();
+    e.synth = 10;
+    e.freq_coefs[COEF_BEND] = 0.0f;
+    amy_add_event(&e);
 }
 
 void amy_bridge_schedule_drum(uint8_t step, uint8_t pattern_len,
