@@ -43,6 +43,7 @@
 #define CMD_SET_HP_VOL          0x40  /* + vol_pct(1): headphone volume 0-100 */
 #define CMD_HP_STATUS           0x52  /* Board C→A: + plugged(1): 1=HP plugged, 0=speaker */
 #define CMD_PITCH_BEND          0x4D  /* Board A→C: + bend_lo(1) + bend_hi(1) — 14-bit pitch bend, centre=8192 */
+#define CMD_SET_PATTERN_LEN     0x4E  /* Board A→C: + len(1) — beat hook pattern length */
 
 /* ── SD Card / Sampler File Ops ───────────────── */
 #define CMD_SD_LIST             0x41  /* Board A→C: request file listing */

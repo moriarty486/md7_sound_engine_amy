@@ -471,6 +471,12 @@ static void handle_command(const uint8_t *buf, int len)
         }
         break;
 
+    case CMD_SET_PATTERN_LEN:
+        if (len >= 2) {
+            amy_bridge_set_pattern_len(buf[1]);
+        }
+        break;
+
     case CMD_UART_TEST:
         /* Echo back payload with ACK command */
         if (len >= 3) {

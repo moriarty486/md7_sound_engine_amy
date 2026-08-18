@@ -52,6 +52,7 @@
 #define CMD_BEAT_PULSE         0x4B  /* Board C→A: + step(1) + total_steps(1) — beat sync pulse */
 #define CMD_DRUMS_ON           0x4C  /* Board A→C: restore drum voices (no data) */
 #define CMD_PITCH_BEND         0x4D  /* Board A→C: + bend_lo(1) + bend_hi(1) — 14-bit pitch bend, centre=8192 */
+#define CMD_SET_PATTERN_LEN    0x4E  /* Board A→C: + len(1) — beat hook pattern length */
 #define CMD_UART_TEST          0x50  /* Board A→C: + seq(2) + payload(N) — echo back as CMD_UART_TEST_ACK */
 #define CMD_UART_TEST_ACK      0x51  /* Board C→A: + seq(2) + payload(N) — test echo reply */
 #define CMD_HP_STATUS          0x52  /* Board C→A: + plugged(1): 1=HP plugged, 0=speaker */
