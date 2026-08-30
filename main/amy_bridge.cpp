@@ -6,6 +6,7 @@
  */
 
 #include "amy_bridge.h"
+#include "es8388_driver.h"
 #include "usb_audio_host.h"
 #include "pin_config_c.h"
 
@@ -112,11 +113,11 @@ void es8388_init_i2c(void)
     es8388_write_reg(ES8388_CHIPPOWER, 0xFF);
     vTaskDelay(pdMS_TO_TICKS(10));
 
-    /* ── VMID & references ── */
-    es8388_write_reg(ES8388_CONTROL1, 0x36);   /* vmidsel=50k, enRef, SeqEn */
-    es8388_write_reg(ES8388_CONTROL2, 0x72);   /* analog references */
+    /* ── Active-playback references: 50k VMID, full-power VREF/VCM ── */
+    es8388_write_reg(ES8388_CONTROL1, 0x35);
+    es8388_write_reg(ES8388_CONTROL2, 0xC0);
 
-    /* ── DAC power: LOUT1 + ROUT1 on ── */
+    /* ── DAC power: both DACs and OUT1/OUT2 pairs on ── */
     es8388_write_reg(ES8388_DACPOWER, 0x3C);
 
     /* ── ADC off ── */
@@ -128,32 +129,55 @@ void es8388_init_i2c(void)
     /* ── DAC single speed ── */
     es8388_write_reg(ES8388_DACCONTROL2, 0x02);
 
-    /* ── DAC volume: 0x00 = 0 dB (max, Arduino reference) ── */
-    es8388_write_reg(ES8388_DACCONTROL4, 0x00);
-    es8388_write_reg(ES8388_DACCONTROL5, 0x00);
+    /* ── Start digitally silent; active-output volume is applied later ── */
+    es8388_write_reg(ES8388_DACCONTROL4, 0xC0);
+    es8388_write_reg(ES8388_DACCONTROL5, 0xC0);
 
     /* ── Mixer: DAC → outputs ── */
     es8388_write_reg(ES8388_DACCONTROL16, 0x00);   /* LMIXSEL=LIN1, RMIXSEL=RIN1 */
     es8388_write_reg(ES8388_DACCONTROL17, 0x90);   /* LD2LO=1, LI2LO=0 */
     es8388_write_reg(ES8388_DACCONTROL20, 0x90);   /* RD2RO=1, RI2RO=0 */
 
-    /* ── Output volumes: Arduino reference 0x21 ── */
-    es8388_write_reg(ES8388_DACCONTROL24, 0x21);   /* LOUT1 */
-    es8388_write_reg(ES8388_DACCONTROL25, 0x21);   /* ROUT1 */
-    es8388_write_reg(ES8388_DACCONTROL26, 0x21);   /* LOUT2 */
-    es8388_write_reg(ES8388_DACCONTROL27, 0x21);   /* ROUT2 */
+    /* ── Fixed 0 dB analog output stages; avoid the former +3 dB boost ── */
+    es8388_write_reg(ES8388_DACCONTROL24, 0x1E);   /* LOUT1 */
+    es8388_write_reg(ES8388_DACCONTROL25, 0x1E);   /* ROUT1 */
+    es8388_write_reg(ES8388_DACCONTROL26, 0x1E);   /* LOUT2 */
+    es8388_write_reg(ES8388_DACCONTROL27, 0x1E);   /* ROUT2 */
 
-    /* ── DAC soft-ramp (bit5) + slowest rate (bits6-7=3), unmuted (bit2=0) ── */
-    es8388_write_reg(ES8388_DACCONTROL3, 0xE0);   /* soft-ramp on, 128 LRCK rate */
+    /* ── Keep muted until I2S/MCLK and preloaded silence are stable ── */
+    es8388_write_reg(ES8388_DACCONTROL3, 0x04);
 
     /* ── Click-free enable (DACCONTROL6 bit3) ── */
     es8388_write_reg(ES8388_DACCONTROL6, 0x08);   /* eliminates ticks */
 
-    /* ── Power up everything ── */
-    es8388_write_reg(ES8388_CHIPPOWER, 0x00);
-    vTaskDelay(pdMS_TO_TICKS(50));
+    /* ── DAC-only digital/reference power; ADC analog path is already off ── */
+    es8388_write_reg(ES8388_CHIPPOWER, 0xAA);
+    vTaskDelay(pdMS_TO_TICKS(100));
 
-    printf("[ES8388] Init OK\n");
+    const struct {
+        uint8_t reg;
+        uint8_t expected;
+    } checks[] = {
+        { ES8388_CONTROL1, 0x35 }, { ES8388_CONTROL2, 0xC0 },
+        { ES8388_CHIPPOWER, 0xAA }, { ES8388_ADCPOWER, 0xFF },
+        { ES8388_DACPOWER, 0x3C }, { ES8388_DACCONTROL1, 0x18 },
+        { ES8388_DACCONTROL2, 0x02 }, { ES8388_DACCONTROL3, 0x04 },
+        { ES8388_DACCONTROL6, 0x08 }, { ES8388_DACCONTROL24, 0x1E },
+        { ES8388_DACCONTROL25, 0x1E }, { ES8388_DACCONTROL26, 0x1E },
+        { ES8388_DACCONTROL27, 0x1E },
+    };
+    bool verified = true;
+    for (const auto &check : checks) {
+        uint8_t actual = 0;
+        if (es8388_read_reg(check.reg, &actual) != ESP_OK ||
+            actual != check.expected) {
+            printf("[ES8388] reg 0x%02x: got 0x%02x expected 0x%02x\n",
+                   check.reg, actual, check.expected);
+            verified = false;
+        }
+    }
+
+    printf("[ES8388] Init %s\n", verified ? "verified" : "FAILED");
 }
 
 /* ── Sound FX ID → AMY patch mapping ──────────── */
@@ -243,15 +267,16 @@ void amy_bridge_init(void)
     amy_global.config.amy_external_sequencer_hook = amy_bridge_beat_hook;
     printf("[AMY_BRIDGE] Beat sync hook registered\n");
 
-    /* ── Set up our OWN I2S driver (32-bit slots, MCLK from APLL) ── */
+    /* ── Set up our own I2S driver ── */
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
-    chan_cfg.dma_desc_num = 16;   /* more DMA buffers → ~80ms buffer, more CPU headroom */
-    i2s_new_channel(&chan_cfg, &s_tx_handle, NULL);
+    chan_cfg.dma_desc_num = 6;
+    chan_cfg.dma_frame_num = AMY_BLOCK_SIZE;
+    ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &s_tx_handle, NULL));
 
     i2s_std_config_t std_cfg = {
         .clk_cfg = {
             .sample_rate_hz = 48000,                   /* ESP32-S3 PLL_160M divides cleanly at 48k */
-            .clk_src = I2S_CLK_SRC_DEFAULT,            /* PLL_160M → MCLK */
+            .clk_src = I2S_CLK_SRC_DEFAULT,            /* ESP32-S3 PLL_160M */
             .mclk_multiple = I2S_MCLK_MULTIPLE_256,    /* 256 × fs = 12.288 MHz */
         },
         .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
@@ -268,19 +293,21 @@ void amy_bridge_init(void)
             },
         },
     };
-    i2s_channel_init_std_mode(s_tx_handle, &std_cfg);
+    ESP_ERROR_CHECK(i2s_channel_init_std_mode(s_tx_handle, &std_cfg));
 
     /* ── Pre-fill DMA with silence to prevent startup underruns ── */
     {
         int16_t silence[AMY_BLOCK_SIZE * 2];
         memset(silence, 0, sizeof(silence));
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < 6; i++) {
             size_t w;
             i2s_channel_preload_data(s_tx_handle, silence, sizeof(silence), &w);
         }
     }
 
-    i2s_channel_enable(s_tx_handle);
+    ESP_ERROR_CHECK(i2s_channel_enable(s_tx_handle));
+    es8388_start_playback();
+    vTaskDelay(pdMS_TO_TICKS(30));
 
     printf("[AMY_BRIDGE] I2S: 48kHz 16-bit, bclk=%d lrc=%d dout=%d mclk=%d\n",
            PIN_I2S_BCLK, PIN_I2S_LRCK, PIN_I2S_DOUT, PIN_I2S_MCLK);
@@ -292,16 +319,6 @@ void amy_bridge_init(void)
 void amy_bridge_update(void)
 {
     int16_t *buf = amy_update();
-
-    /* ── Dither: prevent absolute-zero output to avoid cap discharge pop ── */
-    {
-        static uint8_t s_dither;
-        s_dither = (s_dither << 1) ^ ((s_dither >> 7) ? 0x1D : 0);
-        int16_t d = (int16_t)(s_dither & 3) - 1;
-        for (int i = 0; i < AMY_BLOCK_SIZE * 2; i++) {
-            if (buf[i] == 0) buf[i] = d;
-        }
-    }
 
     if (usb_audio_host_is_streaming()) {
         set_usb_output_active(true);

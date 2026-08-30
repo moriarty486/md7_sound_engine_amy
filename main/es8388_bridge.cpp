@@ -5,11 +5,25 @@
  * Uses I2C bus (initialized in amy_bridge.cpp).
  */
 #include "es8388_driver.h"
+#include <cmath>
 #include "esp_log.h"
 #include "driver/i2c.h"
+#include "freertos/semphr.h"
 
 static const char *TAG = "ES8388_BRIDGE";
 #define ES8388_ADDR  0x10
+#define ES8388_DACCONTROL3 0x19
+#define ES8388_DACCONTROL4 0x1A
+#define ES8388_DACCONTROL5 0x1B
+#define ES8388_DAC_MUTED    0x04
+#define ES8388_DAC_RAMPING  0xE0
+#define ES8388_DAC_ACTIVE   0x00
+
+static SemaphoreHandle_t s_codec_mutex;
+static uint8_t s_speaker_pct = 80;
+static uint8_t s_headphone_pct = 60;
+static bool s_headphone_active;
+static bool s_playback_started;
 
 static esp_err_t es8388_wr(uint8_t reg, uint8_t val)
 {
@@ -24,23 +38,82 @@ static esp_err_t es8388_wr(uint8_t reg, uint8_t val)
     return ret;
 }
 
+static SemaphoreHandle_t codec_mutex(void)
+{
+    if (!s_codec_mutex) s_codec_mutex = xSemaphoreCreateMutex();
+    return s_codec_mutex;
+}
+
+static uint8_t volume_to_dac_reg(uint8_t pct)
+{
+    if (pct == 0) return 0xC0;
+    float db = 20.0f * log10f((float)pct / 100.0f);
+    int reg = (int)lroundf(-2.0f * db);
+    if (reg < 0) reg = 0;
+    if (reg > 0xC0) reg = 0xC0;
+    return (uint8_t)reg;
+}
+
+static void apply_active_volume_locked(void)
+{
+    uint8_t pct = s_headphone_active ? s_headphone_pct : s_speaker_pct;
+    uint8_t reg = volume_to_dac_reg(pct);
+    esp_err_t ret = ESP_OK;
+    if (s_playback_started) {
+        ret |= es8388_wr(ES8388_DACCONTROL3, ES8388_DAC_RAMPING);
+    }
+    ret |= es8388_wr(ES8388_DACCONTROL4, reg);
+    ret |= es8388_wr(ES8388_DACCONTROL5, reg);
+    if (s_playback_started) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+        ret |= es8388_wr(ES8388_DACCONTROL3, pct == 0
+                         ? ES8388_DAC_MUTED : ES8388_DAC_ACTIVE);
+    }
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Volume update failed: %s", esp_err_to_name(ret));
+    }
+}
+
 extern "C" {
 
 void es8388_set_speaker_vol(uint8_t pct)
 {
     if (pct > 100) pct = 100;
-    /* ES8388: 0x00=min, 0x21=max. Map 0%→0x00, 100%→0x21 */
-    uint8_t v = (uint8_t)((float)pct / 100.0f * 0x21);
-    es8388_wr(0x30, v); es8388_wr(0x31, v);
-    ESP_LOGI(TAG, "SPK vol: %u%% → 0x%02X", pct, v);
+    SemaphoreHandle_t mutex = codec_mutex();
+    if (!mutex || xSemaphoreTake(mutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
+    s_speaker_pct = pct;
+    if (!s_headphone_active) apply_active_volume_locked();
+    xSemaphoreGive(mutex);
+    ESP_LOGI(TAG, "SPK volume: %u%%", pct);
 }
 
 void es8388_set_hp_vol(uint8_t pct)
 {
     if (pct > 100) pct = 100;
-    uint8_t v = (uint8_t)((float)pct / 100.0f * 0x21);
-    es8388_wr(0x2E, v); es8388_wr(0x2F, v);
-    ESP_LOGI(TAG, "HP vol: %u%% → 0x%02X", pct, v);
+    SemaphoreHandle_t mutex = codec_mutex();
+    if (!mutex || xSemaphoreTake(mutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
+    s_headphone_pct = pct;
+    if (s_headphone_active) apply_active_volume_locked();
+    xSemaphoreGive(mutex);
+    ESP_LOGI(TAG, "HP volume: %u%%", pct);
+}
+
+void es8388_set_headphone_active(bool active)
+{
+    SemaphoreHandle_t mutex = codec_mutex();
+    if (!mutex || xSemaphoreTake(mutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
+    s_headphone_active = active;
+    apply_active_volume_locked();
+    xSemaphoreGive(mutex);
+}
+
+void es8388_start_playback(void)
+{
+    SemaphoreHandle_t mutex = codec_mutex();
+    if (!mutex || xSemaphoreTake(mutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
+    s_playback_started = true;
+    apply_active_volume_locked();
+    xSemaphoreGive(mutex);
 }
 
 }  /* extern "C" */

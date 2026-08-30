@@ -5,6 +5,7 @@
  * I²C bus: IO21 (SDA), IO47 (SCL) — private bus, not shared.
  */
 #pragma once
+#include <stdbool.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -18,12 +19,18 @@ extern "C" {
 esp_err_t es8388_init(void);
 
 /** Set speaker output volume (ROUT2/LOUT2).
- *  pct: 0–100 (maps to 0.0–1.0 on ES8388) */
+ *  pct: 0–100, cached and applied through DAC digital attenuation. */
 void es8388_set_speaker_vol(uint8_t pct);
 
 /** Set headphone output volume (ROUT1/LOUT1).
- *  pct: 0–100 (maps to 0.0–1.0 on ES8388) */
+ *  pct: 0–100, cached and applied through DAC digital attenuation. */
 void es8388_set_hp_vol(uint8_t pct);
+
+/** Select which cached volume drives the shared DAC digital attenuator. */
+void es8388_set_headphone_active(bool active);
+
+/** Unmute the DAC after I2S/MCLK are stable and silence is preloaded. */
+void es8388_start_playback(void);
 
 #ifdef __cplusplus
 }

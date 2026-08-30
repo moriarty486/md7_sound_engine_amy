@@ -28,15 +28,15 @@ extern TaskHandle_t amy_update_handle;
 
 static const char *TAG = "MAIN";
 
-/* ─── PA (Power Amplifier) ─────────────────────────────────────────── */
-static void pa_enable(void) {
+/* ─── Prepare codec power with the Class-D amplifiers held off ─────── */
+static void audio_power_prepare(void) {
     gpio_set_direction(PIN_AMP_EN, GPIO_MODE_OUTPUT);
     gpio_set_direction(PIN_AVDD_EN, GPIO_MODE_OUTPUT);
     gpio_set_direction(PIN_HP_DET, GPIO_MODE_INPUT);
     gpio_set_pull_mode(PIN_HP_DET, GPIO_PULLUP_ONLY);
-    gpio_set_level(PIN_AMP_EN, 1);   /* HIGH = speakers ON */
-    gpio_set_level(PIN_AVDD_EN, 1);   /* HIGH = ES8388 ON */
-    printf("PA ON\n");
+    gpio_set_level(PIN_AMP_EN, 0);
+    gpio_set_level(PIN_AVDD_EN, 1);
+    vTaskDelay(pdMS_TO_TICKS(20));
 }
 
 /* ─── Headphone detect task: report to Board A on change + 1s heartbeat ──
@@ -52,8 +52,12 @@ static void hp_detect_task(void *param) {
         if (plugged != last_plugged) {
             last_plugged = plugged;
             last_sent_ms = now_ms;
-            /* Speaker amp: OFF when HP plugged, ON when unplugged */
-            gpio_set_level(PIN_AMP_EN, plugged ? 0 : 1);
+            if (plugged) gpio_set_level(PIN_AMP_EN, 0);
+            es8388_set_headphone_active(plugged);
+            if (!plugged) {
+                vTaskDelay(pdMS_TO_TICKS(5));
+                gpio_set_level(PIN_AMP_EN, 1);
+            }
             ESP_LOGI(TAG, "HP %s → amp %s", plugged ? "plugged" : "unplugged",
                      plugged ? "OFF" : "ON");
             uart_slave_c_send_hp_status(plugged ? 1 : 0);
@@ -91,7 +95,7 @@ extern "C" void app_main(void)
     }
     ESP_ERROR_CHECK(nvs_ret);
 
-    pa_enable();
+    audio_power_prepare();
 
     /* AMY's multithreaded I2S renderer needs the current task handle
      * to notify us when audio blocks are ready. In Arduino this is set
@@ -100,7 +104,10 @@ extern "C" void app_main(void)
 
     /* ── Init peripherals ── */
     es8388_init_i2c();
+    bool headphones_plugged = gpio_get_level(PIN_HP_DET) == 0;
+    es8388_set_headphone_active(headphones_plugged);
     amy_bridge_init();      /* allocates PSRAM for I2S DMA / audio buffers */
+    gpio_set_level(PIN_AMP_EN, headphones_plugged ? 0 : 1);
     uart_slave_c_init();
     bt_antenna_test_init(); /* low-duty broadcast only; no scan/poll task */
     esp_err_t usb_ret = usb_audio_host_start();
