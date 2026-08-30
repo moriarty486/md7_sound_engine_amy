@@ -1,111 +1,44 @@
 /*
  * bt_antenna_test.cpp — Bluedroid BLE antenna RSSI test (Pure ESP-IDF)
  *
- * Advertises "MD7-ANT" beacon for phone RSSI measurement.
- * Serial: A=advertise, S=scan, X=stop
+ * Advertises a low-duty "MD7-ANT" beacon for phone RSSI measurement.
  */
 
 #include "bt_antenna_test.h"
 #include <string.h>
 #include <stdio.h>
-#include <unistd.h>
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#include "freertos/queue.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
 #include "esp_bt.h"
 #include "esp_bt_main.h"
 #include "esp_gap_ble_api.h"
-#include "esp_bt_device.h"
 
 static const char *TAG = "BT_ANT";
 
 #define BEACON_NAME "MD7-ANT"
 
-/* ── state ────────────────────────────────────── */
-static bool s_ready = false;
+static esp_ble_adv_params_t s_adv_params = {};
 
 /* ── GAP callback ─────────────────────────────── */
 static void gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
 {
     switch (event) {
+    case ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT:
+        if (param->adv_data_cmpl.status == ESP_BT_STATUS_SUCCESS) {
+            esp_ble_gap_start_advertising(&s_adv_params);
+        } else {
+            ESP_LOGE(TAG, "adv data failed: %d", param->adv_data_cmpl.status);
+        }
+        break;
     case ESP_GAP_BLE_ADV_START_COMPLETE_EVT:
-        if (param->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS)
-            printf("BLE: advertising '%s' — measure RSSI with phone\n", BEACON_NAME);
-        else
+        if (param->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS) {
+            printf("BLE: low-duty broadcast '%s' active\n", BEACON_NAME);
+        } else {
             ESP_LOGE(TAG, "adv start failed: %d", param->adv_start_cmpl.status);
-        break;
-    case ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT:
-        printf("BLE: advertising stopped\n");
-        break;
-    case ESP_GAP_BLE_SCAN_RESULT_EVT:
-        printf("RSSI %4d dBm  %02x:%02x:%02x:%02x:%02x:%02x\n",
-               param->scan_rst.rssi,
-               param->scan_rst.bda[0], param->scan_rst.bda[1],
-               param->scan_rst.bda[2], param->scan_rst.bda[3],
-               param->scan_rst.bda[4], param->scan_rst.bda[5]);
+        }
         break;
     default:
         break;
-    }
-}
-
-/* ── start/stop helpers ───────────────────────── */
-static void start_advertise(void) {
-    if (!s_ready) return;
-    esp_ble_adv_params_t p = {
-        .adv_int_min  = 0x20, .adv_int_max = 0x40,
-        .adv_type     = ADV_TYPE_NONCONN_IND,
-        .own_addr_type = BLE_ADDR_TYPE_PUBLIC,
-        .channel_map  = ADV_CHNL_ALL,
-        .adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY,
-    };
-    esp_ble_gap_start_advertising(&p);
-}
-
-static void start_scan(void) {
-    if (!s_ready) return;
-    esp_ble_gap_stop_advertising();
-    esp_ble_scan_params_t p = {
-        .scan_type       = BLE_SCAN_TYPE_PASSIVE,
-        .own_addr_type   = BLE_ADDR_TYPE_PUBLIC,
-        .scan_filter_policy = BLE_SCAN_FILTER_ALLOW_ALL,
-        .scan_interval   = 0x50, .scan_window = 0x30,
-        .scan_duplicate  = BLE_SCAN_DUPLICATE_DISABLE,
-    };
-    esp_ble_gap_set_scan_params(&p);
-    esp_ble_gap_start_scanning(0);
-}
-
-static void stop_ble(void) {
-    if (!s_ready) return;
-    esp_ble_gap_stop_advertising();
-    esp_ble_gap_stop_scanning();
-    printf("BLE: stopped\n");
-}
-
-/* ── serial command task ──────────────────────── */
-static void serial_task(void *param) {
-    (void)param;
-    printf("\n── BLE antenna test (Bluedroid) ──\n");
-    printf("  A = advertise   S = scan   X = stop\n\n");
-
-    char buf[4];
-    while (1) {
-        int n = read(STDIN_FILENO, buf, sizeof(buf) - 1);
-        if (n > 0) {
-            buf[n] = 0;
-            for (int i = 0; i < n; i++) {
-                switch (buf[i]) {
-                case 'A': case 'a': start_advertise(); break;
-                case 'S': case 's': start_scan();      break;
-                case 'X': case 'x': stop_ble();        break;
-                default: break;
-                }
-            }
-        }
-        vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
 
@@ -113,6 +46,13 @@ static void serial_task(void *param) {
 void bt_antenna_test_init(void)
 {
     esp_err_t ret;
+
+    s_adv_params.adv_int_min = 0x640;  /* 1 second; units are 0.625 ms */
+    s_adv_params.adv_int_max = 0x640;
+    s_adv_params.adv_type = ADV_TYPE_NONCONN_IND;
+    s_adv_params.own_addr_type = BLE_ADDR_TYPE_PUBLIC;
+    s_adv_params.channel_map = ADV_CHNL_ALL;
+    s_adv_params.adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY;
 
     /* NVS */
     ret = nvs_flash_init();
@@ -146,20 +86,14 @@ void bt_antenna_test_init(void)
     if (ret) { ESP_LOGE(TAG, "gap reg fail: %s", esp_err_to_name(ret)); return; }
 
     /* Device name + adv data */
-    esp_bt_dev_set_device_name(BEACON_NAME);
-    esp_ble_adv_data_t adv = {
-        .set_scan_rsp = false,
-        .include_name = true,
-        .include_txpower = true,
-        .flag = (ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT),
-    };
-    esp_ble_gap_config_adv_data(&adv);
-
-    s_ready = true;
-
-    /* Start serial command task */
-    xTaskCreate(serial_task, "bt_serial", 3072, NULL, 3, NULL);
-
-    /* Start advertising immediately */
-    start_advertise();
+    esp_ble_gap_set_device_name(BEACON_NAME);
+    esp_ble_adv_data_t adv = {};
+    adv.set_scan_rsp = false;
+    adv.include_name = true;
+    adv.include_txpower = false;
+    adv.flag = ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT;
+    ret = esp_ble_gap_config_adv_data(&adv);
+    if (ret) {
+        ESP_LOGE(TAG, "adv config failed: %s", esp_err_to_name(ret));
+    }
 }

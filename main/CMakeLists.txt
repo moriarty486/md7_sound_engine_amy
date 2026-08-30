@@ -6,6 +6,7 @@ idf_component_register(
         "comm/uart_slave_c.c"
         "amy_bridge.cpp"
         "sd_card_bridge.cpp"
+        "bt_antenna_test.cpp"
         "es8388_driver.c"
         "es8388_bridge.cpp"
         # AMY synth engine (MIT, github.com/shorepine/amy)
@@ -40,6 +41,7 @@ idf_component_register(
     REQUIRES
         nvs_flash
         esp_timer
+        bt
         driver
         fatfs
         sdmmc

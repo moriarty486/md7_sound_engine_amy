@@ -9,6 +9,7 @@
 #include "pin_config_c.h"
 #include "sd_card_bridge.h"
 #include "es8388_driver.h"
+#include "bt_antenna_test.h"
 
 #include <stdio.h>
 #include "esp_timer.h"
@@ -91,6 +92,7 @@ extern "C" void app_main(void)
     es8388_init_i2c();
     amy_bridge_init();      /* allocates PSRAM for I2S DMA / audio buffers */
     uart_slave_c_init();
+    bt_antenna_test_init(); /* low-duty broadcast only; no scan/poll task */
 
     /* ── Headphone plug detection → Board A ──
      *  Stack 4096: uart_slave_send_framed_response() builds a frame buffer
