@@ -7,6 +7,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "hal/usb_serial_jtag_ll.h"
 #include "nvs.h"
 #include "usb/usb_host.h"
 #include "usb/uac.h"
@@ -333,6 +334,11 @@ esp_err_t usb_audio_host_set_enabled(bool enabled)
 
     ESP_LOGW(TAG, "USB-Audio %s saved; rebooting USB role",
              enabled ? "ON" : "OFF");
+    if (!enabled) {
+        atomic_store_explicit(&s_streaming, false, memory_order_release);
+        usb_serial_jtag_ll_phy_enable_external(false);
+        usb_serial_jtag_ll_phy_enable_pad(true);
+    }
     vTaskDelay(pdMS_TO_TICKS(100));
     esp_restart();
     return ESP_OK;

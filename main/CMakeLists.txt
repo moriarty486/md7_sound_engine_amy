@@ -42,6 +42,7 @@ idf_component_register(
     REQUIRES
         nvs_flash
         esp_timer
+        hal
         bt
         usb
         usb_host_uac
