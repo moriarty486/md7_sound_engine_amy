@@ -12,8 +12,11 @@ to toggle the persisted Board C USB role. Board C reboots after each change.
 
 - `OFF`: GPIO19/20 remain the normal USB programming/device port.
 - `ON`: GPIO19/20 run as a USB Audio Class 1.0 host for a self-powered speaker.
-- Supported stream: 48 kHz, 16-bit, stereo PCM at 100% USB device volume.
-- AMY continues local ES8388 playback and sends a nonblocking copy to USB.
+- Supported stream: 48 kHz, 16-bit, stereo PCM.
+- While USB is streaming, the Mode Nav M1 volume control shows `USB` and
+  adjusts a separately persisted USB-speaker volume for each synth mode.
+- USB is the sole paced output while streaming; local ES8388 I2S resumes when
+  USB audio is not active.
 
 No switched VBUS output is controlled by this firmware. The speaker must be
 self-powered, but some USB devices still require 5 V on their VBUS pin as an

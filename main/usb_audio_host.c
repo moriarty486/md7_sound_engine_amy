@@ -50,6 +50,7 @@ typedef struct {
 typedef enum {
     USB_AUDIO_EVENT_DRIVER,
     USB_AUDIO_EVENT_DEVICE,
+    USB_AUDIO_EVENT_VOLUME,
 } usb_audio_event_group_t;
 
 typedef struct {
@@ -64,6 +65,7 @@ typedef struct {
             uac_host_device_handle_t handle;
             uac_host_device_event_t event;
         } device;
+        uint8_t volume;
     };
 } usb_audio_event_t;
 
@@ -74,6 +76,7 @@ static uac_host_device_handle_t s_speaker;
 static atomic_bool s_streaming;
 static atomic_uint s_diagnostics;
 static atomic_uint s_dropped_blocks;
+static atomic_uchar s_volume = 100;
 
 static void set_status(uint8_t status, esp_err_t error)
 {
@@ -198,7 +201,8 @@ static esp_err_t open_speaker(uint8_t addr, uint8_t iface_num)
         goto fail;
     }
 
-    esp_err_t volume_ret = uac_host_device_set_volume(handle, 100);
+    uint8_t volume = atomic_load_explicit(&s_volume, memory_order_relaxed);
+    esp_err_t volume_ret = uac_host_device_set_volume(handle, volume);
     if (volume_ret != ESP_OK && volume_ret != ESP_ERR_NOT_SUPPORTED) {
         ESP_LOGW(TAG, "Set volume failed: %s", esp_err_to_name(volume_ret));
     }
@@ -211,7 +215,8 @@ static esp_err_t open_speaker(uint8_t addr, uint8_t iface_num)
     s_speaker = handle;
     atomic_store_explicit(&s_streaming, true, memory_order_release);
     set_status(USB_AUDIO_STATUS_STREAMING, ESP_OK);
-    ESP_LOGI(TAG, "USB speaker active: 48kHz 16-bit stereo, volume 100%%");
+    ESP_LOGI(TAG, "USB speaker active: 48kHz 16-bit stereo, volume %u%%",
+             volume);
     return ESP_OK;
 
 fail:
@@ -255,6 +260,14 @@ static void usb_audio_manager_task(void *arg)
                       set_error_status(USB_AUDIO_STATUS_TRANSFER_ERROR,
                               ESP_FAIL);
                     ESP_LOGW(TAG, "USB speaker transfer error");
+                }
+            } else if (event.group == USB_AUDIO_EVENT_VOLUME &&
+                       s_speaker != NULL) {
+                esp_err_t ret = uac_host_device_set_volume(s_speaker,
+                                                            event.volume);
+                if (ret != ESP_OK && ret != ESP_ERR_NOT_SUPPORTED) {
+                    ESP_LOGW(TAG, "Set USB volume failed: %s",
+                             esp_err_to_name(ret));
                 }
             }
         } else if (ready == s_pcm_queue) {
@@ -342,6 +355,20 @@ esp_err_t usb_audio_host_set_enabled(bool enabled)
     vTaskDelay(pdMS_TO_TICKS(100));
     esp_restart();
     return ESP_OK;
+}
+
+esp_err_t usb_audio_host_set_volume(uint8_t pct)
+{
+    if (pct > 100) pct = 100;
+    atomic_store_explicit(&s_volume, pct, memory_order_relaxed);
+    if (!s_event_queue) return ESP_OK;
+
+    usb_audio_event_t event = {
+        .group = USB_AUDIO_EVENT_VOLUME,
+        .volume = pct,
+    };
+    return xQueueSend(s_event_queue, &event, pdMS_TO_TICKS(20)) == pdTRUE
+        ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
 esp_err_t usb_audio_host_start(void)

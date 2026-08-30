@@ -315,6 +315,15 @@ static void handle_command(const uint8_t *buf, int len)
         }
         break;
 
+    case CMD_SET_USB_VOL:
+        if (len >= 2) {
+            esp_err_t ret = usb_audio_host_set_volume(buf[1]);
+            if (ret != ESP_OK) {
+                ESP_LOGW(TAG, "SET_USB_VOL failed: %s", esp_err_to_name(ret));
+            }
+        }
+        break;
+
     /* ── SD Card File Operations ────────────────── */
     case CMD_SD_LIST: {
         ESP_LOGI(TAG, "DISPATCH: SD_LIST — scanning /sdcard");
