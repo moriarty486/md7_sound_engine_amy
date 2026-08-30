@@ -9,7 +9,6 @@
 #include "pin_config_c.h"
 #include "sd_card_bridge.h"
 #include "es8388_driver.h"
-#include "bt_antenna_test.h"
 
 #include <stdio.h>
 #include "esp_timer.h"
@@ -35,11 +34,6 @@ static void pa_enable(void) {
     gpio_set_level(PIN_AMP_EN, 1);   /* HIGH = speakers ON */
     gpio_set_level(PIN_AVDD_EN, 1);   /* HIGH = ES8388 ON */
     printf("PA ON\n");
-}
-
-/* ─── Core 0 idle task ─────────────────────────────────────────────── */
-static void core0_loop(void *param) {
-    while (1) { vTaskDelay(pdMS_TO_TICKS(100)); }
 }
 
 /* ─── Headphone detect task: report to Board A on change + 1s heartbeat ──
@@ -68,6 +62,18 @@ static void hp_detect_task(void *param) {
     }
 }
 
+static void beat_report_task(void *param)
+{
+    (void)param;
+    for (;;) {
+        uint8_t beat_step, beat_total;
+        if (amy_bridge_beat_poll(&beat_step, &beat_total)) {
+            uart_slave_c_send_beat(beat_step, beat_total);
+        }
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+}
+
 /* ─── app_main ─────────────────────────────────────────────────────── */
 extern "C" void app_main(void)
 {
@@ -85,13 +91,12 @@ extern "C" void app_main(void)
     es8388_init_i2c();
     amy_bridge_init();      /* allocates PSRAM for I2S DMA / audio buffers */
     uart_slave_c_init();
-    sd_card_init();
-    bt_antenna_test_init();     /* Bluedroid BLE antenna test */
 
     /* ── Headphone plug detection → Board A ──
      *  Stack 4096: uart_slave_send_framed_response() builds a frame buffer
      *  plus a 256-byte hex dump on its stack — 2048 overflowed. */
     xTaskCreate(hp_detect_task, "hp_detect", 4096, NULL, 5, NULL);
+    xTaskCreate(beat_report_task, "beat_report", 3072, NULL, 3, NULL);
 
     /* ── PSRAM pre-allocation: reserve REMAINING PSRAM after AMY ── */
     size_t psram_sz = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
@@ -102,22 +107,14 @@ extern "C" void app_main(void)
         }
     }
 
-    /* ── Core 0 idle task ── */
-    TaskHandle_t core0_hdl;
-    xTaskCreatePinnedToCore(core0_loop, "core0", 4096, NULL, 1, &core0_hdl, 0);
-
     printf("MD-7 ready\n");
 
-    /* ── Main loop ── */
+    /* AMY render/fill tasks run at the highest priority on cores 0/1.
+     * Keep this notification/I2S pump immediately below them. */
+    vTaskPrioritySet(NULL, configMAX_PRIORITIES - 2);
+
+    /* ── Audio pump: amy_update and blocking I2S provide natural pacing ── */
     while (1) {
         amy_bridge_update();
-
-        /* Beat sync */
-        uint8_t beat_step, beat_total;
-        if (amy_bridge_beat_poll(&beat_step, &beat_total)) {
-            uart_slave_c_send_beat(beat_step, beat_total);
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(1));
     }
 }

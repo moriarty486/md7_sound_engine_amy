@@ -160,7 +160,7 @@ void es8388_init_i2c(void)
  * 258 stock AMY patches (0-257) mapped by range:
  *   0-127: Juno-6 (synth 1, 6 voices — 5 oscs/voice = 30 oscs total)
  * 128-255: DX7 FM (synth 2, 4 voices)
- *     256: dpwe piano (synth 0, partials engine, 1 voice)
+ *     256: dpwe piano (synth 0, interpolated partials, 4 voices)
  *     257: amyboard default (synth 0, 4 voices)
  */
 #define NUM_PATCHES 258
@@ -325,7 +325,6 @@ void amy_bridge_set_sound_fx(uint16_t fx_id)
     uint8_t  amy_synth;
     uint8_t  num_voices;
     uint16_t patch_number = fx_id;
-    uint8_t  wave_type    = 0;  /* 0 = default (don't set wave) */
 
     /* Range-based mapping to AMY synth engines */
     if (fx_id < 128) {
@@ -337,14 +336,25 @@ void amy_bridge_set_sound_fx(uint16_t fx_id)
         amy_synth  = 2;
         num_voices = 4;
     } else if (fx_id == 256) {
-        /* dpwe piano — partials engine on synth 0, 25 oscs/voice */
+        /* dpwe piano — patch 256 configures INTERP_PARTIALS itself.
+         * Four voices matches AMY's documented piano configuration. */
         amy_synth  = 0;
-        num_voices = 1;  /* 25 oscs/voice — polyphony limited to 1 */
-        wave_type  = PARTIAL;
+        num_voices = 4;
     } else {
         /* 257: amyboard default */
         amy_synth  = 0;
         num_voices = 4;
+    }
+    /* Default startup allocates synths 0, 1, and 2 simultaneously. Release
+     * every inactive melodic synth so the four-voice piano (100 oscs) fits
+     * alongside the six one-osc drum voices within the 120-osc budget. */
+    static const uint8_t melodic_synths[] = { 0, 1, 2 };
+    for (uint8_t synth : melodic_synths) {
+        if (synth == amy_synth) continue;
+        amy_event release = amy_default_event();
+        release.synth = synth;
+        release.num_voices = 0;
+        amy_add_event(&release);
     }
     s_active_synth = amy_synth;
 
@@ -352,9 +362,6 @@ void amy_bridge_set_sound_fx(uint16_t fx_id)
     e.synth        = amy_synth;
     e.patch_number = patch_number;
     e.num_voices   = num_voices;
-    if (wave_type != 0) {
-        e.wave = wave_type;
-    }
     amy_add_event(&e);
 
     printf("[AMY_BRIDGE] FX %d → synth=%d patch=%d voices=%d (%s)\n",
