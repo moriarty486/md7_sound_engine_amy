@@ -10,6 +10,7 @@
 #include "sd_card_bridge.h"
 #include "es8388_driver.h"
 #include "bt_antenna_test.h"
+#include "usb_audio_host.h"
 
 #include <stdio.h>
 #include "esp_timer.h"
@@ -18,6 +19,7 @@
 #include "driver/gpio.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "nvs_flash.h"
 
 /* amy_update_handle is needed by AMY's multithreaded I2S renderer to
  * notify app_main() when audio blocks are ready. In Arduino this is set
@@ -81,6 +83,14 @@ extern "C" void app_main(void)
     /* ── Startup delay: let USB serial enumerate and power rails settle ── */
     vTaskDelay(pdMS_TO_TICKS(500));
 
+    esp_err_t nvs_ret = nvs_flash_init();
+    if (nvs_ret == ESP_ERR_NVS_NO_FREE_PAGES ||
+        nvs_ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        nvs_ret = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(nvs_ret);
+
     pa_enable();
 
     /* AMY's multithreaded I2S renderer needs the current task handle
@@ -93,6 +103,10 @@ extern "C" void app_main(void)
     amy_bridge_init();      /* allocates PSRAM for I2S DMA / audio buffers */
     uart_slave_c_init();
     bt_antenna_test_init(); /* low-duty broadcast only; no scan/poll task */
+    esp_err_t usb_ret = usb_audio_host_start();
+    if (usb_ret != ESP_OK) {
+        ESP_LOGE(TAG, "USB audio host unavailable: %s", esp_err_to_name(usb_ret));
+    }
 
     /* ── Headphone plug detection → Board A ──
      *  Stack 4096: uart_slave_send_framed_response() builds a frame buffer

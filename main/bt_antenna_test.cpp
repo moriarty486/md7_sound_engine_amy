@@ -8,7 +8,6 @@
 #include <string.h>
 #include <stdio.h>
 #include "esp_log.h"
-#include "nvs_flash.h"
 #include "esp_bt.h"
 #include "esp_bt_main.h"
 #include "esp_gap_ble_api.h"
@@ -53,14 +52,6 @@ void bt_antenna_test_init(void)
     s_adv_params.own_addr_type = BLE_ADDR_TYPE_PUBLIC;
     s_adv_params.channel_map = ADV_CHNL_ALL;
     s_adv_params.adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY;
-
-    /* NVS */
-    ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        ret = nvs_flash_init();
-    }
-    ESP_ERROR_CHECK(ret);
 
     /* Release Classic BT */
     ESP_ERROR_CHECK(esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT));

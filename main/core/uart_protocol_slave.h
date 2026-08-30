@@ -56,6 +56,7 @@
 #define CMD_UART_TEST          0x50  /* Board A→C: + seq(2) + payload(N) — echo back as CMD_UART_TEST_ACK */
 #define CMD_UART_TEST_ACK      0x51  /* Board C→A: + seq(2) + payload(N) — test echo reply */
 #define CMD_HP_STATUS          0x52  /* Board C→A: + plugged(1): 1=HP plugged, 0=speaker */
+#define CMD_SET_USB_AUDIO      0x53  /* Board A→C: + enabled(1), persist and reboot into USB role */
 
 #define CMD_ACK_KEYPRESS       0xFD  /* Board C → A: ack for note on/off, + note(1) (legacy, deprecated) */
 #define CMD_PING               0xFF  /* connection check → PONG */

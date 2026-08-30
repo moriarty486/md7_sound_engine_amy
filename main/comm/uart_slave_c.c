@@ -35,6 +35,7 @@
 
 /* C→C++ bridge — forwards commands to the AMY synth engine */
 #include "../amy_bridge.h"
+#include "../usb_audio_host.h"
 
 /* ES8388 codec volume control */
 #include "../es8388_driver.h"
@@ -107,20 +108,32 @@ esp_err_t uart_slave_send_framed_response(uint8_t cmd,
 /* ── Forward the status response via UART TX ──────────────── */
 static esp_err_t uart_slave_send_status_response(void)
 {
-    uint8_t data[2];
+    uint8_t usb_status;
+    uint16_t usb_error;
+    usb_audio_host_get_diagnostics(&usb_status, &usb_error);
+    uint8_t data[5];
     data[0] = 0;  /* CPU load — AMY doesn't expose this easily */
     data[1] = 0;  /* no underrun */
-    return uart_slave_send_framed_response(CMD_REQ_STATUS, data, 2);
+    data[2] = usb_status;
+    data[3] = (uint8_t)usb_error;
+    data[4] = (uint8_t)(usb_error >> 8);
+    return uart_slave_send_framed_response(CMD_REQ_STATUS, data, 5);
 }
 
 /* ── Forward the PONG response with status bytes ─────────── */
 static esp_err_t uart_slave_send_pong(void)
 {
     /* Piggyback CPU load and underrun status onto the PONG response */
-    uint8_t data[2];
+    uint8_t usb_status;
+    uint16_t usb_error;
+    usb_audio_host_get_diagnostics(&usb_status, &usb_error);
+    uint8_t data[5];
     data[0] = 0;  /* CPU load */
     data[1] = 0;  /* no underrun */
-    return uart_slave_send_framed_response(CMD_PONG, data, 2);
+    data[2] = usb_status;
+    data[3] = (uint8_t)usb_error;
+    data[4] = (uint8_t)(usb_error >> 8);
+    return uart_slave_send_framed_response(CMD_PONG, data, 5);
 }
 
 /* ── Beat pulse to Board A ────────────────────────────────── */
@@ -219,8 +232,17 @@ static void handle_command(const uint8_t *buf, int len)
     case CMD_SET_SOUND_FX:
         if (len >= 3) {
             uint16_t fx_id = (uint16_t)buf[1] | ((uint16_t)buf[2] << 8);
-            printf("[DISP_DBG] SET_SOUND_FX  id=%d\n", fx_id);
+            ESP_LOGD(TAG, "SET_SOUND_FX id=%d", fx_id);
             amy_bridge_set_sound_fx(fx_id);
+        }
+        break;
+
+    case CMD_SET_USB_AUDIO:
+        if (len >= 2) {
+            esp_err_t ret = usb_audio_host_set_enabled(buf[1] != 0);
+            if (ret != ESP_OK) {
+                ESP_LOGE(TAG, "SET_USB_AUDIO failed: %s", esp_err_to_name(ret));
+            }
         }
         break;
 
@@ -238,20 +260,20 @@ static void handle_command(const uint8_t *buf, int len)
             uint16_t changed = mask ^ s_prev_key_mask;
 
             if (changed != 0) {
-                printf("[KEY_DBG] mask=0x%03X  prev=0x%03X  changed=0x%03X\n",
-                       mask, s_prev_key_mask, changed);
+                  ESP_LOGD(TAG, "KEY mask=0x%03X prev=0x%03X changed=0x%03X",
+                        mask, s_prev_key_mask, changed);
                 for (int i = 0; i < 12; i++) {
                     uint16_t bit = (1U << i);
                     if (changed & bit) {
                         if (mask & bit) {
                             /* Key pressed */
-                            printf("[KEY_DBG]   → NoteOn  i=%d  note=%d\n",
-                                   i, s_key_note_map[i]);
+                            ESP_LOGD(TAG, "NoteOn i=%d note=%d",
+                                     i, s_key_note_map[i]);
                             amy_bridge_note_on(s_key_note_map[i], 100);
                         } else {
                             /* Key released */
-                            printf("[KEY_DBG]   → NoteOff i=%d  note=%d\n",
-                                   i, s_key_note_map[i]);
+                            ESP_LOGD(TAG, "NoteOff i=%d note=%d",
+                                     i, s_key_note_map[i]);
                             amy_bridge_note_off(s_key_note_map[i]);
                         }
                     }

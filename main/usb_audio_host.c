@@ -1,0 +1,415 @@
+#include "usb_audio_host.h"
+
+#include <stdatomic.h>
+#include <string.h>
+#include "esp_log.h"
+#include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+#include "nvs.h"
+#include "usb/usb_host.h"
+#include "usb/uac.h"
+#include "usb/uac_host.h"
+
+static const char *TAG = "USB_AUDIO";
+
+#define USB_AUDIO_NVS_NAMESPACE "system"
+#define USB_AUDIO_NVS_KEY       "usb_audio"
+#define USB_AUDIO_SAMPLE_RATE   48000U
+#define USB_AUDIO_CHANNELS      2U
+#define USB_AUDIO_BITS          16U
+#define USB_AUDIO_SUBFRAME_SIZE 2U
+#define USB_AUDIO_BLOCK_BYTES   1024U
+#define USB_AUDIO_QUEUE_DEPTH   2U
+#define USB_AUDIO_EVENT_DEPTH   8U
+#define USB_AUDIO_UAC_BUFFER    4096U
+#define USB_AUDIO_UAC_THRESHOLD 1024U
+#define USB_AUDIO_UAC_PRIO      (configMAX_PRIORITIES - 1)
+#define USB_AUDIO_MANAGER_PRIO  (configMAX_PRIORITIES - 2)
+#define USB_AUDIO_HOST_PRIO     (configMAX_PRIORITIES - 3)
+
+enum {
+    USB_AUDIO_STATUS_DISABLED = 0,
+    USB_AUDIO_STATUS_WAITING = 1,
+    USB_AUDIO_STATUS_STREAMING = 2,
+    USB_AUDIO_STATUS_UNSUPPORTED = 3,
+    USB_AUDIO_STATUS_INIT_ERROR = 4,
+    USB_AUDIO_STATUS_OPEN_ERROR = 5,
+    USB_AUDIO_STATUS_START_ERROR = 6,
+    USB_AUDIO_STATUS_TRANSFER_ERROR = 7,
+    USB_AUDIO_STATUS_WRITE_ERROR = 8,
+};
+
+typedef struct {
+    uint16_t bytes;
+    uint8_t data[USB_AUDIO_BLOCK_BYTES];
+} usb_audio_block_t;
+
+typedef enum {
+    USB_AUDIO_EVENT_DRIVER,
+    USB_AUDIO_EVENT_DEVICE,
+} usb_audio_event_group_t;
+
+typedef struct {
+    usb_audio_event_group_t group;
+    union {
+        struct {
+            uint8_t addr;
+            uint8_t iface_num;
+            uac_host_driver_event_t event;
+        } driver;
+        struct {
+            uac_host_device_handle_t handle;
+            uac_host_device_event_t event;
+        } device;
+    };
+} usb_audio_event_t;
+
+static QueueHandle_t s_event_queue;
+static QueueHandle_t s_pcm_queue;
+static QueueSetHandle_t s_queue_set;
+static uac_host_device_handle_t s_speaker;
+static atomic_bool s_streaming;
+static atomic_uint s_diagnostics;
+static atomic_uint s_dropped_blocks;
+
+static void set_status(uint8_t status, esp_err_t error)
+{
+    uint32_t diagnostics = status | ((uint32_t)(uint16_t)error << 8);
+    atomic_store_explicit(&s_diagnostics, diagnostics, memory_order_release);
+}
+
+static void set_error_status(uint8_t status, esp_err_t error)
+{
+    set_status(status, error);
+}
+
+static bool alt_supports_rate(const uac_host_dev_alt_param_t *alt,
+                              uint32_t sample_rate)
+{
+    if (alt->sample_freq_type == 0) {
+        return sample_rate >= alt->sample_freq_lower &&
+               sample_rate <= alt->sample_freq_upper;
+    }
+    uint8_t count = alt->sample_freq_type;
+    if (count > UAC_FREQ_NUM_MAX) count = UAC_FREQ_NUM_MAX;
+    for (uint8_t i = 0; i < count; i++) {
+        if (alt->sample_freq[i] == sample_rate) return true;
+    }
+    return false;
+}
+
+static void uac_device_callback(uac_host_device_handle_t handle,
+                                uac_host_device_event_t event, void *arg)
+{
+    (void)arg;
+    if (event != UAC_HOST_DRIVER_EVENT_DISCONNECTED &&
+        event != UAC_HOST_DEVICE_EVENT_TRANSFER_ERROR) return;
+
+    usb_audio_event_t queued = {
+        .group = USB_AUDIO_EVENT_DEVICE,
+        .device = {
+            .handle = handle,
+            .event = event,
+        },
+    };
+    xQueueSend(s_event_queue, &queued, 0);
+}
+
+static void uac_driver_callback(uint8_t addr, uint8_t iface_num,
+                                uac_host_driver_event_t event, void *arg)
+{
+    (void)arg;
+    if (event != UAC_HOST_DRIVER_EVENT_TX_CONNECTED) return;
+
+    usb_audio_event_t queued = {
+        .group = USB_AUDIO_EVENT_DRIVER,
+        .driver = {
+            .addr = addr,
+            .iface_num = iface_num,
+            .event = event,
+        },
+    };
+    xQueueSend(s_event_queue, &queued, 0);
+}
+
+static esp_err_t open_speaker(uint8_t addr, uint8_t iface_num)
+{
+    if (s_speaker != NULL) return ESP_ERR_INVALID_STATE;
+
+    const uac_host_device_config_t device_config = {
+        .addr = addr,
+        .iface_num = iface_num,
+        .buffer_size = USB_AUDIO_UAC_BUFFER,
+        .buffer_threshold = USB_AUDIO_UAC_THRESHOLD,
+        .callback = uac_device_callback,
+        .callback_arg = NULL,
+    };
+    uac_host_device_handle_t handle = NULL;
+    esp_err_t ret = uac_host_device_open(&device_config, &handle);
+    if (ret != ESP_OK) {
+        set_error_status(USB_AUDIO_STATUS_OPEN_ERROR, ret);
+        return ret;
+    }
+
+    uac_host_dev_info_t info;
+    ret = uac_host_get_device_info(handle, &info);
+    if (ret != ESP_OK) {
+        set_error_status(USB_AUDIO_STATUS_OPEN_ERROR, ret);
+        goto fail;
+    }
+
+    uac_host_dev_alt_param_t selected = {0};
+    bool found = false;
+    for (uint8_t alt = 1; alt <= info.iface_alt_num; alt++) {
+        uac_host_dev_alt_param_t candidate;
+        if (uac_host_get_device_alt_param(handle, alt, &candidate) != ESP_OK) {
+            continue;
+        }
+        if (candidate.format == UAC_TYPE_I_PCM &&
+            candidate.channels == USB_AUDIO_CHANNELS &&
+            candidate.bit_resolution == USB_AUDIO_BITS &&
+            candidate.subframe_size == USB_AUDIO_SUBFRAME_SIZE &&
+            alt_supports_rate(&candidate, USB_AUDIO_SAMPLE_RATE)) {
+            selected = candidate;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        ESP_LOGE(TAG, "Speaker lacks 48kHz/16-bit/stereo PCM");
+        set_error_status(USB_AUDIO_STATUS_UNSUPPORTED,
+                         ESP_ERR_NOT_SUPPORTED);
+        ret = ESP_ERR_NOT_SUPPORTED;
+        goto fail;
+    }
+
+    const uac_host_stream_config_t stream_config = {
+        .channels = selected.channels,
+        .bit_resolution = selected.bit_resolution,
+        .sample_freq = USB_AUDIO_SAMPLE_RATE,
+        .flags = 0,
+    };
+    ret = uac_host_device_start(handle, &stream_config);
+    if (ret != ESP_OK) {
+        set_error_status(USB_AUDIO_STATUS_START_ERROR, ret);
+        goto fail;
+    }
+
+    esp_err_t volume_ret = uac_host_device_set_volume(handle, 100);
+    if (volume_ret != ESP_OK && volume_ret != ESP_ERR_NOT_SUPPORTED) {
+        ESP_LOGW(TAG, "Set volume failed: %s", esp_err_to_name(volume_ret));
+    }
+    esp_err_t mute_ret = uac_host_device_set_mute(handle, false);
+    if (mute_ret != ESP_OK && mute_ret != ESP_ERR_NOT_SUPPORTED) {
+        ESP_LOGW(TAG, "Unmute failed: %s", esp_err_to_name(mute_ret));
+    }
+
+    xQueueReset(s_pcm_queue);
+    s_speaker = handle;
+    atomic_store_explicit(&s_streaming, true, memory_order_release);
+    set_status(USB_AUDIO_STATUS_STREAMING, ESP_OK);
+    ESP_LOGI(TAG, "USB speaker active: 48kHz 16-bit stereo, volume 100%%");
+    return ESP_OK;
+
+fail:
+    uac_host_device_close(handle);
+    return ret;
+}
+
+static void close_speaker(uac_host_device_handle_t handle)
+{
+    if (handle != s_speaker) return;
+    atomic_store_explicit(&s_streaming, false, memory_order_release);
+    set_status(USB_AUDIO_STATUS_WAITING, ESP_OK);
+    s_speaker = NULL;
+    xQueueReset(s_pcm_queue);
+    uac_host_device_close(handle);
+    ESP_LOGW(TAG, "USB speaker disconnected");
+}
+
+static void usb_audio_manager_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        QueueSetMemberHandle_t ready = xQueueSelectFromSet(s_queue_set,
+                                                           portMAX_DELAY);
+        if (ready == s_event_queue) {
+            usb_audio_event_t event;
+            if (xQueueReceive(s_event_queue, &event, 0) != pdTRUE) continue;
+            if (event.group == USB_AUDIO_EVENT_DRIVER &&
+                event.driver.event == UAC_HOST_DRIVER_EVENT_TX_CONNECTED) {
+                esp_err_t ret = open_speaker(event.driver.addr,
+                                             event.driver.iface_num);
+                if (ret != ESP_OK) {
+                    ESP_LOGE(TAG, "Open speaker failed: %s",
+                             esp_err_to_name(ret));
+                }
+            } else if (event.group == USB_AUDIO_EVENT_DEVICE) {
+                if (event.device.event == UAC_HOST_DRIVER_EVENT_DISCONNECTED) {
+                    close_speaker(event.device.handle);
+                } else if (event.device.event ==
+                           UAC_HOST_DEVICE_EVENT_TRANSFER_ERROR) {
+                      set_error_status(USB_AUDIO_STATUS_TRANSFER_ERROR,
+                              ESP_FAIL);
+                    ESP_LOGW(TAG, "USB speaker transfer error");
+                }
+            }
+        } else if (ready == s_pcm_queue) {
+            usb_audio_block_t block;
+            if (xQueueReceive(s_pcm_queue, &block, 0) != pdTRUE) continue;
+            if (s_speaker == NULL) continue;
+            esp_err_t ret = uac_host_device_write(s_speaker, block.data,
+                                                   block.bytes,
+                                                   pdMS_TO_TICKS(20));
+            if (ret != ESP_OK) {
+                set_error_status(USB_AUDIO_STATUS_WRITE_ERROR, ret);
+                ESP_LOGW(TAG, "USB audio write failed: %s",
+                         esp_err_to_name(ret));
+            }
+        }
+    }
+}
+
+static void usb_host_event_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        uint32_t event_flags;
+        esp_err_t ret = usb_host_lib_handle_events(portMAX_DELAY, &event_flags);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "USB host event error: %s", esp_err_to_name(ret));
+        }
+    }
+}
+
+bool usb_audio_host_is_enabled(void)
+{
+    nvs_handle_t handle;
+    uint8_t enabled = 0;
+    if (nvs_open(USB_AUDIO_NVS_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) {
+        nvs_get_u8(handle, USB_AUDIO_NVS_KEY, &enabled);
+        nvs_close(handle);
+    }
+    return enabled != 0;
+}
+
+bool usb_audio_host_is_streaming(void)
+{
+    return atomic_load_explicit(&s_streaming, memory_order_acquire);
+}
+
+uint8_t usb_audio_host_get_status(void)
+{
+    return (uint8_t)atomic_load_explicit(&s_diagnostics,
+                                         memory_order_acquire);
+}
+
+uint16_t usb_audio_host_get_error(void)
+{
+    return (uint16_t)(atomic_load_explicit(&s_diagnostics,
+                                           memory_order_acquire) >> 8);
+}
+
+void usb_audio_host_get_diagnostics(uint8_t *status, uint16_t *error)
+{
+    uint32_t diagnostics = atomic_load_explicit(&s_diagnostics,
+                                                 memory_order_acquire);
+    if (status) *status = (uint8_t)diagnostics;
+    if (error) *error = (uint16_t)(diagnostics >> 8);
+}
+
+esp_err_t usb_audio_host_set_enabled(bool enabled)
+{
+    bool previous = usb_audio_host_is_enabled();
+    nvs_handle_t handle;
+    esp_err_t ret = nvs_open(USB_AUDIO_NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (ret != ESP_OK) return ret;
+    ret = nvs_set_u8(handle, USB_AUDIO_NVS_KEY, enabled ? 1 : 0);
+    if (ret == ESP_OK) ret = nvs_commit(handle);
+    nvs_close(handle);
+    if (ret != ESP_OK || previous == enabled) return ret;
+
+    ESP_LOGW(TAG, "USB-Audio %s saved; rebooting USB role",
+             enabled ? "ON" : "OFF");
+    vTaskDelay(pdMS_TO_TICKS(100));
+    esp_restart();
+    return ESP_OK;
+}
+
+esp_err_t usb_audio_host_start(void)
+{
+    if (!usb_audio_host_is_enabled()) {
+        set_status(USB_AUDIO_STATUS_DISABLED, ESP_OK);
+        return ESP_OK;
+    }
+    s_event_queue = xQueueCreate(USB_AUDIO_EVENT_DEPTH,
+                                 sizeof(usb_audio_event_t));
+    s_pcm_queue = xQueueCreate(USB_AUDIO_QUEUE_DEPTH,
+                               sizeof(usb_audio_block_t));
+    s_queue_set = xQueueCreateSet(USB_AUDIO_EVENT_DEPTH +
+                                  USB_AUDIO_QUEUE_DEPTH);
+    if (!s_event_queue || !s_pcm_queue || !s_queue_set) {
+        set_error_status(USB_AUDIO_STATUS_INIT_ERROR, ESP_ERR_NO_MEM);
+        return ESP_ERR_NO_MEM;
+    }
+    xQueueAddToSet(s_event_queue, s_queue_set);
+    xQueueAddToSet(s_pcm_queue, s_queue_set);
+
+    const usb_host_config_t host_config = {
+        .skip_phy_setup = false,
+        .intr_flags = 0,
+    };
+    esp_err_t ret = usb_host_install(&host_config);
+    if (ret != ESP_OK) {
+        set_error_status(USB_AUDIO_STATUS_INIT_ERROR, ret);
+        return ret;
+    }
+
+    if (xTaskCreatePinnedToCore(usb_host_event_task, "usb_host", 4096, NULL,
+                                USB_AUDIO_HOST_PRIO, NULL, 0) != pdPASS) {
+        set_error_status(USB_AUDIO_STATUS_INIT_ERROR, ESP_ERR_NO_MEM);
+        return ESP_ERR_NO_MEM;
+    }
+
+    const uac_host_driver_config_t uac_config = {
+        .create_background_task = true,
+        .task_priority = USB_AUDIO_UAC_PRIO,
+        .stack_size = 4096,
+        .core_id = 0,
+        .callback = uac_driver_callback,
+        .callback_arg = NULL,
+    };
+    ret = uac_host_install(&uac_config);
+    if (ret != ESP_OK) {
+        set_error_status(USB_AUDIO_STATUS_INIT_ERROR, ret);
+        return ret;
+    }
+
+    if (xTaskCreatePinnedToCore(usb_audio_manager_task, "usb_audio", 6144,
+                                NULL, USB_AUDIO_MANAGER_PRIO, NULL, 0) != pdPASS) {
+        set_error_status(USB_AUDIO_STATUS_INIT_ERROR, ESP_ERR_NO_MEM);
+        return ESP_ERR_NO_MEM;
+    }
+
+    set_status(USB_AUDIO_STATUS_WAITING, ESP_OK);
+    ESP_LOGW(TAG, "USB host mode active on GPIO19/20; programming USB offline");
+    return ESP_OK;
+}
+
+bool usb_audio_host_write(const int16_t *samples, size_t bytes)
+{
+    if (!samples || bytes != USB_AUDIO_BLOCK_BYTES || !s_pcm_queue ||
+        !atomic_load_explicit(&s_streaming, memory_order_acquire)) return false;
+
+    usb_audio_block_t block = { .bytes = (uint16_t)bytes };
+    memcpy(block.data, samples, bytes);
+    while (atomic_load_explicit(&s_streaming, memory_order_acquire)) {
+        if (xQueueSend(s_pcm_queue, &block, pdMS_TO_TICKS(20)) == pdTRUE) {
+            return true;
+        }
+        atomic_fetch_add_explicit(&s_dropped_blocks, 1, memory_order_relaxed);
+    }
+    return false;
+}

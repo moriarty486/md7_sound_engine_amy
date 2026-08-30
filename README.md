@@ -5,6 +5,21 @@
   <a href="https://youtu.be/G6Go3KIiWPE">link to the video ESP32</a>
 </p>
 
+## USB speaker mode
+
+Board A Settings includes `USB-Audio`. Select it with M0 and press the C# key
+to toggle the persisted Board C USB role. Board C reboots after each change.
+
+- `OFF`: GPIO19/20 remain the normal USB programming/device port.
+- `ON`: GPIO19/20 run as a USB Audio Class 1.0 host for a self-powered speaker.
+- Supported stream: 48 kHz, 16-bit, stereo PCM at 100% USB device volume.
+- AMY continues local ES8388 playback and sends a nonblocking copy to USB.
+
+No switched VBUS output is controlled by this firmware. The speaker must be
+self-powered, but some USB devices still require 5 V on their VBUS pin as an
+attach/reference signal. To return to programming mode, toggle `USB-Audio` off
+from Board A, then reconnect the programming computer after Board C reboots.
+
 
 
 The required library can be found here: https://github.com/marcel-licence/ML_SynthTools

@@ -6,6 +6,7 @@
  */
 
 #include "amy_bridge.h"
+#include "usb_audio_host.h"
 #include "pin_config_c.h"
 
 extern "C" {
@@ -182,6 +183,19 @@ static uint8_t s_active_synth = 1;  /* AMY synth number (MIDI ch 1) */
 
 /* Our own I2S TX handle — AMY renders, we write to I2S */
 static i2s_chan_handle_t s_tx_handle = NULL;
+static bool s_usb_output_active = false;
+
+static void set_usb_output_active(bool active)
+{
+    if (active == s_usb_output_active || !s_tx_handle) return;
+
+    esp_err_t ret = active ? i2s_channel_disable(s_tx_handle)
+                           : i2s_channel_enable(s_tx_handle);
+    if (ret == ESP_OK) {
+        s_usb_output_active = active;
+        printf("[AMY_BRIDGE] Output: %s\n", active ? "USB only" : "local I2S");
+    }
+}
 
 void amy_bridge_init(void)
 {
@@ -289,7 +303,15 @@ void amy_bridge_update(void)
         }
     }
 
-    /* Write rendered audio to our I2S driver */
+    if (usb_audio_host_is_streaming()) {
+        set_usb_output_active(true);
+        if (usb_audio_host_write(buf,
+                                 AMY_BLOCK_SIZE * 2 * sizeof(int16_t))) {
+            return;
+        }
+    }
+
+    set_usb_output_active(false);
     if (s_tx_handle) {
         size_t written;
         i2s_channel_write(s_tx_handle, buf,
