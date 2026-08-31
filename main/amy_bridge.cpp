@@ -328,6 +328,18 @@ void amy_bridge_update(void)
         }
     }
 
+    /* Keep only the ES8388 DAC away from exact digital zero. USB receives
+     * untouched PCM above. Alternate both channels at Nyquist so the DAC's
+     * reconstruction filter rejects the 1-LSB idle energy. */
+    static bool idle_phase;
+    for (size_t frame = 0; frame < AMY_BLOCK_SIZE; frame++) {
+        int16_t idle_sample = idle_phase ? 1 : -1;
+        idle_phase = !idle_phase;
+        for (size_t channel = 0; channel < 2; channel++) {
+            size_t index = frame * 2 + channel;
+            if (buf[index] == 0) buf[index] = idle_sample;
+        }
+    }
     set_usb_output_active(false);
     if (s_tx_handle) {
         size_t written;
