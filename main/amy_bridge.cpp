@@ -31,10 +31,12 @@ extern "C" {
 #define ES8388_DACCONTROL4     0x1a
 #define ES8388_DACCONTROL5     0x1b
 #define ES8388_DACCONTROL6     0x1c
+#define ES8388_DACCONTROL7     0x1d
 #define ES8388_DACCONTROL16    0x26
 #define ES8388_DACCONTROL17    0x27
 #define ES8388_DACCONTROL20    0x2a
 #define ES8388_DACCONTROL21    0x2b
+#define ES8388_DACCONTROL22    0x2c
 #define ES8388_DACCONTROL23    0x2d
 #define ES8388_DACCONTROL24    0x2e
 #define ES8388_DACCONTROL25    0x2f
@@ -115,7 +117,7 @@ void es8388_init_i2c(void)
 
     /* ── Active-playback references: 50k VMID, full-power VREF/VCM ── */
     es8388_write_reg(ES8388_CONTROL1, 0x35);
-    es8388_write_reg(ES8388_CONTROL2, 0xC0);
+    es8388_write_reg(ES8388_CONTROL2, 0x00);
 
     /* ── DAC power: both DACs and OUT1/OUT2 pairs on ── */
     es8388_write_reg(ES8388_DACPOWER, 0x3C);
@@ -147,8 +149,16 @@ void es8388_init_i2c(void)
     /* ── Keep muted until I2S/MCLK and preloaded silence are stable ── */
     es8388_write_reg(ES8388_DACCONTROL3, 0x04);
 
-    /* ── Click-free enable (DACCONTROL6 bit3) ── */
-    es8388_write_reg(ES8388_DACCONTROL6, 0x08);   /* eliminates ticks */
+    /* ── Datasheet-default click-free DAC power transitions ── */
+    es8388_write_reg(ES8388_DACCONTROL6, 0x08);
+
+    /* ── Disable DAC DC offset; use the weaker VREF output clamp ── */
+    es8388_write_reg(ES8388_DACCONTROL22, 0x00);
+    es8388_write_reg(ES8388_DACCONTROL21, 0x00);
+    es8388_write_reg(ES8388_DACCONTROL23, 0x10);
+
+    /* ── Normal 3.5 V DAC output swing ── */
+    es8388_write_reg(ES8388_DACCONTROL7, 0x00);
 
     /* ── DAC-only digital/reference power; ADC analog path is already off ── */
     es8388_write_reg(ES8388_CHIPPOWER, 0xAA);
@@ -158,11 +168,14 @@ void es8388_init_i2c(void)
         uint8_t reg;
         uint8_t expected;
     } checks[] = {
-        { ES8388_CONTROL1, 0x35 }, { ES8388_CONTROL2, 0xC0 },
+        { ES8388_CONTROL1, 0x35 }, { ES8388_CONTROL2, 0x00 },
         { ES8388_CHIPPOWER, 0xAA }, { ES8388_ADCPOWER, 0xFF },
         { ES8388_DACPOWER, 0x3C }, { ES8388_DACCONTROL1, 0x18 },
         { ES8388_DACCONTROL2, 0x02 }, { ES8388_DACCONTROL3, 0x04 },
-        { ES8388_DACCONTROL6, 0x08 }, { ES8388_DACCONTROL24, 0x1E },
+        { ES8388_DACCONTROL6, 0x08 }, { ES8388_DACCONTROL7, 0x00 },
+        { ES8388_DACCONTROL21, 0x00 },
+        { ES8388_DACCONTROL22, 0x00 }, { ES8388_DACCONTROL23, 0x10 },
+        { ES8388_DACCONTROL24, 0x1E },
         { ES8388_DACCONTROL25, 0x1E }, { ES8388_DACCONTROL26, 0x1E },
         { ES8388_DACCONTROL27, 0x1E },
     };
@@ -208,6 +221,17 @@ static uint8_t s_active_synth = 1;  /* AMY synth number (MIDI ch 1) */
 /* Our own I2S TX handle — AMY renders, we write to I2S */
 static i2s_chan_handle_t s_tx_handle = NULL;
 static bool s_usb_output_active = false;
+
+#define LOCAL_I2S_DMA_DESC_NUM 6
+
+typedef enum {
+    LOCAL_AUDIO_ACTIVE,
+    LOCAL_AUDIO_DRAINING,
+    LOCAL_AUDIO_IDLE,
+} local_audio_state_t;
+
+static local_audio_state_t s_local_audio_state = LOCAL_AUDIO_ACTIVE;
+static uint8_t s_silent_blocks;
 
 static void set_usb_output_active(bool active)
 {
@@ -269,7 +293,7 @@ void amy_bridge_init(void)
 
     /* ── Set up our own I2S driver ── */
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
-    chan_cfg.dma_desc_num = 6;
+    chan_cfg.dma_desc_num = LOCAL_I2S_DMA_DESC_NUM;
     chan_cfg.dma_frame_num = AMY_BLOCK_SIZE;
     ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &s_tx_handle, NULL));
 
@@ -295,11 +319,13 @@ void amy_bridge_init(void)
     };
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(s_tx_handle, &std_cfg));
 
-    /* ── Pre-fill DMA with silence to prevent startup underruns ── */
+    /* ── Pre-fill DMA without entering the ES8388 exact-zero state ── */
     {
         int16_t silence[AMY_BLOCK_SIZE * 2];
-        memset(silence, 0, sizeof(silence));
-        for (int i = 0; i < 6; i++) {
+        for (size_t index = 0; index < AMY_BLOCK_SIZE * 2; index++) {
+            //silence[index] =  -1;
+        }
+        for (int i = 0; i < LOCAL_I2S_DMA_DESC_NUM; i++) {
             size_t w;
             i2s_channel_preload_data(s_tx_handle, silence, sizeof(silence), &w);
         }
@@ -328,19 +354,30 @@ void amy_bridge_update(void)
         }
     }
 
-    /* Keep only the ES8388 DAC away from exact digital zero. USB receives
-     * untouched PCM above. Alternate both channels at Nyquist so the DAC's
-     * reconstruction filter rejects the 1-LSB idle energy. */
-    static bool idle_phase;
-    for (size_t frame = 0; frame < AMY_BLOCK_SIZE; frame++) {
-        int16_t idle_sample = idle_phase ? 1 : -1;
-        idle_phase = !idle_phase;
-        for (size_t channel = 0; channel < 2; channel++) {
-            size_t index = frame * 2 + channel;
-            if (buf[index] == 0) buf[index] = idle_sample;
-        }
-    }
     set_usb_output_active(false);
+
+    bool block_is_silent = true;
+    for (size_t index = 0; index < AMY_BLOCK_SIZE * 2; index++) {
+        if (buf[index] != 0) block_is_silent = false;
+    }
+
+    for (size_t index = 0; index < AMY_BLOCK_SIZE * 2; index++) {
+        if (buf[index] == 0) buf[index] = -1;
+    }
+
+    if (!block_is_silent) {
+        if (s_local_audio_state == LOCAL_AUDIO_IDLE) es8388_exit_idle();
+        s_local_audio_state = LOCAL_AUDIO_ACTIVE;
+        s_silent_blocks = 0;
+    } else if (s_local_audio_state == LOCAL_AUDIO_ACTIVE) {
+        s_local_audio_state = LOCAL_AUDIO_DRAINING;
+        s_silent_blocks = 1;
+    } else if (s_local_audio_state == LOCAL_AUDIO_DRAINING &&
+               ++s_silent_blocks >= LOCAL_I2S_DMA_DESC_NUM) {
+        es8388_enter_idle();
+        s_local_audio_state = LOCAL_AUDIO_IDLE;
+    }
+
     if (s_tx_handle) {
         size_t written;
         i2s_channel_write(s_tx_handle, buf,
