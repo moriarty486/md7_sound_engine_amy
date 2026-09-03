@@ -227,15 +227,6 @@ static bool s_usb_output_active = false;
 
 #define LOCAL_I2S_DMA_DESC_NUM 6
 
-typedef enum {
-    LOCAL_AUDIO_ACTIVE,
-    LOCAL_AUDIO_DRAINING,
-    LOCAL_AUDIO_IDLE,
-} local_audio_state_t;
-
-static local_audio_state_t s_local_audio_state = LOCAL_AUDIO_ACTIVE;
-static uint8_t s_silent_blocks;
-
 static void set_usb_output_active(bool active)
 {
     if (active == s_usb_output_active || !s_tx_handle) return;
@@ -358,27 +349,7 @@ void amy_bridge_update(void)
     }
 
     set_usb_output_active(false);
-/*
-    bool block_is_silent = true;
-    for (size_t index = 0; index < AMY_BLOCK_SIZE * 2; index++) {
-        if (buf[index] != 0) block_is_silent = false;
-    }
- 
 
-    if (!block_is_silent) {
-        if (s_local_audio_state == LOCAL_AUDIO_IDLE) es8388_exit_idle();
-        s_local_audio_state = LOCAL_AUDIO_ACTIVE;
-        s_silent_blocks = 0;
-    } else if (s_local_audio_state == LOCAL_AUDIO_ACTIVE) {
-        es8388_enter_idle();
-        s_local_audio_state = LOCAL_AUDIO_DRAINING;
-        s_silent_blocks = 1;
-    } else if (s_local_audio_state == LOCAL_AUDIO_DRAINING &&
-               ++s_silent_blocks >= LOCAL_I2S_DMA_DESC_NUM) {
-        es8388_finish_idle();
-        s_local_audio_state = LOCAL_AUDIO_IDLE;
-    }
-*/
     if (s_tx_handle) {
         size_t written;
         i2s_channel_write(s_tx_handle, buf,
