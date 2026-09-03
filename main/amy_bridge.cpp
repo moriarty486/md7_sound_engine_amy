@@ -140,9 +140,9 @@ void es8388_init_i2c(void)
     es8388_write_reg(ES8388_DACCONTROL17, 0x90);   /* LD2LO=1, LI2LO=0 */
     es8388_write_reg(ES8388_DACCONTROL20, 0x90);   /* RD2RO=1, RI2RO=0 */
 
-    /* ── Fixed 0 dB analog output stages; avoid the former +3 dB boost ── */
-    es8388_write_reg(ES8388_DACCONTROL24, 0x1E);   /* LOUT1 */
-    es8388_write_reg(ES8388_DACCONTROL25, 0x1E);   /* ROUT1 */
+    /* ── Static -6 dB headphone gain; keep speaker outputs at 0 dB ── */
+    es8388_write_reg(ES8388_DACCONTROL24, 0x1A);   /* LOUT1 */
+    es8388_write_reg(ES8388_DACCONTROL25, 0x1A);   /* ROUT1 */
     es8388_write_reg(ES8388_DACCONTROL26, 0x1E);   /* LOUT2 */
     es8388_write_reg(ES8388_DACCONTROL27, 0x1E);   /* ROUT2 */
 
@@ -178,8 +178,8 @@ void es8388_init_i2c(void)
         { ES8388_DACCONTROL6, 0x08 }, { ES8388_DACCONTROL7, 0x00 },
         { ES8388_DACCONTROL21, 0x80 },
         { ES8388_DACCONTROL22, 0x00 }, { ES8388_DACCONTROL23, 0x10 },
-        { ES8388_DACCONTROL24, 0x1E },
-        { ES8388_DACCONTROL25, 0x1E }, { ES8388_DACCONTROL26, 0x1E },
+        { ES8388_DACCONTROL24, 0x1A },
+        { ES8388_DACCONTROL25, 0x1A }, { ES8388_DACCONTROL26, 0x1E },
         { ES8388_DACCONTROL27, 0x1E },
     };
     bool verified = true;
