@@ -112,7 +112,7 @@ void es8388_init_i2c(void)
      */
 
     /* ── Configure while the digital core, DACs, and outputs are off ── */
-    es8388_write_reg(ES8388_DACCONTROL3, 0x36);  /* user-guide mute + soft ramp */
+    es8388_write_reg(ES8388_DACCONTROL3, 0x26);  /* mute + fastest soft ramp */
     es8388_write_reg(ES8388_DACCONTROL4, 0xC0);  /* left DAC -96 dB */
     es8388_write_reg(ES8388_DACCONTROL5, 0xC0);  /* right DAC -96 dB */
     es8388_write_reg(ES8388_DACPOWER, 0xC0);     /* DACs off, outputs disabled */
@@ -174,7 +174,7 @@ void es8388_init_i2c(void)
         { ES8388_CHIPLOPOW1, 0x00 }, { ES8388_CHIPLOPOW2, 0x00 },
         { ES8388_ANAVOLMANAG, 0x7C },
         { ES8388_DACPOWER, 0x3C }, { ES8388_DACCONTROL1, 0x18 },
-        { ES8388_DACCONTROL2, 0x02 }, { ES8388_DACCONTROL3, 0x36 },
+        { ES8388_DACCONTROL2, 0x02 }, { ES8388_DACCONTROL3, 0x26 },
         { ES8388_DACCONTROL6, 0x08 }, { ES8388_DACCONTROL7, 0x00 },
         { ES8388_DACCONTROL21, 0x80 },
         { ES8388_DACCONTROL22, 0x00 }, { ES8388_DACCONTROL23, 0x10 },
@@ -363,10 +363,7 @@ void amy_bridge_update(void)
     for (size_t index = 0; index < AMY_BLOCK_SIZE * 2; index++) {
         if (buf[index] != 0) block_is_silent = false;
     }
-
-    for (size_t index = 0; index < AMY_BLOCK_SIZE * 2; index++) {
-       // if (buf[index] == 0) buf[index] = -1;
-    }
+ 
 
     if (!block_is_silent) {
         if (s_local_audio_state == LOCAL_AUDIO_IDLE) es8388_exit_idle();

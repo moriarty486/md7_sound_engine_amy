@@ -15,8 +15,8 @@ static const char *TAG = "ES8388_BRIDGE";
 #define ES8388_DACCONTROL3 0x19
 #define ES8388_DACCONTROL4 0x1A
 #define ES8388_DACCONTROL5 0x1B
-#define ES8388_DAC_MUTED    0x36
-#define ES8388_DAC_ACTIVE   0x32
+#define ES8388_DAC_MUTED    0x26
+#define ES8388_DAC_ACTIVE   0x22
 
 static SemaphoreHandle_t s_codec_mutex;
 static uint8_t s_speaker_pct = 80;
