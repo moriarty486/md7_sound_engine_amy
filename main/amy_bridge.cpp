@@ -358,7 +358,7 @@ void amy_bridge_update(void)
     }
 
     set_usb_output_active(false);
-
+/*
     bool block_is_silent = true;
     for (size_t index = 0; index < AMY_BLOCK_SIZE * 2; index++) {
         if (buf[index] != 0) block_is_silent = false;
@@ -378,7 +378,7 @@ void amy_bridge_update(void)
         es8388_finish_idle();
         s_local_audio_state = LOCAL_AUDIO_IDLE;
     }
-
+*/
     if (s_tx_handle) {
         size_t written;
         i2s_channel_write(s_tx_handle, buf,
