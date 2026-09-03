@@ -15,8 +15,8 @@ static const char *TAG = "ES8388_BRIDGE";
 #define ES8388_DACCONTROL3 0x19
 #define ES8388_DACCONTROL4 0x1A
 #define ES8388_DACCONTROL5 0x1B
-#define ES8388_DAC_MUTED    0x24
-#define ES8388_DAC_ACTIVE   0x20
+#define ES8388_DAC_MUTED    0x36
+#define ES8388_DAC_ACTIVE   0x32
 
 static SemaphoreHandle_t s_codec_mutex;
 static uint8_t s_speaker_pct = 80;
@@ -119,6 +119,19 @@ void es8388_enter_idle(void)
     if (!mutex || xSemaphoreTake(mutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
     s_idle_attenuated = true;
     apply_active_volume_locked();
+    xSemaphoreGive(mutex);
+}
+
+void es8388_finish_idle(void)
+{
+    SemaphoreHandle_t mutex = codec_mutex();
+    if (!mutex || xSemaphoreTake(mutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
+    if (s_idle_attenuated && s_playback_started) {
+        esp_err_t ret = es8388_wr(ES8388_DACCONTROL3, ES8388_DAC_MUTED);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Idle mute failed: %s", esp_err_to_name(ret));
+        }
+    }
     xSemaphoreGive(mutex);
 }
 

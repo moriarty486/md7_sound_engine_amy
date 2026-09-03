@@ -35,6 +35,9 @@ void es8388_start_playback(void);
 /** Ramp the shared DAC volume to -96 dB while preserving the active DAC path. */
 void es8388_enter_idle(void);
 
+/** Apply the user-guide mute after the idle volume ramp has completed. */
+void es8388_finish_idle(void);
+
 /** Ramp the shared DAC volume back to the selected output volume. */
 void es8388_exit_idle(void);
 

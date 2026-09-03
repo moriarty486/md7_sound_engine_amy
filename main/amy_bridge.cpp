@@ -24,6 +24,9 @@ extern "C" {
 #define ES8388_CHIPPOWER       0x02
 #define ES8388_ADCPOWER        0x03
 #define ES8388_DACPOWER        0x04
+#define ES8388_CHIPLOPOW1      0x05
+#define ES8388_CHIPLOPOW2      0x06
+#define ES8388_ANAVOLMANAG     0x07
 #define ES8388_MASTERMODE      0x08
 #define ES8388_DACCONTROL1     0x17
 #define ES8388_DACCONTROL2     0x18
@@ -108,32 +111,29 @@ void es8388_init_i2c(void)
      * (esp32_s3_test_es8388_fuck_me / Arduino synth — known working)
      */
 
-    /* ── Slave mode ── */
-    es8388_write_reg(ES8388_MASTERMODE, 0x00);
-
-    /* ── Power down before config ── */
+    /* ── Configure while the digital core, DACs, and outputs are off ── */
+    es8388_write_reg(ES8388_DACCONTROL3, 0x36);  /* user-guide mute + soft ramp */
+    es8388_write_reg(ES8388_DACCONTROL4, 0xC0);  /* left DAC -96 dB */
+    es8388_write_reg(ES8388_DACCONTROL5, 0xC0);  /* right DAC -96 dB */
+    es8388_write_reg(ES8388_DACPOWER, 0xC0);     /* DACs off, outputs disabled */
+    es8388_write_reg(ES8388_ADCPOWER, 0xFF);     /* ADC path fully off */
     es8388_write_reg(ES8388_CHIPPOWER, 0xFF);
     vTaskDelay(pdMS_TO_TICKS(10));
 
-    /* ── Active-playback references: 50k VMID, full-power VREF/VCM ── */
+    /* ── Slave mode and full-performance analog bias ── */
+    es8388_write_reg(ES8388_MASTERMODE, 0x00);
+    es8388_write_reg(ES8388_CHIPLOPOW1, 0x00);
+    es8388_write_reg(ES8388_CHIPLOPOW2, 0x00);
+    es8388_write_reg(ES8388_ANAVOLMANAG, 0x7C);
     es8388_write_reg(ES8388_CONTROL1, 0x35);
-    es8388_write_reg(ES8388_CONTROL2, 0x00);
-
-    /* ── DAC power: both DACs and OUT1/OUT2 pairs on ── */
-    es8388_write_reg(ES8388_DACPOWER, 0x3C);
-
-    /* ── ADC off ── */
-    es8388_write_reg(ES8388_ADCPOWER, 0xFF);
+    es8388_write_reg(ES8388_CONTROL2, 0x40);
+    vTaskDelay(pdMS_TO_TICKS(100));
 
     /* ── I2S format: 16-bit Philips ── */
     es8388_write_reg(ES8388_DACCONTROL1, 0x18);   /* 16-bit I2S */
 
     /* ── DAC single speed ── */
     es8388_write_reg(ES8388_DACCONTROL2, 0x02);
-
-    /* ── Start digitally silent; active-output volume is applied later ── */
-    es8388_write_reg(ES8388_DACCONTROL4, 0xC0);
-    es8388_write_reg(ES8388_DACCONTROL5, 0xC0);
 
     /* ── Mixer: DAC → outputs ── */
     es8388_write_reg(ES8388_DACCONTROL16, 0x00);   /* LMIXSEL=LIN1, RMIXSEL=RIN1 */
@@ -146,34 +146,37 @@ void es8388_init_i2c(void)
     es8388_write_reg(ES8388_DACCONTROL26, 0x1E);   /* LOUT2 */
     es8388_write_reg(ES8388_DACCONTROL27, 0x1E);   /* ROUT2 */
 
-    /* ── Keep muted until I2S/MCLK and preloaded silence are stable ── */
-    es8388_write_reg(ES8388_DACCONTROL3, 0x04);
-
     /* ── Datasheet-default click-free DAC power transitions ── */
     es8388_write_reg(ES8388_DACCONTROL6, 0x08);
 
-    /* ── Disable DAC DC offset; use the weaker VREF output clamp ── */
+    /* ── Share the physical LRCK pin; keep DAC DC offset disabled ── */
     es8388_write_reg(ES8388_DACCONTROL22, 0x00);
-    es8388_write_reg(ES8388_DACCONTROL21, 0x00);
+    es8388_write_reg(ES8388_DACCONTROL21, 0x80);
     es8388_write_reg(ES8388_DACCONTROL23, 0x10);
 
     /* ── Normal 3.5 V DAC output swing ── */
     es8388_write_reg(ES8388_DACCONTROL7, 0x00);
 
-    /* ── DAC-only digital/reference power; ADC analog path is already off ── */
+    /* ── Start DAC core, then DACs, then analog outputs while still muted ── */
     es8388_write_reg(ES8388_CHIPPOWER, 0xAA);
-    vTaskDelay(pdMS_TO_TICKS(100));
+    vTaskDelay(pdMS_TO_TICKS(10));
+    es8388_write_reg(ES8388_DACPOWER, 0x00);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    es8388_write_reg(ES8388_DACPOWER, 0x3C);
+    vTaskDelay(pdMS_TO_TICKS(20));
 
     const struct {
         uint8_t reg;
         uint8_t expected;
     } checks[] = {
-        { ES8388_CONTROL1, 0x35 }, { ES8388_CONTROL2, 0x00 },
+        { ES8388_CONTROL1, 0x35 }, { ES8388_CONTROL2, 0x40 },
         { ES8388_CHIPPOWER, 0xAA }, { ES8388_ADCPOWER, 0xFF },
+        { ES8388_CHIPLOPOW1, 0x00 }, { ES8388_CHIPLOPOW2, 0x00 },
+        { ES8388_ANAVOLMANAG, 0x7C },
         { ES8388_DACPOWER, 0x3C }, { ES8388_DACCONTROL1, 0x18 },
-        { ES8388_DACCONTROL2, 0x02 }, { ES8388_DACCONTROL3, 0x04 },
+        { ES8388_DACCONTROL2, 0x02 }, { ES8388_DACCONTROL3, 0x36 },
         { ES8388_DACCONTROL6, 0x08 }, { ES8388_DACCONTROL7, 0x00 },
-        { ES8388_DACCONTROL21, 0x00 },
+        { ES8388_DACCONTROL21, 0x80 },
         { ES8388_DACCONTROL22, 0x00 }, { ES8388_DACCONTROL23, 0x10 },
         { ES8388_DACCONTROL24, 0x1E },
         { ES8388_DACCONTROL25, 0x1E }, { ES8388_DACCONTROL26, 0x1E },
@@ -319,11 +322,11 @@ void amy_bridge_init(void)
     };
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(s_tx_handle, &std_cfg));
 
-    /* ── Pre-fill DMA without entering the ES8388 exact-zero state ── */
+    /* ── Pre-fill DMA with deterministic signed-PCM silence ── */
     {
         int16_t silence[AMY_BLOCK_SIZE * 2];
         for (size_t index = 0; index < AMY_BLOCK_SIZE * 2; index++) {
-            //silence[index] =  -1;
+            silence[index] = 0;
         }
         for (int i = 0; i < LOCAL_I2S_DMA_DESC_NUM; i++) {
             size_t w;
@@ -362,7 +365,7 @@ void amy_bridge_update(void)
     }
 
     for (size_t index = 0; index < AMY_BLOCK_SIZE * 2; index++) {
-        if (buf[index] == 0) buf[index] = -1;
+       // if (buf[index] == 0) buf[index] = -1;
     }
 
     if (!block_is_silent) {
@@ -370,11 +373,12 @@ void amy_bridge_update(void)
         s_local_audio_state = LOCAL_AUDIO_ACTIVE;
         s_silent_blocks = 0;
     } else if (s_local_audio_state == LOCAL_AUDIO_ACTIVE) {
+        es8388_enter_idle();
         s_local_audio_state = LOCAL_AUDIO_DRAINING;
         s_silent_blocks = 1;
     } else if (s_local_audio_state == LOCAL_AUDIO_DRAINING &&
                ++s_silent_blocks >= LOCAL_I2S_DMA_DESC_NUM) {
-        es8388_enter_idle();
+        es8388_finish_idle();
         s_local_audio_state = LOCAL_AUDIO_IDLE;
     }
 
