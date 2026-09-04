@@ -157,13 +157,9 @@ void es8388_init_i2c(void)
     /* ── Normal 3.5 V DAC output swing ── */
     es8388_write_reg(ES8388_DACCONTROL7, 0x00);
 
-    /* ── Start DAC core, then DACs, then analog outputs while still muted ── */
+    /* ── Start references/core, but leave DACs and outputs off until I2S runs ── */
     es8388_write_reg(ES8388_CHIPPOWER, 0xAA);
-    vTaskDelay(pdMS_TO_TICKS(10));
-    es8388_write_reg(ES8388_DACPOWER, 0x00);
-    vTaskDelay(pdMS_TO_TICKS(10));
-    es8388_write_reg(ES8388_DACPOWER, 0x3C);
-    vTaskDelay(pdMS_TO_TICKS(20));
+    vTaskDelay(pdMS_TO_TICKS(100));
 
     const struct {
         uint8_t reg;
@@ -173,7 +169,7 @@ void es8388_init_i2c(void)
         { ES8388_CHIPPOWER, 0xAA }, { ES8388_ADCPOWER, 0xFF },
         { ES8388_CHIPLOPOW1, 0x00 }, { ES8388_CHIPLOPOW2, 0x00 },
         { ES8388_ANAVOLMANAG, 0x7C },
-        { ES8388_DACPOWER, 0x3C }, { ES8388_DACCONTROL1, 0x18 },
+        { ES8388_DACPOWER, 0xC0 }, { ES8388_DACCONTROL1, 0x18 },
         { ES8388_DACCONTROL2, 0x02 }, { ES8388_DACCONTROL3, 0x26 },
         { ES8388_DACCONTROL6, 0x08 }, { ES8388_DACCONTROL7, 0x00 },
         { ES8388_DACCONTROL21, 0x80 },
@@ -194,6 +190,21 @@ void es8388_init_i2c(void)
     }
 
     printf("[ES8388] Init %s\n", verified ? "verified" : "FAILED");
+}
+
+static void es8388_start_outputs_muted(void)
+{
+    /* MCLK/BCLK/LRCK and signed-zero DMA are already running here. */
+    ESP_ERROR_CHECK(es8388_write_reg(ES8388_DACCONTROL3, 0x26));
+    ESP_ERROR_CHECK(es8388_write_reg(ES8388_DACCONTROL4, 0xC0));
+    ESP_ERROR_CHECK(es8388_write_reg(ES8388_DACCONTROL5, 0xC0));
+    vTaskDelay(pdMS_TO_TICKS(20));
+
+    /* Start DAC channels first, then connect the settled analog outputs. */
+    ESP_ERROR_CHECK(es8388_write_reg(ES8388_DACPOWER, 0x00));
+    vTaskDelay(pdMS_TO_TICKS(20));
+    ESP_ERROR_CHECK(es8388_write_reg(ES8388_DACPOWER, 0x3C));
+    vTaskDelay(pdMS_TO_TICKS(100));
 }
 
 /* ── Sound FX ID → AMY patch mapping ──────────── */
@@ -326,6 +337,7 @@ void amy_bridge_init(void)
     }
 
     ESP_ERROR_CHECK(i2s_channel_enable(s_tx_handle));
+    es8388_start_outputs_muted();
     es8388_start_playback();
     vTaskDelay(pdMS_TO_TICKS(30));
 
