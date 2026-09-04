@@ -18,6 +18,10 @@ extern "C" {
  */
 esp_err_t es8388_init(void);
 
+/** Access ES8388 registers through the codec's private I2C device. */
+esp_err_t es8388_write_register(uint8_t reg, uint8_t value);
+esp_err_t es8388_read_register(uint8_t reg, uint8_t *value);
+
 /** Set speaker output volume (ROUT2/LOUT2).
  *  pct: 0–100, cached and applied through DAC digital attenuation. */
 void es8388_set_speaker_vol(uint8_t pct);

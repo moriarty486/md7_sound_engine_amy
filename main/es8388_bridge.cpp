@@ -7,11 +7,10 @@
 #include "es8388_driver.h"
 #include <cmath>
 #include "esp_log.h"
-#include "driver/i2c.h"
+#include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
 static const char *TAG = "ES8388_BRIDGE";
-#define ES8388_ADDR  0x10
 #define ES8388_DACCONTROL3 0x19
 #define ES8388_DACCONTROL4 0x1A
 #define ES8388_DACCONTROL5 0x1B
@@ -30,15 +29,7 @@ static bool s_playback_started;
 
 static esp_err_t es8388_wr(uint8_t reg, uint8_t val)
 {
-    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
-    i2c_master_start(cmd);
-    i2c_master_write_byte(cmd, (ES8388_ADDR << 1) | I2C_MASTER_WRITE, true);
-    i2c_master_write_byte(cmd, reg, true);
-    i2c_master_write_byte(cmd, val, true);
-    i2c_master_stop(cmd);
-    esp_err_t ret = i2c_master_cmd_begin(I2C_NUM_0, cmd, pdMS_TO_TICKS(100));
-    i2c_cmd_link_delete(cmd);
-    return ret;
+    return es8388_write_register(reg, val);
 }
 
 static SemaphoreHandle_t codec_mutex(void)

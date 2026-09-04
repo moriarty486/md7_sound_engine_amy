@@ -18,7 +18,6 @@ extern "C" {
 #include <stdio.h>
 
 /* ── ES8388 register definitions (from datasheet + ML_SynthTools) ── */
-#define ES8388_ADDR           0x10
 #define ES8388_CONTROL1        0x00
 #define ES8388_CONTROL2        0x01
 #define ES8388_CHIPPOWER       0x02
@@ -46,52 +45,22 @@ extern "C" {
 #define ES8388_DACCONTROL26    0x30
 #define ES8388_DACCONTROL27    0x31
 
-#include <driver/i2c.h>
 #include <driver/i2s_std.h>
-
-#define I2C_MASTER_NUM       I2C_NUM_0
-#define I2C_MASTER_FREQ_HZ   400000
 
 static esp_err_t es8388_write_reg(uint8_t reg, uint8_t val)
 {
-    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
-    i2c_master_start(cmd);
-    i2c_master_write_byte(cmd, (ES8388_ADDR << 1) | I2C_MASTER_WRITE, true);
-    i2c_master_write_byte(cmd, reg, true);
-    i2c_master_write_byte(cmd, val, true);
-    i2c_master_stop(cmd);
-    esp_err_t ret = i2c_master_cmd_begin(I2C_MASTER_NUM, cmd, pdMS_TO_TICKS(100));
-    i2c_cmd_link_delete(cmd);
-    return ret;
+    return es8388_write_register(reg, val);
 }
 
 static esp_err_t es8388_read_reg(uint8_t reg, uint8_t *val)
 {
-    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
-    i2c_master_start(cmd);
-    i2c_master_write_byte(cmd, (ES8388_ADDR << 1) | I2C_MASTER_WRITE, true);
-    i2c_master_write_byte(cmd, reg, true);
-    i2c_master_start(cmd);
-    i2c_master_write_byte(cmd, (ES8388_ADDR << 1) | I2C_MASTER_READ, true);
-    i2c_master_read_byte(cmd, val, I2C_MASTER_NACK);
-    i2c_master_stop(cmd);
-    esp_err_t ret = i2c_master_cmd_begin(I2C_MASTER_NUM, cmd, pdMS_TO_TICKS(100));
-    i2c_cmd_link_delete(cmd);
-    return ret;
+    return es8388_read_register(reg, val);
 }
 
 /* ── ES8388 I2C initialisation (verified Arduino synth sequence) ── */
 void es8388_init_i2c(void)
 {
-    i2c_config_t conf = {};
-    conf.mode             = I2C_MODE_MASTER;
-    conf.sda_io_num       = PIN_ES8388_SDA;
-    conf.scl_io_num       = PIN_ES8388_SCL;
-    conf.sda_pullup_en    = GPIO_PULLUP_ENABLE;
-    conf.scl_pullup_en    = GPIO_PULLUP_ENABLE;
-    conf.master.clk_speed = I2C_MASTER_FREQ_HZ;
-    i2c_param_config(I2C_MASTER_NUM, &conf);
-    i2c_driver_install(I2C_MASTER_NUM, conf.mode, 0, 0, 0);
+    ESP_ERROR_CHECK(es8388_init());
 
     /* ── Chip reset ── */
     es8388_write_reg(ES8388_CONTROL1, 0x80);
