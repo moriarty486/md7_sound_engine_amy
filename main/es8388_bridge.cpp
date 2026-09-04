@@ -15,8 +15,12 @@ static const char *TAG = "ES8388_BRIDGE";
 #define ES8388_DACCONTROL3 0x19
 #define ES8388_DACCONTROL4 0x1A
 #define ES8388_DACCONTROL5 0x1B
+#define ES8388_DACCONTROL24 0x2E
+#define ES8388_DACCONTROL25 0x2F
 #define ES8388_DAC_MUTED    0x26
 #define ES8388_DAC_ACTIVE   0x22
+#define ES8388_OUT1_MIN     0x00
+#define ES8388_OUT1_MAX     0x21
 
 static SemaphoreHandle_t s_codec_mutex;
 static uint8_t s_speaker_pct = 80;
@@ -53,18 +57,34 @@ static uint8_t volume_to_dac_reg(uint8_t pct)
     return (uint8_t)reg;
 }
 
+static constexpr uint8_t volume_to_out1_reg(uint8_t pct)
+{
+    return pct >= 100 ? ES8388_OUT1_MAX
+                      : (uint8_t)(((uint16_t)pct * ES8388_OUT1_MAX + 50) / 100);
+}
+
+static_assert(volume_to_out1_reg(0) == ES8388_OUT1_MIN, "0% must select minimum OUT1 gain");
+static_assert(volume_to_out1_reg(100) == ES8388_OUT1_MAX, "100% must select maximum OUT1 gain");
+
 static void apply_active_volume_locked(void)
 {
     uint8_t pct = s_headphone_active ? s_headphone_pct : s_speaker_pct;
-    uint8_t reg = volume_to_dac_reg(pct);
+    uint8_t dac_reg = s_headphone_active ? 0x00 : volume_to_dac_reg(pct);
     esp_err_t ret = ESP_OK;
-    if (!s_playback_started) reg = 0xC0;
-    if (s_playback_started) ret |= es8388_wr(ES8388_DACCONTROL3, ES8388_DAC_ACTIVE);
-    ret |= es8388_wr(ES8388_DACCONTROL4, reg);
-    ret |= es8388_wr(ES8388_DACCONTROL5, reg);
-    if (s_playback_started && pct == 0) {
+    bool muted = !s_playback_started || pct == 0;
+
+    if (muted) {
         ret |= es8388_wr(ES8388_DACCONTROL3, ES8388_DAC_MUTED);
+        dac_reg = 0xC0;
     }
+    ret |= es8388_wr(ES8388_DACCONTROL4, dac_reg);
+    ret |= es8388_wr(ES8388_DACCONTROL5, dac_reg);
+    if (s_headphone_active) {
+        uint8_t out1_reg = volume_to_out1_reg(pct);
+        ret |= es8388_wr(ES8388_DACCONTROL24, out1_reg);
+        ret |= es8388_wr(ES8388_DACCONTROL25, out1_reg);
+    }
+    if (!muted) ret |= es8388_wr(ES8388_DACCONTROL3, ES8388_DAC_ACTIVE);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Volume update failed: %s", esp_err_to_name(ret));
     }
@@ -91,7 +111,8 @@ void es8388_set_hp_vol(uint8_t pct)
     s_headphone_pct = pct;
     if (s_headphone_active) apply_active_volume_locked();
     xSemaphoreGive(mutex);
-    ESP_LOGI(TAG, "HP volume: %u%%", pct);
+    ESP_LOGI(TAG, "HP volume: %u%% (OUT1=0x%02x%s)", pct,
+             volume_to_out1_reg(pct), pct == 0 ? ", muted" : "");
 }
 
 void es8388_set_headphone_active(bool active)

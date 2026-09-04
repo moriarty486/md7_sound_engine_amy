@@ -23,10 +23,11 @@ esp_err_t es8388_init(void);
 void es8388_set_speaker_vol(uint8_t pct);
 
 /** Set headphone output volume (ROUT1/LOUT1).
- *  pct: 0–100, cached and applied through DAC digital attenuation. */
+ *  pct: 0 selects minimum OUT1 gain plus DAC mute; 1–100 spans the
+ *  full OUT1 analog range while the DAC remains at 0 dB. */
 void es8388_set_hp_vol(uint8_t pct);
 
-/** Select which cached volume drives the shared DAC digital attenuator. */
+/** Select and apply the cached speaker or headphone volume path. */
 void es8388_set_headphone_active(bool active);
 
 /** Unmute the DAC after I2S/MCLK are stable and silence is preloaded. */
