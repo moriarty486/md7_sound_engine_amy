@@ -109,11 +109,11 @@ void es8388_init_i2c(void)
     es8388_write_reg(ES8388_DACCONTROL17, 0x90);   /* LD2LO=1, LI2LO=0 */
     es8388_write_reg(ES8388_DACCONTROL20, 0x90);   /* RD2RO=1, RI2RO=0 */
 
-    /* ── Static -6 dB headphone gain; keep speaker outputs at 0 dB ── */
+    /* ── Static -6 dB headphone gain; maximize speaker OUT2 gain ── */
     es8388_write_reg(ES8388_DACCONTROL24, 0x1A);   /* LOUT1 */
     es8388_write_reg(ES8388_DACCONTROL25, 0x1A);   /* ROUT1 */
-    es8388_write_reg(ES8388_DACCONTROL26, 0x1E);   /* LOUT2 */
-    es8388_write_reg(ES8388_DACCONTROL27, 0x1E);   /* ROUT2 */
+    es8388_write_reg(ES8388_DACCONTROL26, 0x21);   /* LOUT2: +3 dB */
+    es8388_write_reg(ES8388_DACCONTROL27, 0x21);   /* ROUT2: +3 dB */
 
     /* ── Datasheet-default click-free DAC power transitions ── */
     es8388_write_reg(ES8388_DACCONTROL6, 0x08);
@@ -144,8 +144,8 @@ void es8388_init_i2c(void)
         { ES8388_DACCONTROL21, 0x80 },
         { ES8388_DACCONTROL22, 0x00 }, { ES8388_DACCONTROL23, 0x10 },
         { ES8388_DACCONTROL24, 0x1A },
-        { ES8388_DACCONTROL25, 0x1A }, { ES8388_DACCONTROL26, 0x1E },
-        { ES8388_DACCONTROL27, 0x1E },
+        { ES8388_DACCONTROL25, 0x1A }, { ES8388_DACCONTROL26, 0x21 },
+        { ES8388_DACCONTROL27, 0x21 },
     };
     bool verified = true;
     for (const auto &check : checks) {
