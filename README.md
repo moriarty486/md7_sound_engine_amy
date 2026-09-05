@@ -23,6 +23,20 @@ self-powered, but some USB devices still require 5 V on their VBUS pin as an
 attach/reference signal. To return to programming mode, toggle `USB-Audio` off
 from Board A, then reconnect the programming computer after Board C reboots.
 
+## DJ WAV decks
+
+Board C exposes two independent file-backed AMY PCM decks to Board A. Files are
+streamed from the SD card instead of being copied fully into RAM. Supported deck
+files are RIFF/WAVE, uncompressed PCM, 16-bit, mono or stereo; AMY resamples the
+source rate to the 48 kHz output rate. DJ files must be in the SD-card root
+directory. Stereo files are currently mixed to center by each deck before the
+crossfader.
+
+Deck A and B use independent file handles and presets. Crossfader gain follows
+an equal-power curve, master level is applied before the shared AMY output, and
+EQ tilt spans approximately -9 dB to +9 dB. PONG status includes the active-deck
+bitmask so Board A can stop platter motion when a file reaches end-of-file.
+
 
 
 The required library can be found here: https://github.com/marcel-licence/ML_SynthTools

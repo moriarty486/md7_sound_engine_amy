@@ -7,6 +7,7 @@
 
 #include "amy_bridge.h"
 #include "es8388_driver.h"
+#include "sd_card_bridge.h"
 #include "usb_audio_host.h"
 #include "pin_config_c.h"
 
@@ -16,6 +17,7 @@ extern "C" {
 }
 
 #include <stdio.h>
+#include <math.h>
 
 /* ── ES8388 register definitions (from datasheet + ML_SynthTools) ── */
 #define ES8388_CONTROL1        0x00
@@ -198,6 +200,49 @@ static const char *s_patch_name(uint16_t fx_id) {
 }
 
 static uint8_t s_active_synth = 1;  /* AMY synth number (MIDI ch 1) */
+
+#define DJ_DECK_COUNT    2
+#define DJ_DECK_OSC_BASE 110
+
+static bool s_dj_loaded[DJ_DECK_COUNT];
+static bool s_dj_playing[DJ_DECK_COUNT];
+static uint8_t s_dj_crossfader = 50;
+static uint8_t s_dj_master = 80;
+
+static float dj_deck_gain(uint8_t deck)
+{
+    float position = (float)s_dj_crossfader / 100.0f;
+    float cross_gain = deck == 0 ? cosf(position * 1.57079632679f)
+                                 : sinf(position * 1.57079632679f);
+    return cross_gain * ((float)s_dj_master / 100.0f);
+}
+
+static void dj_apply_deck_gain(uint8_t deck)
+{
+    amy_event event = amy_default_event();
+    event.osc = DJ_DECK_OSC_BASE + deck;
+    event.amp_coefs[COEF_CONST] = dj_deck_gain(deck);
+    amy_add_event(&event);
+}
+
+static void dj_configure_deck_event(amy_event *event, uint8_t deck)
+{
+    event->osc = DJ_DECK_OSC_BASE + deck;
+    event->wave = PCM_MIX;
+    event->preset = sd_card_get_wav_preset(deck);
+    event->amp_coefs[COEF_CONST] = dj_deck_gain(deck);
+    event->freq_coefs[COEF_NOTE] = 0.0f;
+    event->freq_coefs[COEF_BEND] = 0.0f;
+    event->pan_coefs[COEF_CONST] = 0.5f;
+}
+
+static void dj_reset_deck(uint8_t deck)
+{
+    amy_event event = amy_default_event();
+    event.reset_osc = DJ_DECK_OSC_BASE + deck;
+    amy_add_event(&event);
+    s_dj_playing[deck] = false;
+}
 
 /* ── Initialisation ───────────────────────────── */
 
@@ -457,6 +502,76 @@ void amy_bridge_pitch_bend(uint8_t lo, uint8_t hi)
     e.synth      = s_active_synth;
     e.pitch_bend = bend;
     amy_add_event(&e);
+}
+
+esp_err_t amy_bridge_dj_load(uint8_t deck, const char *filename)
+{
+    if (deck >= DJ_DECK_COUNT || !filename) return ESP_ERR_INVALID_ARG;
+
+    dj_reset_deck(deck);
+    s_dj_loaded[deck] = false;
+    vTaskDelay(pdMS_TO_TICKS(2 * 1000 * AMY_BLOCK_SIZE / AMY_SAMPLE_RATE + 1));
+    esp_err_t ret = sd_card_load_dj_wav(filename, deck);
+    if (ret != ESP_OK) return ret;
+
+    amy_event event = amy_default_event();
+    dj_configure_deck_event(&event, deck);
+    amy_add_event(&event);
+    s_dj_loaded[deck] = true;
+    return ESP_OK;
+}
+
+void amy_bridge_dj_transport(uint8_t deck, bool playing)
+{
+    if (deck >= DJ_DECK_COUNT) return;
+    if (!playing) {
+        dj_reset_deck(deck);
+        return;
+    }
+    if (!s_dj_loaded[deck]) return;
+
+    dj_reset_deck(deck);
+    amy_event event = amy_default_event();
+    event.time = amy_sysclock() + 1;
+    dj_configure_deck_event(&event, deck);
+    event.velocity = 1.0f;
+    amy_add_event(&event);
+    s_dj_playing[deck] = true;
+}
+
+void amy_bridge_dj_set_mix(uint8_t param, uint8_t value)
+{
+    if (value > 100) value = 100;
+    if (param == 0) {
+        s_dj_crossfader = value;
+        dj_apply_deck_gain(0);
+        dj_apply_deck_gain(1);
+    } else if (param == 1) {
+        s_dj_master = value;
+        dj_apply_deck_gain(0);
+        dj_apply_deck_gain(1);
+    } else if (param == 2) {
+        float tilt_db = ((float)value - 50.0f) * 0.18f;
+        amy_event event = amy_default_event();
+        event.bus = 0;
+        event.eq_l = -tilt_db;
+        event.eq_m = 0.0f;
+        event.eq_h = tilt_db;
+        amy_add_event(&event);
+    }
+}
+
+uint8_t amy_bridge_dj_playing_mask(void)
+{
+    uint8_t mask = 0;
+    for (uint8_t deck = 0; deck < DJ_DECK_COUNT; deck++) {
+        uint16_t osc = DJ_DECK_OSC_BASE + deck;
+        if (s_dj_playing[deck] && synth[osc] &&
+            synth[osc]->status == SYNTH_AUDIBLE) {
+            mask |= (uint8_t)(1U << deck);
+        }
+    }
+    return mask;
 }
 
 /* ═══════════════════════════════════════════════

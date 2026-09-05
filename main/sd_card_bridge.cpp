@@ -11,14 +11,58 @@
 #include "esp_vfs_fat.h"
 #include "sdmmc_cmd.h"
 #include "driver/sdmmc_host.h"
+extern "C" {
+#include "amy/amy.h"
+}
 #include <dirent.h>
 #include <string.h>
 #include <stdio.h>
+#include <errno.h>
 #include <sys/stat.h>
 
 static const char *SD_TAG = "SD_BRIDGE";
 static bool s_sd_mounted = false;
 static sdmmc_card_t *s_card = NULL;
+static char s_loaded_name[4][SD_MAX_FILENAME];
+static uint8_t s_loaded_bank;
+
+#define AMY_SD_MAX_OPEN_FILES 5
+static FILE *s_amy_files[AMY_SD_MAX_OPEN_FILES];
+
+static uint32_t amy_sd_open(char *filename, const char *mode)
+{
+    FILE *file = fopen(filename, mode);
+    if (!file) return 0;
+    for (uint32_t handle = 1; handle < AMY_SD_MAX_OPEN_FILES; handle++) {
+        if (!s_amy_files[handle]) {
+            s_amy_files[handle] = file;
+            return handle;
+        }
+    }
+    fclose(file);
+    return 0;
+}
+
+static uint32_t amy_sd_read(uint32_t handle, uint8_t *bytes, uint32_t len)
+{
+    if (handle == 0 || handle >= AMY_SD_MAX_OPEN_FILES || !s_amy_files[handle]) return 0;
+    return (uint32_t)fread(bytes, 1, len, s_amy_files[handle]);
+}
+
+static void amy_sd_seek(uint32_t handle, uint32_t pos)
+{
+    if (handle > 0 && handle < AMY_SD_MAX_OPEN_FILES && s_amy_files[handle]) {
+        fseek(s_amy_files[handle], (long)pos, SEEK_SET);
+    }
+}
+
+static void amy_sd_close(uint32_t handle)
+{
+    if (handle > 0 && handle < AMY_SD_MAX_OPEN_FILES && s_amy_files[handle]) {
+        fclose(s_amy_files[handle]);
+        s_amy_files[handle] = NULL;
+    }
+}
 
 /* ── SD INIT ───────────────────────────────────── */
 esp_err_t sd_card_init(void)
@@ -56,6 +100,10 @@ esp_err_t sd_card_init(void)
              (uint64_t)((uint64_t)s_card->csd.capacity * s_card->csd.sector_size)
              / (1024 * 1024));
     s_sd_mounted = true;
+    amy_global.config.amy_external_fopen_hook = amy_sd_open;
+    amy_global.config.amy_external_fread_hook = amy_sd_read;
+    amy_global.config.amy_external_fseek_hook = amy_sd_seek;
+    amy_global.config.amy_external_fclose_hook = amy_sd_close;
     return ESP_OK;
 }
 
@@ -84,7 +132,12 @@ esp_err_t sd_card_list_dir(sd_file_entry_t *entries, int max_entries,
     while ((de = readdir(dir)) && *out_count < max_entries) {
         if (de->d_type != DT_REG) continue;
         const char *name = de->d_name;
+        if (name[0] == '.') continue;  /* ._ AppleDouble and other hidden metadata */
         if (!is_wav_ext(name) && !is_sf2_ext(name)) continue;
+        if (strlen(name) >= SD_MAX_FILENAME) {
+            ESP_LOGW(SD_TAG, "Skipping filename over 120 bytes: %s", name);
+            continue;
+        }
 
         char full[256];
         snprintf(full, sizeof(full), "/sdcard/%s", name);
@@ -104,16 +157,63 @@ esp_err_t sd_card_list_dir(sd_file_entry_t *entries, int max_entries,
     return ESP_OK;
 }
 
-/* ── STUBS ── */
-const char *sd_card_get_loaded_name(uint8_t bank) { (void)bank; return ""; }
-uint8_t sd_card_get_loaded_bank(void) { return 0; }
+/* ── WAV FILE PRESETS ── */
+esp_err_t sd_card_load_dj_wav(const char *filename, uint8_t bank)
+{
+    if (!s_sd_mounted || !filename || bank >= 4) return ESP_ERR_INVALID_ARG;
+    if (strstr(filename, "..") || strchr(filename, '/')) return ESP_ERR_INVALID_ARG;
+    if (!is_wav_ext(filename)) return ESP_ERR_NOT_SUPPORTED;
+
+    char path[sizeof(amy_global.transfer_filename)];
+    int written = snprintf(path, sizeof(path), "/sdcard/%s", filename);
+    if (written < 0 || written >= (int)sizeof(path)) return ESP_ERR_INVALID_SIZE;
+
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ESP_LOGE(SD_TAG, "WAV not found: %s (%s)", path, strerror(errno));
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    amy_global.transfer_stored_bytes = 60;
+    amy_global.transfer_file_handle = sd_card_get_wav_preset(bank);
+    strncpy(amy_global.transfer_filename, path,
+            sizeof(amy_global.transfer_filename) - 1);
+    amy_global.transfer_filename[sizeof(amy_global.transfer_filename) - 1] = '\0';
+    if (!pcm_load_file()) {
+        ESP_LOGE(SD_TAG, "WAV open/header failed: %s", path);
+        return ESP_FAIL;
+    }
+
+    strncpy(s_loaded_name[bank], filename, SD_MAX_FILENAME - 1);
+    s_loaded_name[bank][SD_MAX_FILENAME - 1] = '\0';
+    s_loaded_bank = bank;
+    ESP_LOGI(SD_TAG, "WAV bank %u preset %u: %s", bank,
+             sd_card_get_wav_preset(bank), filename);
+    return ESP_OK;
+}
+
+esp_err_t sd_card_load_wav(const char *filename, uint8_t bank)
+{
+    (void)filename;
+    (void)bank;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+uint16_t sd_card_get_wav_preset(uint8_t bank)
+{
+    return (uint16_t)(SD_WAV_PRESET_BASE + bank);
+}
+
+const char *sd_card_get_loaded_name(uint8_t bank)
+{
+    return bank < 4 ? s_loaded_name[bank] : "";
+}
+
+uint8_t sd_card_get_loaded_bank(void) { return s_loaded_bank; }
 uint8_t sd_card_get_loaded_program(void) { return 0; }
 uint8_t sd_card_get_preset_count(void) { return 0; }
 const char *sd_card_get_preset_name(uint8_t idx) { (void)idx; return ""; }
 uint8_t sd_card_get_slot_program(uint8_t slot) { (void)slot; return 0; }
-esp_err_t sd_card_load_wav(const char *filename, uint8_t bank) {
-    (void)filename; (void)bank; return ESP_FAIL;
-}
 esp_err_t sd_card_load_sf2(const char *filename, uint8_t bank, uint8_t idx) {
     (void)filename; (void)bank; (void)idx; return ESP_FAIL;
 }

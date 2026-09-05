@@ -58,6 +58,13 @@
 #define CMD_HP_STATUS          0x52  /* Board C→A: + plugged(1): 1=HP plugged, 0=speaker */
 #define CMD_SET_USB_AUDIO      0x53  /* Board A→C: + enabled(1), persist and reboot into USB role */
 #define CMD_SET_USB_VOL        0x54  /* Board A→C: + vol_pct(1): USB speaker volume 0-100 */
+#define CMD_DJ_LOAD            0x55  /* Board A→C: + deck(1)+fname_len(1)+fname(N) */
+#define CMD_DJ_TRANSPORT       0x56  /* Board A→C: + deck(1)+playing(1) */
+#define CMD_DJ_MIX             0x57  /* Board A→C: + param(1)+value(1), value 0-100 */
+
+#define DJ_MIX_CROSSFADER      0x00
+#define DJ_MIX_MASTER          0x01
+#define DJ_MIX_EQ_TILT         0x02
 
 #define CMD_ACK_KEYPRESS       0xFD  /* Board C → A: ack for note on/off, + note(1) (legacy, deprecated) */
 #define CMD_PING               0xFF  /* connection check → PONG */

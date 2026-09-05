@@ -380,8 +380,17 @@ int pcm_load_file() {
     memory_preset->file_handle = handle;
     memory_preset->sample_ram = malloc_caps(buffer_frames * info.channels * sizeof(int16_t),
                                                      amy_global.config.ram_caps_sample);
+    if (memory_preset->sample_ram == NULL) {
+        fprintf(stderr, "No RAM left for file stream buffer\n");
+        amy_global.config.amy_external_fclose_hook(handle);
+        memorypcm_ll_start = new_preset_pointer->next;
+        free(new_preset_pointer);
+        return 0;
+    }
     new_preset_pointer->preset = memory_preset;
-    //fprintf(stderr, "read file %s frames %ld channels %d preset %d handle %ld\n", filename, total_frames, info.channels, preset_number, handle);
+    printf("[AMY PCM] preset=%u rate=%lu channels=%u frames=%lu file=%s\n",
+           preset_number, (unsigned long)info.sample_rate, info.channels,
+           (unsigned long)total_frames, filename);
     return 1;
 }
 
@@ -430,6 +439,9 @@ void pcm_unload_preset(uint16_t preset_number) {
         if((*preset_pointer)->preset_number == preset_number) {
             memorypcm_ll_t *next = (*preset_pointer)->next;
             fclose_if_file((*preset_pointer)->preset);
+            if ((*preset_pointer)->preset->type == AMY_PCM_TYPE_FILE) {
+                free((*preset_pointer)->preset->sample_ram);
+            }
             // free the memory we allocated
             free((*preset_pointer));
             // close up the list

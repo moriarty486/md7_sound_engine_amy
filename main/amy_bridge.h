@@ -10,6 +10,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "esp_err.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,6 +35,12 @@ void amy_bridge_set_volume(uint8_t volume);
 void amy_bridge_set_sustain(bool on);
 void amy_bridge_set_octave(int8_t octave);
 void amy_bridge_pitch_bend(uint8_t lo, uint8_t hi);
+
+/* ── DJ decks (file-backed WAV presets on SD) ───── */
+esp_err_t amy_bridge_dj_load(uint8_t deck, const char *filename);
+void amy_bridge_dj_transport(uint8_t deck, bool playing);
+void amy_bridge_dj_set_mix(uint8_t param, uint8_t value);
+uint8_t amy_bridge_dj_playing_mask(void);
 
 /* ── Drum & Sequencer (synth 10 + AMY internal sequencer) ── */
 void amy_bridge_drum_note_on(uint8_t drum_note, uint8_t velocity);

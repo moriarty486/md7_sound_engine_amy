@@ -64,7 +64,7 @@ extern const uint32_t pcm_wavetable_len;
 #define AMY_MCU
 #endif
 
-#define MAX_FILENAME_LEN 127
+#define MAX_FILENAME_LEN 256
 
 
 

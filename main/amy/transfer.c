@@ -768,7 +768,10 @@ int wave_parse_header(uint32_t handle, wave_info_t *info, uint32_t *data_bytes) 
             uint16_t audio_format = read_u16_le(fmt_chunk);
             tmp_info.channels = read_u16_le(fmt_chunk + 2);
             tmp_info.sample_rate = read_u32_le(fmt_chunk + 4);
-            if (audio_format != 1 || tmp_info.channels == 0 || tmp_info.channels > 2) {
+            uint16_t bits_per_sample = read_u16_le(fmt_chunk + 14);
+            if (audio_format != 1 || bits_per_sample != 16 ||
+                tmp_info.sample_rate == 0 ||
+                tmp_info.channels == 0 || tmp_info.channels > 2) {
                 return 0;
             }
             if (!skip_bytes(handle, chunk_size - sizeof(fmt_chunk))) {

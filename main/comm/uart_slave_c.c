@@ -127,13 +127,14 @@ static esp_err_t uart_slave_send_pong(void)
     uint8_t usb_status;
     uint16_t usb_error;
     usb_audio_host_get_diagnostics(&usb_status, &usb_error);
-    uint8_t data[5];
+    uint8_t data[6];
     data[0] = 0;  /* CPU load */
     data[1] = 0;  /* no underrun */
     data[2] = usb_status;
     data[3] = (uint8_t)usb_error;
     data[4] = (uint8_t)(usb_error >> 8);
-    return uart_slave_send_framed_response(CMD_PONG, data, 5);
+    data[5] = amy_bridge_dj_playing_mask();
+    return uart_slave_send_framed_response(CMD_PONG, data, 6);
 }
 
 /* ── Beat pulse to Board A ────────────────────────────────── */
@@ -353,7 +354,7 @@ static void handle_command(const uint8_t *buf, int len)
                 if (entries[i].is_dir)  flags |= 0x04;
                 entry_data[0] = flags;
                 uint8_t name_len = (uint8_t)strlen(entries[i].name);
-                if (name_len > SD_MAX_FILENAME - 2) name_len = SD_MAX_FILENAME - 2;
+                if (name_len > SD_MAX_FILENAME - 1) name_len = SD_MAX_FILENAME - 1;
                 entry_data[1] = name_len;
                 memcpy(&entry_data[2], entries[i].name, name_len);
                 uart_slave_send_framed_response(CMD_SD_LIST_RESP,
@@ -397,13 +398,14 @@ static void handle_command(const uint8_t *buf, int len)
         }
 
         /* Send response: [bank][result][preset_cnt][name_len][name] */
-        uint8_t resp[3 + SD_MAX_FILENAME];
+        uint8_t resp[4 + SD_MAX_FILENAME];
         resp[0] = bank;
         resp[1] = (load_ret == ESP_OK) ? 0x00 : 0x01;
         resp[2] = sd_card_get_preset_count();
         const char *loaded = sd_card_get_loaded_name(bank);
         uint8_t nl = (uint8_t)strlen(loaded);
-        if (nl > SD_MAX_FILENAME - 3) nl = SD_MAX_FILENAME - 3;
+        if (nl > SD_MAX_FILENAME - 1) nl = SD_MAX_FILENAME - 1;
+        if (nl > UART_FRAME_MAX_DATA - 4) nl = UART_FRAME_MAX_DATA - 4;
         resp[3] = nl;
         memcpy(&resp[4], loaded, nl);
         printf("[SD_RESP] Sending SD_LOAD_RESP bank=%d name=\"%s\" nl=%d payload=%d\n",
@@ -455,6 +457,42 @@ static void handle_command(const uint8_t *buf, int len)
         printf("[SD_LIST_DBG] Sent OK\n");
         break;
     }
+
+    case CMD_DJ_LOAD: {
+        /* Payload: [deck(1)] [filename_len(1)] [filename(N)] */
+        if (len < 3) break;
+        uint8_t deck = buf[1];
+        uint8_t fname_len = buf[2];
+        if (deck > 1 || (int)(3 + fname_len) > len) break;
+
+        char fname[SD_MAX_FILENAME];
+        size_t copy_len = (fname_len < SD_MAX_FILENAME - 1)
+                          ? fname_len : SD_MAX_FILENAME - 1;
+        memcpy(fname, &buf[3], copy_len);
+        fname[copy_len] = '\0';
+
+        esp_err_t load_ret = amy_bridge_dj_load(deck, fname);
+        const char *loaded = load_ret == ESP_OK ? sd_card_get_loaded_name(deck) : fname;
+        uint8_t name_len = (uint8_t)strlen(loaded);
+        if (name_len > SD_MAX_FILENAME - 1) name_len = SD_MAX_FILENAME - 1;
+        if (name_len > UART_FRAME_MAX_DATA - 4) name_len = UART_FRAME_MAX_DATA - 4;
+        uint8_t resp[4 + SD_MAX_FILENAME];
+        resp[0] = deck;
+        resp[1] = load_ret == ESP_OK ? 0x00 : 0x01;
+        resp[2] = 0;
+        resp[3] = name_len;
+        memcpy(&resp[4], loaded, name_len);
+        uart_slave_send_framed_response(CMD_SD_LOAD_RESP, resp, 4 + name_len);
+        break;
+    }
+
+    case CMD_DJ_TRANSPORT:
+        if (len >= 3) amy_bridge_dj_transport(buf[1], buf[2] != 0);
+        break;
+
+    case CMD_DJ_MIX:
+        if (len >= 3) amy_bridge_dj_set_mix(buf[1], buf[2]);
+        break;
 
     /* ── Sequencer / Drum Commands ───────────── */
     case CMD_SET_BPM:

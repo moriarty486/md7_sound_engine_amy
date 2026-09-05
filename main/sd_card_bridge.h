@@ -14,11 +14,14 @@
 extern "C" {
 #endif
 
-/** Maximum filename length for directory listings */
-#define SD_MAX_FILENAME  64
+/** Filename buffer: up to 120 bytes plus NUL, within the 128-byte UART payload. */
+#define SD_MAX_FILENAME  121
 
 /** Maximum entries per directory listing response */
 #define SD_LIST_MAX_ENTRIES  32
+
+/** AMY file-backed PCM preset range reserved for SD WAV banks. */
+#define SD_WAV_PRESET_BASE   240
 
 /** File entry returned in a directory listing */
 typedef struct {
@@ -62,6 +65,12 @@ esp_err_t sd_card_list_dir(sd_file_entry_t *entries, int max_entries,
  * @return ESP_OK on success
  */
 esp_err_t sd_card_load_wav(const char *filename, uint8_t bank);
+
+/** Load a root-directory WAV as a file-backed DJ deck preset. */
+esp_err_t sd_card_load_dj_wav(const char *filename, uint8_t deck);
+
+/** Get the AMY PCM preset assigned to a WAV bank. */
+uint16_t sd_card_get_wav_preset(uint8_t bank);
 
 /**
  * Load a single preset from a SoundFont (.sf2) file.
