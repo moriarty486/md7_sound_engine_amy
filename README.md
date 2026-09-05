@@ -34,8 +34,11 @@ crossfader.
 
 Deck A and B use independent file handles and presets. Crossfader gain follows
 an equal-power curve, master level is applied before the shared AMY output, and
-EQ tilt spans approximately -9 dB to +9 dB. PONG status includes the active-deck
-bitmask so Board A can stop platter motion when a file reaches end-of-file.
+EQ tilt spans approximately -9 dB to +9 dB. Pause/resume retains each source
+frame. Signed platter scrub requests are converted using the WAV sample rate and
+a 33 1/3 RPM record model, then consumed inside AMY's render task to avoid
+concurrent `fseek`/`fread`. PONG status includes active-deck bits plus current and
+total source frames for progress display and end-of-file motor release.
 
 
 

@@ -2,6 +2,7 @@
 
 #include "amy.h"
 #include "transfer.h"
+#include <stdatomic.h>
 
 #ifdef __EMSCRIPTEN__
 #include "emscripten.h"
@@ -20,6 +21,10 @@ typedef struct {
     uint8_t channels;
     uint32_t file_handle;
     uint32_t file_bytes_remaining;
+    uint32_t file_data_offset;
+    uint32_t file_data_bytes;
+    _Atomic uint32_t current_frame;
+    _Atomic uint32_t pending_seek_frame_plus_one;
     int16_t * sample_ram;
     uint32_t length;
     uint32_t loopstart;
@@ -139,11 +144,24 @@ void pcm_note_on(uint16_t osc) {
                 wave_info_t info = {0};
                 uint32_t data_bytes = 0;
                 amy_global.config.amy_external_fseek_hook(preset->file_handle, 0);
-                if (wave_parse_header(preset->file_handle, &info, &data_bytes)) {
+                uint32_t data_offset = 0;
+                if (wave_parse_header(preset->file_handle, &info, &data_bytes,
+                                      &data_offset)) {
                     preset->channels = info.channels;
                     preset->samplerate = info.sample_rate;
                     preset->log2sr = log2f((float)info.sample_rate / ZERO_LOGFREQ_IN_HZ);
-                    preset->file_bytes_remaining = data_bytes;
+                    preset->file_data_offset = data_offset;
+                    preset->file_data_bytes = data_bytes;
+                    uint32_t frame = atomic_load_explicit(&preset->current_frame,
+                                                          memory_order_acquire);
+                    uint32_t total_frames = data_bytes / (info.channels * 2U);
+                    if (frame > total_frames) frame = total_frames;
+                    uint32_t byte_pos = frame * info.channels * 2U;
+                    amy_global.config.amy_external_fseek_hook(
+                        preset->file_handle, data_offset + byte_pos);
+                    preset->file_bytes_remaining = data_bytes - byte_pos;
+                    atomic_store_explicit(&preset->current_frame, frame,
+                                          memory_order_release);
                 } else {
                     amy_global.config.amy_external_fclose_hook(preset->file_handle);
                 }
@@ -221,6 +239,20 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
         float playback_freq = freq_of_logfreq(preset->log2sr + logfreq);
         uint32_t sample_length = preset->length;
         if (preset->type == AMY_PCM_TYPE_FILE) {
+            uint32_t seek_plus_one = atomic_exchange_explicit(
+                &preset->pending_seek_frame_plus_one, 0, memory_order_acq_rel);
+            if (seek_plus_one != 0) {
+                uint32_t frame = seek_plus_one - 1U;
+                uint32_t total_frames = preset->file_data_bytes /
+                                        (preset->channels * 2U);
+                if (frame > total_frames) frame = total_frames;
+                uint32_t byte_pos = frame * preset->channels * 2U;
+                amy_global.config.amy_external_fseek_hook(
+                    preset->file_handle, preset->file_data_offset + byte_pos);
+                preset->file_bytes_remaining = preset->file_data_bytes - byte_pos;
+                atomic_store_explicit(&preset->current_frame, frame,
+                                      memory_order_release);
+            }
             float frames_per_output = playback_freq / (float)AMY_SAMPLE_RATE;
             uint32_t frames_needed = (uint32_t)ceilf(frames_per_output * AMY_BLOCK_SIZE) + 1;
             uint32_t max_frames = AMY_BLOCK_SIZE * PCM_FILE_BUFFER_MULT;
@@ -228,6 +260,8 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                 frames_needed = max_frames;
             }
             sample_length = fill_sample_from_file(preset, frames_needed);
+            atomic_fetch_add_explicit(&preset->current_frame, sample_length,
+                                      memory_order_release);
             if(sample_length != frames_needed) {
                 // reached end of file
                 synth[osc]->status = SYNTH_OFF;
@@ -346,7 +380,8 @@ int pcm_load_file() {
     }
     wave_info_t info = {0};
     uint32_t data_bytes = 0;
-    if (!wave_parse_header(handle, &info, &data_bytes)) {
+    uint32_t data_offset = 0;
+    if (!wave_parse_header(handle, &info, &data_bytes, &data_offset)) {
         fprintf(stderr, "Could not parse WAVE file %s\n", filename);
         amy_global.config.amy_external_fclose_hook(handle);
         return 0;
@@ -377,6 +412,10 @@ int pcm_load_file() {
     memory_preset->length = total_frames;
     memory_preset->type = AMY_PCM_TYPE_FILE;
     memory_preset->file_bytes_remaining = total_frames * info.channels * 2;
+    memory_preset->file_data_offset = data_offset;
+    memory_preset->file_data_bytes = data_bytes;
+    atomic_init(&memory_preset->current_frame, 0);
+    atomic_init(&memory_preset->pending_seek_frame_plus_one, 0);
     memory_preset->file_handle = handle;
     memory_preset->sample_ram = malloc_caps(buffer_frames * info.channels * sizeof(int16_t),
                                                      amy_global.config.ram_caps_sample);
@@ -391,6 +430,33 @@ int pcm_load_file() {
     printf("[AMY PCM] preset=%u rate=%lu channels=%u frames=%lu file=%s\n",
            preset_number, (unsigned long)info.sample_rate, info.channels,
            (unsigned long)total_frames, filename);
+    return 1;
+}
+
+int pcm_seek_file_preset(uint16_t preset_number, uint32_t frame)
+{
+    memorypcm_preset_t *preset = get_preset_for_preset_number(preset_number, NULL);
+    if (!preset || preset->type != AMY_PCM_TYPE_FILE || preset->channels == 0) return 0;
+    uint32_t total_frames = preset->file_data_bytes / (preset->channels * 2U);
+    if (frame > total_frames) frame = total_frames;
+    atomic_store_explicit(&preset->current_frame, frame, memory_order_release);
+    atomic_store_explicit(&preset->pending_seek_frame_plus_one, frame + 1U,
+                          memory_order_release);
+    return 1;
+}
+
+int pcm_get_file_progress(uint16_t preset_number, uint32_t *current_frame,
+                          uint32_t *total_frames, uint32_t *sample_rate)
+{
+    memorypcm_preset_t *preset = get_preset_for_preset_number(preset_number, NULL);
+    if (!preset || preset->type != AMY_PCM_TYPE_FILE || preset->channels == 0) return 0;
+    uint32_t total = preset->file_data_bytes / (preset->channels * 2U);
+    uint32_t current = atomic_load_explicit(&preset->current_frame,
+                                            memory_order_acquire);
+    if (current > total) current = total;
+    if (current_frame) *current_frame = current;
+    if (total_frames) *total_frames = total;
+    if (sample_rate) *sample_rate = preset->samplerate;
     return 1;
 }
 

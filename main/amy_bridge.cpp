@@ -530,6 +530,12 @@ void amy_bridge_dj_transport(uint8_t deck, bool playing)
     }
     if (!s_dj_loaded[deck]) return;
 
+    uint32_t current = 0, total = 0;
+    uint16_t preset = sd_card_get_wav_preset(deck);
+    if (pcm_get_file_progress(preset, &current, &total, NULL) &&
+        total > 0 && current >= total) {
+        pcm_seek_file_preset(preset, 0);
+    }
     dj_reset_deck(deck);
     amy_event event = amy_default_event();
     event.time = amy_sysclock() + 1;
@@ -559,6 +565,27 @@ void amy_bridge_dj_set_mix(uint8_t param, uint8_t value)
         event.eq_h = tilt_db;
         amy_add_event(&event);
     }
+}
+
+void amy_bridge_dj_scrub(uint8_t deck, int16_t delta_centidegrees)
+{
+    if (deck >= DJ_DECK_COUNT || !s_dj_loaded[deck] || delta_centidegrees == 0) return;
+    uint32_t current = 0, total = 0, sample_rate = 0;
+    uint16_t preset = sd_card_get_wav_preset(deck);
+    if (!pcm_get_file_progress(preset, &current, &total, &sample_rate)) return;
+    int64_t delta_frames = ((int64_t)delta_centidegrees * sample_rate) / 20000LL;
+    int64_t target = (int64_t)current + delta_frames;
+    if (target < 0) target = 0;
+    if (target > total) target = total;
+    pcm_seek_file_preset(preset, (uint32_t)target);
+}
+
+bool amy_bridge_dj_get_progress(uint8_t deck, uint32_t *current_frame,
+                                uint32_t *total_frames)
+{
+    if (deck >= DJ_DECK_COUNT || !s_dj_loaded[deck]) return false;
+    return pcm_get_file_progress(sd_card_get_wav_preset(deck), current_frame,
+                                 total_frames, NULL) != 0;
 }
 
 uint8_t amy_bridge_dj_playing_mask(void)

@@ -127,14 +127,27 @@ static esp_err_t uart_slave_send_pong(void)
     uint8_t usb_status;
     uint16_t usb_error;
     usb_audio_host_get_diagnostics(&usb_status, &usb_error);
-    uint8_t data[6];
+    uint8_t data[22] = {0};
     data[0] = 0;  /* CPU load */
     data[1] = 0;  /* no underrun */
     data[2] = usb_status;
     data[3] = (uint8_t)usb_error;
     data[4] = (uint8_t)(usb_error >> 8);
     data[5] = amy_bridge_dj_playing_mask();
-    return uart_slave_send_framed_response(CMD_PONG, data, 6);
+    for (uint8_t deck = 0; deck < 2; deck++) {
+        uint32_t current = 0, total = 0;
+        amy_bridge_dj_get_progress(deck, &current, &total);
+        uint8_t offset = (uint8_t)(6 + deck * 8);
+        data[offset + 0] = (uint8_t)current;
+        data[offset + 1] = (uint8_t)(current >> 8);
+        data[offset + 2] = (uint8_t)(current >> 16);
+        data[offset + 3] = (uint8_t)(current >> 24);
+        data[offset + 4] = (uint8_t)total;
+        data[offset + 5] = (uint8_t)(total >> 8);
+        data[offset + 6] = (uint8_t)(total >> 16);
+        data[offset + 7] = (uint8_t)(total >> 24);
+    }
+    return uart_slave_send_framed_response(CMD_PONG, data, sizeof(data));
 }
 
 /* ── Beat pulse to Board A ────────────────────────────────── */
@@ -492,6 +505,13 @@ static void handle_command(const uint8_t *buf, int len)
 
     case CMD_DJ_MIX:
         if (len >= 3) amy_bridge_dj_set_mix(buf[1], buf[2]);
+        break;
+
+    case CMD_DJ_SCRUB:
+        if (len >= 4) {
+            int16_t delta = (int16_t)(((uint16_t)buf[2] << 8) | buf[3]);
+            amy_bridge_dj_scrub(buf[1], delta);
+        }
         break;
 
     /* ── Sequencer / Drum Commands ───────────── */

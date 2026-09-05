@@ -61,6 +61,7 @@
 #define CMD_DJ_LOAD            0x55  /* Board A→C: + deck(1)+fname_len(1)+fname(N) */
 #define CMD_DJ_TRANSPORT       0x56  /* Board A→C: + deck(1)+playing(1) */
 #define CMD_DJ_MIX             0x57  /* Board A→C: + param(1)+value(1), value 0-100 */
+#define CMD_DJ_SCRUB           0x58  /* Board A→C: + deck(1)+signed_delta_cdeg(2) */
 
 #define DJ_MIX_CROSSFADER      0x00
 #define DJ_MIX_MASTER          0x01

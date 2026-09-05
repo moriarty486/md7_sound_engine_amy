@@ -40,7 +40,10 @@ void amy_bridge_pitch_bend(uint8_t lo, uint8_t hi);
 esp_err_t amy_bridge_dj_load(uint8_t deck, const char *filename);
 void amy_bridge_dj_transport(uint8_t deck, bool playing);
 void amy_bridge_dj_set_mix(uint8_t param, uint8_t value);
+void amy_bridge_dj_scrub(uint8_t deck, int16_t delta_centidegrees);
 uint8_t amy_bridge_dj_playing_mask(void);
+bool amy_bridge_dj_get_progress(uint8_t deck, uint32_t *current_frame,
+                                uint32_t *total_frames);
 
 /* ── Drum & Sequencer (synth 10 + AMY internal sequencer) ── */
 void amy_bridge_drum_note_on(uint8_t drum_note, uint8_t velocity);

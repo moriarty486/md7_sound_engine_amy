@@ -738,7 +738,8 @@ static int skip_bytes(uint32_t handle, uint32_t len) {
     return 1;
 }
 
-int wave_parse_header(uint32_t handle, wave_info_t *info, uint32_t *data_bytes) {
+int wave_parse_header(uint32_t handle, wave_info_t *info, uint32_t *data_bytes,
+                      uint32_t *data_offset) {
     if (info == NULL || data_bytes == NULL) {
         return 0;
     }
@@ -750,6 +751,7 @@ int wave_parse_header(uint32_t handle, wave_info_t *info, uint32_t *data_bytes) 
         return 0;
     }
     uint8_t fmt_found = 0;
+    uint32_t offset = sizeof(riff_header);
     wave_info_t tmp_info = {0};
     while (1) {
         uint8_t chunk_header[8];
@@ -757,6 +759,7 @@ int wave_parse_header(uint32_t handle, wave_info_t *info, uint32_t *data_bytes) 
             return 0;
         }
         uint32_t chunk_size = read_u32_le(chunk_header + 4);
+        offset += sizeof(chunk_header);
         if (memcmp(chunk_header, "fmt ", 4) == 0) {
             if (chunk_size < 16) {
                 return 0;
@@ -777,10 +780,12 @@ int wave_parse_header(uint32_t handle, wave_info_t *info, uint32_t *data_bytes) 
             if (!skip_bytes(handle, chunk_size - sizeof(fmt_chunk))) {
                 return 0;
             }
+            offset += chunk_size;
             if (chunk_size & 1) {
                 if (!skip_bytes(handle, 1)) {
                     return 0;
                 }
+                offset++;
             }
             fmt_found = 1;
             continue;
@@ -791,15 +796,18 @@ int wave_parse_header(uint32_t handle, wave_info_t *info, uint32_t *data_bytes) 
             }
             *info = tmp_info;
             *data_bytes = chunk_size;
+            if (data_offset) *data_offset = offset;
             return 1;
         }
         if (!skip_bytes(handle, chunk_size)) {
             return 0;
         }
+        offset += chunk_size;
         if (chunk_size & 1) {
             if (!skip_bytes(handle, 1)) {
                 return 0;
             }
+            offset++;
         }
     }
     return 0;
