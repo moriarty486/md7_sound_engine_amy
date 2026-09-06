@@ -27,12 +27,16 @@ static char s_loaded_name[4][SD_MAX_FILENAME];
 static uint8_t s_loaded_bank;
 
 #define AMY_SD_MAX_OPEN_FILES 5
+#define AMY_SD_STREAM_BUFFER_BYTES (16 * 1024)
 static FILE *s_amy_files[AMY_SD_MAX_OPEN_FILES];
 
 static uint32_t amy_sd_open(char *filename, const char *mode)
 {
     FILE *file = fopen(filename, mode);
     if (!file) return 0;
+    if (mode[0] == 'r') {
+        setvbuf(file, NULL, _IOFBF, AMY_SD_STREAM_BUFFER_BYTES);
+    }
     for (uint32_t handle = 1; handle < AMY_SD_MAX_OPEN_FILES; handle++) {
         if (!s_amy_files[handle]) {
             s_amy_files[handle] = file;

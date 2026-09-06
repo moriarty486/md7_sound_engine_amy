@@ -1,5 +1,6 @@
 #include "usb_audio_host.h"
 
+#include <inttypes.h>
 #include <stdatomic.h>
 #include <string.h>
 #include "esp_log.h"
@@ -18,6 +19,7 @@ static const char *TAG = "USB_AUDIO";
 #define USB_AUDIO_NVS_NAMESPACE "system"
 #define USB_AUDIO_NVS_KEY       "usb_audio"
 #define USB_AUDIO_SAMPLE_RATE   48000U
+#define USB_AUDIO_FALLBACK_RATE 44100U
 #define USB_AUDIO_CHANNELS      2U
 #define USB_AUDIO_BITS          16U
 #define USB_AUDIO_SUBFRAME_SIZE 2U
@@ -46,6 +48,12 @@ typedef struct {
     uint16_t bytes;
     uint8_t data[USB_AUDIO_BLOCK_BYTES];
 } usb_audio_block_t;
+
+typedef struct {
+    int64_t next_position;
+    int16_t previous[USB_AUDIO_CHANNELS];
+    bool has_previous;
+} usb_audio_resampler_t;
 
 typedef enum {
     USB_AUDIO_EVENT_DRIVER,
@@ -77,6 +85,8 @@ static atomic_bool s_streaming;
 static atomic_uint s_diagnostics;
 static atomic_uint s_dropped_blocks;
 static atomic_uchar s_volume = 100;
+static atomic_uint s_stream_sample_rate = USB_AUDIO_SAMPLE_RATE;
+static usb_audio_resampler_t s_resampler;
 
 static void set_status(uint8_t status, esp_err_t error)
 {
@@ -102,6 +112,64 @@ static bool alt_supports_rate(const uac_host_dev_alt_param_t *alt,
         if (alt->sample_freq[i] == sample_rate) return true;
     }
     return false;
+}
+
+static void reset_resampler(void)
+{
+    memset(&s_resampler, 0, sizeof(s_resampler));
+}
+
+static int16_t interpolate_sample(int16_t first, int16_t second,
+                                  uint32_t fraction, uint32_t denominator)
+{
+    int64_t value = (int64_t)first * (denominator - fraction) +
+                    (int64_t)second * fraction;
+    value += value >= 0 ? denominator / 2 : -(int64_t)(denominator / 2);
+    return (int16_t)(value / denominator);
+}
+
+static size_t resample_48k_to_44k1(const int16_t *input, size_t input_frames,
+                                   int16_t *output, size_t output_capacity)
+{
+    int64_t position = s_resampler.next_position;
+    size_t output_frames = 0;
+
+    while (output_frames < output_capacity) {
+        const int16_t *first;
+        const int16_t *second;
+        uint32_t fraction;
+
+        if (position < 0) {
+            if (!s_resampler.has_previous) break;
+            first = s_resampler.previous;
+            second = input;
+            fraction = (uint32_t)(position + USB_AUDIO_FALLBACK_RATE);
+        } else {
+            size_t frame = (size_t)(position / USB_AUDIO_FALLBACK_RATE);
+            fraction = (uint32_t)(position % USB_AUDIO_FALLBACK_RATE);
+            if (frame >= input_frames ||
+                    (fraction != 0 && frame + 1 >= input_frames)) break;
+            first = input + frame * USB_AUDIO_CHANNELS;
+            second = fraction ? first + USB_AUDIO_CHANNELS : first;
+        }
+
+        for (size_t channel = 0; channel < USB_AUDIO_CHANNELS; channel++) {
+            output[output_frames * USB_AUDIO_CHANNELS + channel] =
+                interpolate_sample(first[channel], second[channel], fraction,
+                                   USB_AUDIO_FALLBACK_RATE);
+        }
+        output_frames++;
+        position += USB_AUDIO_SAMPLE_RATE;
+    }
+
+    s_resampler.next_position = position -
+                                (int64_t)input_frames * USB_AUDIO_FALLBACK_RATE;
+    for (size_t channel = 0; channel < USB_AUDIO_CHANNELS; channel++) {
+        s_resampler.previous[channel] =
+            input[(input_frames - 1) * USB_AUDIO_CHANNELS + channel];
+    }
+    s_resampler.has_previous = true;
+    return output_frames;
 }
 
 static void uac_device_callback(uac_host_device_handle_t handle,
@@ -165,6 +233,7 @@ static esp_err_t open_speaker(uint8_t addr, uint8_t iface_num)
     }
 
     uac_host_dev_alt_param_t selected = {0};
+    uint32_t selected_rate = 0;
     bool found = false;
     for (uint8_t alt = 1; alt <= info.iface_alt_num; alt++) {
         uac_host_dev_alt_param_t candidate;
@@ -174,15 +243,23 @@ static esp_err_t open_speaker(uint8_t addr, uint8_t iface_num)
         if (candidate.format == UAC_TYPE_I_PCM &&
             candidate.channels == USB_AUDIO_CHANNELS &&
             candidate.bit_resolution == USB_AUDIO_BITS &&
-            candidate.subframe_size == USB_AUDIO_SUBFRAME_SIZE &&
-            alt_supports_rate(&candidate, USB_AUDIO_SAMPLE_RATE)) {
-            selected = candidate;
-            found = true;
-            break;
+            candidate.subframe_size == USB_AUDIO_SUBFRAME_SIZE) {
+            if (alt_supports_rate(&candidate, USB_AUDIO_SAMPLE_RATE)) {
+                selected = candidate;
+                selected_rate = USB_AUDIO_SAMPLE_RATE;
+                found = true;
+                break;
+            }
+            if (!found && alt_supports_rate(&candidate,
+                                             USB_AUDIO_FALLBACK_RATE)) {
+                selected = candidate;
+                selected_rate = USB_AUDIO_FALLBACK_RATE;
+                found = true;
+            }
         }
     }
     if (!found) {
-        ESP_LOGE(TAG, "Speaker lacks 48kHz/16-bit/stereo PCM");
+        ESP_LOGE(TAG, "Speaker lacks 48/44.1kHz 16-bit stereo PCM");
         set_error_status(USB_AUDIO_STATUS_UNSUPPORTED,
                          ESP_ERR_NOT_SUPPORTED);
         ret = ESP_ERR_NOT_SUPPORTED;
@@ -192,7 +269,7 @@ static esp_err_t open_speaker(uint8_t addr, uint8_t iface_num)
     const uac_host_stream_config_t stream_config = {
         .channels = selected.channels,
         .bit_resolution = selected.bit_resolution,
-        .sample_freq = USB_AUDIO_SAMPLE_RATE,
+        .sample_freq = selected_rate,
         .flags = 0,
     };
     ret = uac_host_device_start(handle, &stream_config);
@@ -212,11 +289,14 @@ static esp_err_t open_speaker(uint8_t addr, uint8_t iface_num)
     }
 
     xQueueReset(s_pcm_queue);
+    reset_resampler();
+    atomic_store_explicit(&s_stream_sample_rate, selected_rate,
+                          memory_order_relaxed);
     s_speaker = handle;
     atomic_store_explicit(&s_streaming, true, memory_order_release);
     set_status(USB_AUDIO_STATUS_STREAMING, ESP_OK);
-    ESP_LOGI(TAG, "USB speaker active: 48kHz 16-bit stereo, volume %u%%",
-             volume);
+    ESP_LOGI(TAG, "USB speaker active: %" PRIu32 "Hz 16-bit stereo, volume %u%%",
+             selected_rate, volume);
     return ESP_OK;
 
 fail:
@@ -436,8 +516,22 @@ bool usb_audio_host_write(const int16_t *samples, size_t bytes)
     if (!samples || bytes != USB_AUDIO_BLOCK_BYTES || !s_pcm_queue ||
         !atomic_load_explicit(&s_streaming, memory_order_acquire)) return false;
 
-    usb_audio_block_t block = { .bytes = (uint16_t)bytes };
-    memcpy(block.data, samples, bytes);
+    usb_audio_block_t block = {0};
+    uint32_t sample_rate = atomic_load_explicit(&s_stream_sample_rate,
+                                                 memory_order_relaxed);
+    if (sample_rate == USB_AUDIO_SAMPLE_RATE) {
+        block.bytes = (uint16_t)bytes;
+        memcpy(block.data, samples, bytes);
+    } else if (sample_rate == USB_AUDIO_FALLBACK_RATE) {
+        size_t input_frames = bytes / (USB_AUDIO_CHANNELS * sizeof(int16_t));
+        size_t output_frames = resample_48k_to_44k1(
+            samples, input_frames, (int16_t *)block.data,
+            sizeof(block.data) / (USB_AUDIO_CHANNELS * sizeof(int16_t)));
+        if (!output_frames) return false;
+        block.bytes = output_frames * USB_AUDIO_CHANNELS * sizeof(int16_t);
+    } else {
+        return false;
+    }
     while (atomic_load_explicit(&s_streaming, memory_order_acquire)) {
         if (xQueueSend(s_pcm_queue, &block, pdMS_TO_TICKS(20)) == pdTRUE) {
             return true;

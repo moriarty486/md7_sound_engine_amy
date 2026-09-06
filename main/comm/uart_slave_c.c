@@ -150,6 +150,25 @@ static esp_err_t uart_slave_send_pong(void)
     return uart_slave_send_framed_response(CMD_PONG, data, sizeof(data));
 }
 
+static esp_err_t uart_slave_send_dj_status(void)
+{
+    uint8_t data[17] = { amy_bridge_dj_playing_mask() };
+    for (uint8_t deck = 0; deck < 2; deck++) {
+        uint32_t current = 0, total = 0;
+        amy_bridge_dj_get_progress(deck, &current, &total);
+        uint8_t offset = (uint8_t)(1 + deck * 8);
+        data[offset + 0] = (uint8_t)current;
+        data[offset + 1] = (uint8_t)(current >> 8);
+        data[offset + 2] = (uint8_t)(current >> 16);
+        data[offset + 3] = (uint8_t)(current >> 24);
+        data[offset + 4] = (uint8_t)total;
+        data[offset + 5] = (uint8_t)(total >> 8);
+        data[offset + 6] = (uint8_t)(total >> 16);
+        data[offset + 7] = (uint8_t)(total >> 24);
+    }
+    return uart_slave_send_framed_response(CMD_DJ_STATUS, data, sizeof(data));
+}
+
 /* ── Beat pulse to Board A ────────────────────────────────── */
 esp_err_t uart_slave_c_send_beat(uint8_t step, uint8_t total_steps)
 {
@@ -512,6 +531,10 @@ static void handle_command(const uint8_t *buf, int len)
             int16_t delta = (int16_t)(((uint16_t)buf[2] << 8) | buf[3]);
             amy_bridge_dj_scrub(buf[1], delta);
         }
+        break;
+
+    case CMD_DJ_STATUS:
+        uart_slave_send_dj_status();
         break;
 
     /* ── Sequencer / Drum Commands ───────────── */
