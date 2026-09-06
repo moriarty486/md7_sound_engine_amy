@@ -111,19 +111,22 @@ void es8388_init_i2c(void)
     es8388_write_reg(ES8388_DACCONTROL17, 0x90);   /* LD2LO=1, LI2LO=0 */
     es8388_write_reg(ES8388_DACCONTROL20, 0x90);   /* RD2RO=1, RI2RO=0 */
 
-    /* ── Static -6 dB headphone gain; maximize speaker OUT2 gain ── */
-    es8388_write_reg(ES8388_DACCONTROL24, 0x1A);   /* LOUT1 */
-    es8388_write_reg(ES8388_DACCONTROL25, 0x1A);   /* ROUT1 */
-    es8388_write_reg(ES8388_DACCONTROL26, 0x21);   /* LOUT2: +3 dB */
-    es8388_write_reg(ES8388_DACCONTROL27, 0x21);   /* ROUT2: +3 dB */
+    /* ── OUT1 at 0 dB, speaker OUT2 at +4.5 dB. ES8388 gain table:
+     *    0x00: -30 dB, 0x1E: 0 dB, 0x21: +4.5 dB (per esp-adf es8388 driver) ── */
+    es8388_write_reg(ES8388_DACCONTROL24, 0x21);   /* LOUT1: 0 dB */
+    es8388_write_reg(ES8388_DACCONTROL25, 0x21);   /* ROUT1: 0 dB */
+    es8388_write_reg(ES8388_DACCONTROL26, 0x21);   /* LOUT2: +4.5 dB */
+    es8388_write_reg(ES8388_DACCONTROL27, 0x21);   /* ROUT2: +4.5 dB */
 
     /* ── Datasheet-default click-free DAC power transitions ── */
     es8388_write_reg(ES8388_DACCONTROL6, 0x08);
 
-    /* ── Share the physical LRCK pin; keep DAC DC offset disabled ── */
+    /* ── Share the physical LRCK pin; keep DAC DC offset disabled.
+     * VROI = 1.5k (0x00) for the full-strength output reference:
+     * 40k (0x10) starves the OUT1 headphone driver under load. ── */
     es8388_write_reg(ES8388_DACCONTROL22, 0x00);
     es8388_write_reg(ES8388_DACCONTROL21, 0x80);
-    es8388_write_reg(ES8388_DACCONTROL23, 0x10);
+    es8388_write_reg(ES8388_DACCONTROL23, 0x00);
 
     /* ── Normal 3.5 V DAC output swing ── */
     es8388_write_reg(ES8388_DACCONTROL7, 0x00);
@@ -144,9 +147,9 @@ void es8388_init_i2c(void)
         { ES8388_DACCONTROL2, 0x02 }, { ES8388_DACCONTROL3, 0x26 },
         { ES8388_DACCONTROL6, 0x08 }, { ES8388_DACCONTROL7, 0x00 },
         { ES8388_DACCONTROL21, 0x80 },
-        { ES8388_DACCONTROL22, 0x00 }, { ES8388_DACCONTROL23, 0x10 },
-        { ES8388_DACCONTROL24, 0x1A },
-        { ES8388_DACCONTROL25, 0x1A }, { ES8388_DACCONTROL26, 0x21 },
+        { ES8388_DACCONTROL22, 0x00 }, { ES8388_DACCONTROL23, 0x00 },
+        { ES8388_DACCONTROL24, 0x21 },
+        { ES8388_DACCONTROL25, 0x21 }, { ES8388_DACCONTROL26, 0x21 },
         { ES8388_DACCONTROL27, 0x21 },
     };
     bool verified = true;

@@ -17,6 +17,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/gpio.h"
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
+#include "esp_adc/adc_oneshot.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
@@ -41,13 +44,63 @@ static void audio_power_prepare(void) {
 
 /* ─── Headphone detect task: report to Board A on change + 1s heartbeat ──
  *  Also switches the speaker amp (PIN_AMP_EN) off while headphones are
- *  plugged in and back on when they are removed. */
+ *  plugged in and back on when they are removed.
+ *  PIN_HP_DET is analog (GPIO2 = ADC1_CH1): voltage < 3.0 V means plugged. */
 static void hp_detect_task(void *param) {
-    bool last_plugged = !(gpio_get_level(PIN_HP_DET) == 0);
+    adc_oneshot_unit_handle_t adc_unit = NULL;
+    adc_cali_handle_t cali = NULL;
 
+    const adc_oneshot_unit_init_cfg_t unit_cfg = {
+        .unit_id = ADC_UNIT_1,
+        .ulp_mode = ADC_ULP_MODE_DISABLE,
+    };
+    const adc_oneshot_chan_cfg_t chan_cfg = {
+        .atten = ADC_ATTEN_DB_11,
+        .bitwidth = ADC_BITWIDTH_12,
+    };
+    if (adc_oneshot_new_unit(&unit_cfg, &adc_unit) != ESP_OK ||
+        adc_oneshot_config_channel(adc_unit, ADC_CHANNEL_1, &chan_cfg) != ESP_OK) {
+        ESP_LOGE(TAG, "HP detect ADC unavailable");
+        vTaskDelete(NULL);
+        return;
+    }
+
+    /* Float the pad so the internal pull-up cannot shift the measured voltage. */
+    gpio_set_pull_mode(PIN_HP_DET, GPIO_FLOATING);
+
+#if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
+    const adc_cali_curve_fitting_config_t cali_cfg = {
+        .unit_id = ADC_UNIT_1,
+        .chan = ADC_CHANNEL_1,
+        .atten = ADC_ATTEN_DB_11,
+        .bitwidth = ADC_BITWIDTH_12,
+    };
+    adc_cali_create_scheme_curve_fitting(&cali_cfg, &cali);
+#elif ADC_CALI_SCHEME_LINE_FITTING_SUPPORTED
+    const adc_cali_line_fitting_config_t cali_cfg = {
+        .unit_id = ADC_UNIT_1,
+        .chan = ADC_CHANNEL_1,
+        .atten = ADC_ATTEN_DB_11,
+        .bitwidth = ADC_BITWIDTH_12,
+    };
+    adc_cali_create_scheme_line_fitting(&cali_cfg, &cali);
+#endif
+
+    auto hp_voltage_mv = [&]() -> int {
+        int raw = 0;
+        if (adc_oneshot_read(adc_unit, ADC_CHANNEL_1, &raw) != ESP_OK) return 0;
+        if (cali) {
+            int mv = 0;
+            if (adc_cali_raw_to_voltage(cali, raw, &mv) == ESP_OK) return mv;
+        }
+        /* 11 dB attenuation: ~3100 mV full scale across the 12-bit range. */
+        return raw * 3100 / 4096;
+    };
+
+    bool last_plugged = hp_voltage_mv() < 3000;
     uint32_t last_sent_ms = 0;
     while (1) {
-        bool plugged = (gpio_get_level(PIN_HP_DET) == 0);  /* active-low switch */
+        bool plugged = hp_voltage_mv() < 3000;  /* <3.0 V = plugged in */
         uint32_t now_ms = esp_timer_get_time() / 1000;
         if (plugged != last_plugged) {
             last_plugged = plugged;

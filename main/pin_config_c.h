@@ -30,7 +30,7 @@
 
 /* ── Amplifier & Headphone ──────────────────────── */
 #define PIN_AMP_EN            42
-#define PIN_HP_DET            41
+#define PIN_HP_DET            2    /* ADC1_CH1 — analog jack-detect input */
 #define PIN_AVDD_EN           16
 
 

@@ -50,6 +50,7 @@ idf_component_register(
         usb_host_hid
         esp_ringbuf
         driver
+        esp_adc
         fatfs
         sdmmc
         vfs
