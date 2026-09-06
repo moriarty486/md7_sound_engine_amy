@@ -364,6 +364,16 @@ void amy_bridge_init(void)
 
 void amy_bridge_update(void)
 {
+    static int16_t mic_mono[AMY_BLOCK_SIZE];
+    static output_sample_type external_input[AMY_BLOCK_SIZE * AMY_NCHANS];
+    size_t mic_frames = usb_audio_host_read_mic(mic_mono, AMY_BLOCK_SIZE);
+    for (size_t frame = 0; frame < AMY_BLOCK_SIZE; frame++) {
+        output_sample_type sample = frame < mic_frames ? mic_mono[frame] : 0;
+        external_input[frame * AMY_NCHANS] = sample;
+        external_input[frame * AMY_NCHANS + 1] = sample;
+    }
+    amy_set_external_input_buffer(external_input);
+
     int16_t *buf = amy_update();
 
     if (usb_audio_host_is_streaming()) {

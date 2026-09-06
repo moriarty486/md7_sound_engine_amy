@@ -36,6 +36,7 @@
 /* C→C++ bridge — forwards commands to the AMY synth engine */
 #include "../amy_bridge.h"
 #include "../usb_audio_host.h"
+#include "../usb_headset_hid.h"
 
 /* ES8388 codec volume control */
 #include "../es8388_driver.h"
@@ -127,7 +128,7 @@ static esp_err_t uart_slave_send_pong(void)
     uint8_t usb_status;
     uint16_t usb_error;
     usb_audio_host_get_diagnostics(&usb_status, &usb_error);
-    uint8_t data[22] = {0};
+    uint8_t data[28] = {0};
     data[0] = 0;  /* CPU load */
     data[1] = 0;  /* no underrun */
     data[2] = usb_status;
@@ -147,6 +148,12 @@ static esp_err_t uart_slave_send_pong(void)
         data[offset + 6] = (uint8_t)(total >> 16);
         data[offset + 7] = (uint8_t)(total >> 24);
     }
+    data[22] = usb_audio_host_mic_is_streaming() ? 1 : 0;
+    data[23] = usb_audio_host_get_mic_level();
+    data[24] = usb_headset_hid_get_status();
+    data[25] = usb_headset_hid_get_report_count();
+    data[26] = usb_headset_hid_get_last_mask();
+    data[27] = usb_audio_host_get_volume();
     return uart_slave_send_framed_response(CMD_PONG, data, sizeof(data));
 }
 
@@ -181,6 +188,21 @@ esp_err_t uart_slave_c_send_hp_status(uint8_t plugged)
 {
     uint8_t data[1] = { plugged ? 1 : 0 };
     return uart_slave_send_framed_response(CMD_HP_STATUS, data, 1);
+}
+
+esp_err_t uart_slave_c_send_usb_headset_report(const uint8_t *report,
+                                                uint8_t report_len,
+                                                uint8_t volume)
+{
+    if (!report || report_len == 0 || report_len > 64) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    uint8_t data[66];
+    data[0] = report_len;
+    memcpy(&data[1], report, report_len);
+    data[report_len + 1] = volume;
+    return uart_slave_send_framed_response(CMD_USB_HEADSET_REPORT, data,
+                                            report_len + 2);
 }
 
 /* ── Debug helpers ────────────────────────────────────────── */

@@ -1,4 +1,5 @@
 #include "usb_audio_host.h"
+#include "usb_headset_hid.h"
 
 #include <inttypes.h>
 #include <stdatomic.h>
@@ -7,6 +8,7 @@
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/ringbuf.h"
 #include "freertos/task.h"
 #include "hal/usb_serial_jtag_ll.h"
 #include "nvs.h"
@@ -28,6 +30,10 @@ static const char *TAG = "USB_AUDIO";
 #define USB_AUDIO_EVENT_DEPTH   8U
 #define USB_AUDIO_UAC_BUFFER    4096U
 #define USB_AUDIO_UAC_THRESHOLD 1024U
+#define USB_AUDIO_MIC_CHANNELS  1U
+#define USB_AUDIO_MIC_BUFFER    8192U
+#define USB_AUDIO_MIC_THRESHOLD 512U
+#define USB_AUDIO_MIC_RING_SIZE 8192U
 #define USB_AUDIO_UAC_PRIO      (configMAX_PRIORITIES - 1)
 #define USB_AUDIO_MANAGER_PRIO  (configMAX_PRIORITIES - 2)
 #define USB_AUDIO_HOST_PRIO     (configMAX_PRIORITIES - 3)
@@ -81,7 +87,12 @@ static QueueHandle_t s_event_queue;
 static QueueHandle_t s_pcm_queue;
 static QueueSetHandle_t s_queue_set;
 static uac_host_device_handle_t s_speaker;
+static uac_host_device_handle_t s_microphone;
+static RingbufHandle_t s_mic_ring;
 static atomic_bool s_streaming;
+static atomic_bool s_mic_streaming;
+static atomic_bool s_mic_drain_pending;
+static atomic_uchar s_mic_level;
 static atomic_uint s_diagnostics;
 static atomic_uint s_dropped_blocks;
 static atomic_uchar s_volume = 100;
@@ -177,7 +188,12 @@ static void uac_device_callback(uac_host_device_handle_t handle,
 {
     (void)arg;
     if (event != UAC_HOST_DRIVER_EVENT_DISCONNECTED &&
-        event != UAC_HOST_DEVICE_EVENT_TRANSFER_ERROR) return;
+        event != UAC_HOST_DEVICE_EVENT_TRANSFER_ERROR &&
+        event != UAC_HOST_DEVICE_EVENT_RX_DONE) return;
+
+    if (event == UAC_HOST_DEVICE_EVENT_RX_DONE &&
+        atomic_exchange_explicit(&s_mic_drain_pending, true,
+                                 memory_order_acq_rel)) return;
 
     usb_audio_event_t queued = {
         .group = USB_AUDIO_EVENT_DEVICE,
@@ -186,14 +202,21 @@ static void uac_device_callback(uac_host_device_handle_t handle,
             .event = event,
         },
     };
-    xQueueSend(s_event_queue, &queued, 0);
+    BaseType_t sent = event == UAC_HOST_DRIVER_EVENT_DISCONNECTED
+        ? xQueueSendToFront(s_event_queue, &queued, 0)
+        : xQueueSend(s_event_queue, &queued, 0);
+    if (sent != pdTRUE && event == UAC_HOST_DEVICE_EVENT_RX_DONE) {
+        atomic_store_explicit(&s_mic_drain_pending, false,
+                              memory_order_release);
+    }
 }
 
 static void uac_driver_callback(uint8_t addr, uint8_t iface_num,
                                 uac_host_driver_event_t event, void *arg)
 {
     (void)arg;
-    if (event != UAC_HOST_DRIVER_EVENT_TX_CONNECTED) return;
+    if (event != UAC_HOST_DRIVER_EVENT_TX_CONNECTED &&
+        event != UAC_HOST_DRIVER_EVENT_RX_CONNECTED) return;
 
     usb_audio_event_t queued = {
         .group = USB_AUDIO_EVENT_DRIVER,
@@ -204,6 +227,75 @@ static void uac_driver_callback(uint8_t addr, uint8_t iface_num,
         },
     };
     xQueueSend(s_event_queue, &queued, 0);
+}
+
+static esp_err_t open_microphone(uint8_t addr, uint8_t iface_num)
+{
+    if (s_microphone != NULL) return ESP_ERR_INVALID_STATE;
+
+    const uac_host_device_config_t device_config = {
+        .addr = addr,
+        .iface_num = iface_num,
+        .buffer_size = USB_AUDIO_MIC_BUFFER,
+        .buffer_threshold = USB_AUDIO_MIC_THRESHOLD,
+        .callback = uac_device_callback,
+        .callback_arg = NULL,
+    };
+    uac_host_device_handle_t handle = NULL;
+    esp_err_t ret = uac_host_device_open(&device_config, &handle);
+    if (ret != ESP_OK) return ret;
+
+    uac_host_dev_info_t info;
+    ret = uac_host_get_device_info(handle, &info);
+    if (ret != ESP_OK) goto fail;
+
+    uac_host_dev_alt_param_t selected = {0};
+    bool found = false;
+    for (uint8_t alt = 1; alt <= info.iface_alt_num; alt++) {
+        uac_host_dev_alt_param_t candidate;
+        if (uac_host_get_device_alt_param(handle, alt, &candidate) != ESP_OK) {
+            continue;
+        }
+        if (candidate.format != UAC_TYPE_I_PCM ||
+            candidate.channels != USB_AUDIO_MIC_CHANNELS ||
+            candidate.bit_resolution != USB_AUDIO_BITS ||
+            candidate.subframe_size != USB_AUDIO_SUBFRAME_SIZE) continue;
+
+        if (alt_supports_rate(&candidate, USB_AUDIO_SAMPLE_RATE)) {
+            selected = candidate;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        ret = ESP_ERR_NOT_SUPPORTED;
+        goto fail;
+    }
+
+    const uac_host_stream_config_t stream_config = {
+        .channels = selected.channels,
+        .bit_resolution = selected.bit_resolution,
+        .sample_freq = USB_AUDIO_SAMPLE_RATE,
+        .flags = 0,
+    };
+    ret = uac_host_device_start(handle, &stream_config);
+    if (ret != ESP_OK) goto fail;
+
+    esp_err_t mute_ret = uac_host_device_set_mute(handle, false);
+    if (mute_ret != ESP_OK && mute_ret != ESP_ERR_NOT_SUPPORTED) {
+        ESP_LOGW(TAG, "Mic unmute failed: %s", esp_err_to_name(mute_ret));
+    }
+
+    s_microphone = handle;
+    atomic_store_explicit(&s_mic_level, 0, memory_order_relaxed);
+    atomic_store_explicit(&s_mic_streaming, true, memory_order_release);
+    ESP_LOGI(TAG, "USB microphone active: %uHz 16-bit mono",
+             USB_AUDIO_SAMPLE_RATE);
+    return ESP_OK;
+
+fail:
+    uac_host_device_close(handle);
+    return ret;
 }
 
 static esp_err_t open_speaker(uint8_t addr, uint8_t iface_num)
@@ -315,6 +407,58 @@ static void close_speaker(uac_host_device_handle_t handle)
     ESP_LOGW(TAG, "USB speaker disconnected");
 }
 
+static void clear_mic_ring(void)
+{
+    if (!s_mic_ring) return;
+    size_t bytes = 0;
+    void *data;
+    while ((data = xRingbufferReceiveUpTo(s_mic_ring, &bytes, 0,
+                                          USB_AUDIO_MIC_RING_SIZE)) != NULL) {
+        vRingbufferReturnItem(s_mic_ring, data);
+    }
+}
+
+static void close_microphone(uac_host_device_handle_t handle)
+{
+    if (handle != s_microphone) return;
+    atomic_store_explicit(&s_mic_streaming, false, memory_order_release);
+    atomic_store_explicit(&s_mic_level, 0, memory_order_relaxed);
+    s_microphone = NULL;
+    clear_mic_ring();
+    uac_host_device_close(handle);
+    ESP_LOGW(TAG, "USB microphone disconnected");
+}
+
+static void drain_microphone(void)
+{
+    if (!s_microphone || !s_mic_ring) return;
+
+    int16_t samples[USB_AUDIO_MIC_THRESHOLD / sizeof(int16_t)];
+    uint32_t bytes_read = 0;
+    esp_err_t ret = uac_host_device_read(s_microphone, (uint8_t *)samples,
+                                         sizeof(samples), &bytes_read, 0);
+    if (ret != ESP_OK || bytes_read == 0) return;
+
+    uint16_t peak = 0;
+    size_t sample_count = bytes_read / sizeof(int16_t);
+    for (size_t i = 0; i < sample_count; i++) {
+        int32_t magnitude = samples[i];
+        if (magnitude < 0) magnitude = -magnitude;
+        if (magnitude > peak) peak = magnitude;
+    }
+    atomic_store_explicit(&s_mic_level,
+                          (uint8_t)((uint32_t)peak * 100U / 32767U),
+                          memory_order_relaxed);
+
+    if (xRingbufferSend(s_mic_ring, samples, bytes_read, 0) != pdTRUE) {
+        size_t stale_bytes = 0;
+        void *stale = xRingbufferReceiveUpTo(s_mic_ring, &stale_bytes, 0,
+                                             bytes_read);
+        if (stale) vRingbufferReturnItem(s_mic_ring, stale);
+        xRingbufferSend(s_mic_ring, samples, bytes_read, 0);
+    }
+}
+
 static void usb_audio_manager_task(void *arg)
 {
     (void)arg;
@@ -332,9 +476,23 @@ static void usb_audio_manager_task(void *arg)
                     ESP_LOGE(TAG, "Open speaker failed: %s",
                              esp_err_to_name(ret));
                 }
+            } else if (event.group == USB_AUDIO_EVENT_DRIVER &&
+                       event.driver.event == UAC_HOST_DRIVER_EVENT_RX_CONNECTED) {
+                esp_err_t ret = open_microphone(event.driver.addr,
+                                                event.driver.iface_num);
+                if (ret != ESP_OK) {
+                    ESP_LOGE(TAG, "Open microphone failed: %s",
+                             esp_err_to_name(ret));
+                }
             } else if (event.group == USB_AUDIO_EVENT_DEVICE) {
                 if (event.device.event == UAC_HOST_DRIVER_EVENT_DISCONNECTED) {
                     close_speaker(event.device.handle);
+                    close_microphone(event.device.handle);
+                } else if (event.device.event == UAC_HOST_DEVICE_EVENT_RX_DONE &&
+                           event.device.handle == s_microphone) {
+                      atomic_store_explicit(&s_mic_drain_pending, false,
+                                memory_order_release);
+                    drain_microphone();
                 } else if (event.device.event ==
                            UAC_HOST_DEVICE_EVENT_TRANSFER_ERROR) {
                       set_error_status(USB_AUDIO_STATUS_TRANSFER_ERROR,
@@ -394,6 +552,16 @@ bool usb_audio_host_is_streaming(void)
     return atomic_load_explicit(&s_streaming, memory_order_acquire);
 }
 
+bool usb_audio_host_mic_is_streaming(void)
+{
+    return atomic_load_explicit(&s_mic_streaming, memory_order_acquire);
+}
+
+uint8_t usb_audio_host_get_mic_level(void)
+{
+    return atomic_load_explicit(&s_mic_level, memory_order_relaxed);
+}
+
 uint8_t usb_audio_host_get_status(void)
 {
     return (uint8_t)atomic_load_explicit(&s_diagnostics,
@@ -451,6 +619,34 @@ esp_err_t usb_audio_host_set_volume(uint8_t pct)
         ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
+uint8_t usb_audio_host_get_volume(void)
+{
+    return atomic_load_explicit(&s_volume, memory_order_relaxed);
+}
+
+uint8_t usb_audio_host_adjust_volume(int8_t delta)
+{
+    uint8_t current = atomic_load_explicit(&s_volume, memory_order_relaxed);
+    uint8_t updated;
+    do {
+        int value = current + delta;
+        if (value < 0) value = 0;
+        if (value > 100) value = 100;
+        updated = (uint8_t)value;
+    } while (!atomic_compare_exchange_weak_explicit(
+        &s_volume, &current, updated, memory_order_relaxed,
+        memory_order_relaxed));
+
+    if (s_event_queue) {
+        usb_audio_event_t event = {
+            .group = USB_AUDIO_EVENT_VOLUME,
+            .volume = updated,
+        };
+        xQueueSend(s_event_queue, &event, 0);
+    }
+    return updated;
+}
+
 esp_err_t usb_audio_host_start(void)
 {
     if (!usb_audio_host_is_enabled()) {
@@ -461,9 +657,11 @@ esp_err_t usb_audio_host_start(void)
                                  sizeof(usb_audio_event_t));
     s_pcm_queue = xQueueCreate(USB_AUDIO_QUEUE_DEPTH,
                                sizeof(usb_audio_block_t));
+    s_mic_ring = xRingbufferCreate(USB_AUDIO_MIC_RING_SIZE,
+                                   RINGBUF_TYPE_BYTEBUF);
     s_queue_set = xQueueCreateSet(USB_AUDIO_EVENT_DEPTH +
                                   USB_AUDIO_QUEUE_DEPTH);
-    if (!s_event_queue || !s_pcm_queue || !s_queue_set) {
+    if (!s_event_queue || !s_pcm_queue || !s_mic_ring || !s_queue_set) {
         set_error_status(USB_AUDIO_STATUS_INIT_ERROR, ESP_ERR_NO_MEM);
         return ESP_ERR_NO_MEM;
     }
@@ -495,6 +693,12 @@ esp_err_t usb_audio_host_start(void)
         .callback_arg = NULL,
     };
     ret = uac_host_install(&uac_config);
+    if (ret != ESP_OK) {
+        set_error_status(USB_AUDIO_STATUS_INIT_ERROR, ret);
+        return ret;
+    }
+
+    ret = usb_headset_hid_start();
     if (ret != ESP_OK) {
         set_error_status(USB_AUDIO_STATUS_INIT_ERROR, ret);
         return ret;
@@ -539,4 +743,18 @@ bool usb_audio_host_write(const int16_t *samples, size_t bytes)
         atomic_fetch_add_explicit(&s_dropped_blocks, 1, memory_order_relaxed);
     }
     return false;
+}
+
+size_t usb_audio_host_read_mic(int16_t *samples, size_t max_frames)
+{
+    if (!samples || !max_frames || !s_mic_ring ||
+        !atomic_load_explicit(&s_mic_streaming, memory_order_acquire)) return 0;
+
+    size_t bytes_read = 0;
+    size_t requested = max_frames * sizeof(int16_t);
+    void *data = xRingbufferReceiveUpTo(s_mic_ring, &bytes_read, 0, requested);
+    if (!data) return 0;
+    memcpy(samples, data, bytes_read);
+    vRingbufferReturnItem(s_mic_ring, data);
+    return bytes_read / sizeof(int16_t);
 }

@@ -24,6 +24,11 @@ esp_err_t uart_slave_c_send_beat(uint8_t step, uint8_t total_steps);
  *  plugged: 1 = headphones plugged, 0 = speaker. */
 esp_err_t uart_slave_c_send_hp_status(uint8_t plugged);
 
+/** Send one raw inline-headset HID report and resulting USB volume to Board A. */
+esp_err_t uart_slave_c_send_usb_headset_report(const uint8_t *report,
+												uint8_t report_len,
+												uint8_t volume);
+
 #ifdef __cplusplus
 }
 #endif

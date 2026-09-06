@@ -8,6 +8,7 @@ idf_component_register(
         "sd_card_bridge.cpp"
         "bt_antenna_test.cpp"
         "usb_audio_host.c"
+        "usb_headset_hid.c"
         "es8388_driver.c"
         "es8388_bridge.cpp"
         # AMY synth engine (MIT, github.com/shorepine/amy)
@@ -46,6 +47,8 @@ idf_component_register(
         bt
         usb
         usb_host_uac
+        usb_host_hid
+        esp_ringbuf
         driver
         fatfs
         sdmmc
