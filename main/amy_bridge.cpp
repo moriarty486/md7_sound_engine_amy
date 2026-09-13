@@ -18,6 +18,7 @@ extern "C" {
 
 #include <stdio.h>
 #include <math.h>
+#include <esp_timer.h>
 
 /* ── ES8388 register definitions (from datasheet + ML_SynthTools) ── */
 #define ES8388_CONTROL1        0x00
@@ -126,7 +127,7 @@ void es8388_init_i2c(void)
      * 40k (0x10) starves the OUT1 headphone driver under load. ── */
     es8388_write_reg(ES8388_DACCONTROL22, 0x00);
     es8388_write_reg(ES8388_DACCONTROL21, 0x80);
-    es8388_write_reg(ES8388_DACCONTROL23, 0x00);
+    es8388_write_reg(ES8388_DACCONTROL23, 0x10);
 
     /* ── Normal 3.5 V DAC output swing ── */
     es8388_write_reg(ES8388_DACCONTROL7, 0x00);
@@ -147,7 +148,7 @@ void es8388_init_i2c(void)
         { ES8388_DACCONTROL2, 0x02 }, { ES8388_DACCONTROL3, 0x26 },
         { ES8388_DACCONTROL6, 0x08 }, { ES8388_DACCONTROL7, 0x00 },
         { ES8388_DACCONTROL21, 0x80 },
-        { ES8388_DACCONTROL22, 0x00 }, { ES8388_DACCONTROL23, 0x00 },
+        { ES8388_DACCONTROL22, 0x00 }, { ES8388_DACCONTROL23, 0x10 },
         { ES8388_DACCONTROL24, 0x21 },
         { ES8388_DACCONTROL25, 0x21 }, { ES8388_DACCONTROL26, 0x21 },
         { ES8388_DACCONTROL27, 0x21 },
@@ -211,6 +212,54 @@ static bool s_dj_loaded[DJ_DECK_COUNT];
 static bool s_dj_playing[DJ_DECK_COUNT];
 static uint8_t s_dj_crossfader = 50;
 static uint8_t s_dj_master = 80;
+/* Last rate sent per deck, 1000 = 33 1/3 RPM native speed. */
+static int16_t s_dj_rate_permille[DJ_DECK_COUNT];
+/* Platter travel since the deck started, and the frame that travel maps to. */
+static float s_dj_disc_cdeg[DJ_DECK_COUNT];
+static uint32_t s_dj_disc_anchor_frame[DJ_DECK_COUNT];
+#define DJ_RATE_MAX_PERMILLE 2500
+/* Position is pulled back onto the disc once the error exceeds ~30 ms of
+ * audio; below that the rate-following is already close enough. */
+#define DJ_POS_CORRECT_DIVISOR 33
+
+/* ── Temporary DJ diagnostics (remove once speed/origination is settled) ──
+ * Prints once a second, per deck, what the engine is actually doing:
+ *   rate  = permille last applied (1000 = 33 1/3 RPM nominal)
+ *   lf/x  = live logfreq in the engine and its playback ratio
+ *   cdeg/s= platter travel rate as reported by Board A (20000 = 33 1/3)
+ *   frames/s vs sr = measured audio advance against the file's own rate
+ *   seeks = position-servo corrections in the last second
+ *   err   = expected - current frame, exp/cur in raw frames */
+static int64_t  s_dj_dbg_last_us[DJ_DECK_COUNT];
+static float    s_dj_dbg_cdeg[DJ_DECK_COUNT];
+static uint32_t s_dj_dbg_frames[DJ_DECK_COUNT];
+static uint32_t s_dj_dbg_seeks[DJ_DECK_COUNT];
+
+static void dj_debug_log(uint8_t deck, int64_t now_us, int32_t delta_cdeg,
+                         int64_t expected, uint32_t current, uint32_t sample_rate)
+{
+    if (s_dj_dbg_last_us[deck] == 0) {
+        s_dj_dbg_last_us[deck] = now_us;
+        s_dj_dbg_frames[deck] = current;
+        return;
+    }
+    s_dj_dbg_cdeg[deck] += (float)delta_cdeg;
+    int64_t dt = now_us - s_dj_dbg_last_us[deck];
+    if (dt < 1000000) return;
+    uint16_t osc = DJ_DECK_OSC_BASE + deck;
+    float lf = (msynth != NULL && msynth[osc] != NULL) ? msynth[osc]->logfreq : 0.0f;
+    long cdeg_s = (long)(s_dj_dbg_cdeg[deck] * 1000000.0f / (float)dt);
+    long frames_s = (long)(((int64_t)current - (int64_t)s_dj_dbg_frames[deck]) * 1000000LL / dt);
+    printf("[DJDBG] d%u rate=%d lf=%+.4f x=%.4f cdeg/s=%ld frames/s=%ld/%u seeks=%u exp=%ld cur=%lu err=%ld st=%d\n",
+           deck, (int)s_dj_rate_permille[deck], (double)lf, (double)exp2f(lf),
+           cdeg_s, frames_s, (unsigned)sample_rate, (unsigned)s_dj_dbg_seeks[deck],
+           (long)expected, (unsigned long)current, (long)(expected - (int64_t)current),
+           (synth != NULL && synth[osc] != NULL) ? (int)synth[osc]->status : -1);
+    s_dj_dbg_cdeg[deck] = 0.0f;
+    s_dj_dbg_frames[deck] = current;
+    s_dj_dbg_seeks[deck] = 0;
+    s_dj_dbg_last_us[deck] = now_us;
+}
 
 static float dj_deck_gain(uint8_t deck)
 {
@@ -245,6 +294,7 @@ static void dj_reset_deck(uint8_t deck)
     event.reset_osc = DJ_DECK_OSC_BASE + deck;
     amy_add_event(&event);
     s_dj_playing[deck] = false;
+    s_dj_rate_permille[deck] = 0;   /* rate must be re-applied on restart */
 }
 
 /* ── Initialisation ───────────────────────────── */
@@ -538,6 +588,7 @@ void amy_bridge_dj_transport(uint8_t deck, bool playing)
 {
     if (deck >= DJ_DECK_COUNT) return;
     if (!playing) {
+        printf("[DJDBG] d%u transport OFF\n", deck);
         dj_reset_deck(deck);
         return;
     }
@@ -548,7 +599,12 @@ void amy_bridge_dj_transport(uint8_t deck, bool playing)
     if (pcm_get_file_progress(preset, &current, &total, NULL) &&
         total > 0 && current >= total) {
         pcm_seek_file_preset(preset, 0);
+        current = 0;
     }
+    /* Anchor the disc-angle mapping at wherever this play-through starts. */
+    s_dj_disc_anchor_frame[deck] = current;
+    s_dj_disc_cdeg[deck] = 0.0f;
+    printf("[DJDBG] d%u transport ON anchor=%lu\n", deck, (unsigned long)current);
     dj_reset_deck(deck);
     amy_event event = amy_default_event();
     event.time = amy_sysclock() + 1;
@@ -591,6 +647,100 @@ void amy_bridge_dj_scrub(uint8_t deck, int16_t delta_centidegrees)
     if (target < 0) target = 0;
     if (target > total) target = total;
     pcm_seek_file_preset(preset, (uint32_t)target);
+}
+
+/* AMY's COEF_CONST freq coef is in Hz and is turned into log2(f/440) of extra
+ * playback ratio; the PCM player multiplies its native sample rate by
+ * 2^logfreq, so f = 440 * rate yields exactly `rate` x playback.  Speed only:
+ * the sign of the motion is carried by pcm_set_file_direction(). */
+static void dj_apply_rate(uint8_t deck, int16_t rate_permille)
+{
+    amy_event event = amy_default_event();
+    event.osc = DJ_DECK_OSC_BASE + deck;
+    event.freq_coefs[COEF_CONST] = 440.0f * ((float)rate_permille / 1000.0f);
+    amy_add_event(&event);
+}
+
+/* True while the deck's oscillator is actually rendering.  A reverse scrub
+ * that runs into frame 0 stops the oscillator without clearing the deck's
+ * play state, so a later forward rate has to re-trigger it. */
+static bool dj_deck_is_audible(uint8_t deck)
+{
+    uint16_t osc = DJ_DECK_OSC_BASE + deck;
+    return synth[osc] != NULL && synth[osc]->status == SYNTH_AUDIBLE;
+}
+
+void amy_bridge_dj_set_rate(uint8_t deck, int16_t rate_permille)
+{
+    if (deck >= DJ_DECK_COUNT || !s_dj_loaded[deck]) return;
+
+    int8_t direction = (rate_permille < 0) ? -1 : 1;
+    int16_t speed = (rate_permille < 0) ? (int16_t)(-rate_permille) : rate_permille;
+    if (speed > DJ_RATE_MAX_PERMILLE) speed = DJ_RATE_MAX_PERMILLE;
+
+    if (speed == 0) {
+        /* Platter stopped: freeze the audio, keep the file position.  A later
+         * non-zero rate resumes from exactly there. */
+        if (s_dj_playing[deck]) {
+            s_dj_rate_permille[deck] = 0;
+            amy_bridge_dj_transport(deck, false);
+        }
+        return;
+    }
+
+    uint16_t preset = sd_card_get_wav_preset(deck);
+    pcm_set_file_direction(preset, direction);
+
+    if (!s_dj_playing[deck] || !dj_deck_is_audible(deck)) {
+        /* Resume from the stored frame, then restore the rate (the deck reset
+         * in transport() clears the oscillator coefs). */
+        printf("[DJDBG] d%u re-trigger (playing=%d) rate=%d\n", deck,
+               (int)s_dj_playing[deck], (int)speed);
+        amy_bridge_dj_transport(deck, true);
+        dj_apply_rate(deck, speed);
+        s_dj_rate_permille[deck] = speed;
+        return;
+    }
+    if (speed != s_dj_rate_permille[deck]) {
+        s_dj_rate_permille[deck] = speed;
+        dj_apply_rate(deck, speed);
+    }
+}
+
+/* Servo the streamed frame position onto the platter's accumulated angle.
+ * The rate command already supplies the pitch, but it is an integrator: the
+ * 5 deg/s stop deadband, the 0.3% rate quantisation and the EMA lag all leak
+ * position, so forward and reverse do not retrace the same span of the file.
+ * Board A reports the disc's actual travel instead, and this walks the frame
+ * position back to where the disc says it should be. */
+void amy_bridge_dj_apply_position(uint8_t deck, int32_t delta_centidegrees)
+{
+    if (deck >= DJ_DECK_COUNT || !s_dj_loaded[deck] || delta_centidegrees == 0) return;
+    s_dj_disc_cdeg[deck] += (float)delta_centidegrees;
+
+    uint32_t current = 0, total = 0, sample_rate = 0;
+    uint16_t preset = sd_card_get_wav_preset(deck);
+    if (!pcm_get_file_progress(preset, &current, &total, &sample_rate) ||
+        sample_rate == 0 || total == 0) return;
+
+    /* 20000 cdeg of platter travel = 1 s of audio ("1 rev = 1.8 s"). */
+    int64_t expected = (int64_t)s_dj_disc_anchor_frame[deck] +
+                       (int64_t)lroundf(s_dj_disc_cdeg[deck] *
+                                        (float)sample_rate / 20000.0f);
+    if (expected < 0) expected = 0;
+    if (expected > (int64_t)total) expected = (int64_t)total;
+
+    int64_t error = expected - (int64_t)current;
+    if (error < 0) error = -error;
+    if (error < (int64_t)(sample_rate / DJ_POS_CORRECT_DIVISOR)) {
+        dj_debug_log(deck, esp_timer_get_time(), delta_centidegrees, expected,
+                     current, sample_rate);
+        return;
+    }
+    ++s_dj_dbg_seeks[deck];
+    dj_debug_log(deck, esp_timer_get_time(), delta_centidegrees, expected,
+                 current, sample_rate);
+    pcm_seek_file_preset(preset, (uint32_t)expected);
 }
 
 bool amy_bridge_dj_get_progress(uint8_t deck, uint32_t *current_frame,

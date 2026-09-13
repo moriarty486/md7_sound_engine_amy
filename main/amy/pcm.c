@@ -25,6 +25,8 @@ typedef struct {
     uint32_t file_data_bytes;
     _Atomic uint32_t current_frame;
     _Atomic uint32_t pending_seek_frame_plus_one;
+    /* +1 = play forward, -1 = play in reverse (DJ back-scrubbing). */
+    _Atomic int32_t file_direction;
     int16_t * sample_ram;
     uint32_t length;
     uint32_t loopstart;
@@ -32,6 +34,11 @@ typedef struct {
     uint8_t midinote;
     uint32_t samplerate;
     float log2sr;
+    /* Fractional part of the played-frame count.  The stream position must
+     * advance by what the phase consumes, not by the read size (see
+     * render_pcm()): the read carries ceil rounding plus one interpolation
+     * frame, and counting those skipped that much content every block. */
+    float play_frac;
 } memorypcm_preset_t;
 
 // linked list of memorypcm presets
@@ -225,6 +232,24 @@ uint32_t fill_sample_from_file(memorypcm_preset_t *preset_p, uint32_t frames_nee
     return frames_read;
 }
 
+/* Flip a freshly-read window in place so that playing it forward walks
+ * backwards through the file.  Reverse playback still uses a positive step,
+ * which is why the direction lives in the buffer order, not in the phase. */
+static void reverse_file_buffer(memorypcm_preset_t *preset_p, uint32_t frames) {
+    int16_t *ram = preset_p->sample_ram;
+    uint8_t channels = preset_p->channels;
+    if (ram == NULL || channels == 0) return;
+    for (uint32_t i = 0, j = frames; i < j; ++i) {
+        --j;
+        if (i >= j) break;
+        for (uint8_t c = 0; c < channels; ++c) {
+            int16_t tmp = ram[i * channels + c];
+            ram[i * channels + c] = ram[j * channels + c];
+            ram[j * channels + c] = tmp;
+        }
+    }
+}
+
 SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
     if(AMY_IS_SET(synth[osc]->preset)) {
         SAMPLE max_value = 0;
@@ -252,18 +277,68 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                 preset->file_bytes_remaining = preset->file_data_bytes - byte_pos;
                 atomic_store_explicit(&preset->current_frame, frame,
                                       memory_order_release);
+                preset->play_frac = 0.0f;
             }
-            float frames_per_output = playback_freq / (float)AMY_SAMPLE_RATE;
+            int32_t direction = atomic_load_explicit(&preset->file_direction,
+                                                     memory_order_acquire);
+            bool reverse = direction < 0;
+            /* The phase step stays positive either way: reverse playback reads
+             * the window *before* the play head, flips it in RAM, and walks it
+             * forward, so the audio comes out time-reversed. */
+            float frames_per_output = fabsf(playback_freq) / (float)AMY_SAMPLE_RATE;
+            /* Read size vs. played size: ceil + 1 frame is interpolator
+             * read-ahead.  The position advances by `played_f` below —
+             * walking it by the read size instead dropped one frame of
+             * content every block (~0.4%: the track played short, and the
+             * position ran ahead of the audio, so the disc-angle servo had
+             * to seek it back every few seconds). */
             uint32_t frames_needed = (uint32_t)ceilf(frames_per_output * AMY_BLOCK_SIZE) + 1;
+            float played_f = frames_per_output * (float)AMY_BLOCK_SIZE;
             uint32_t max_frames = AMY_BLOCK_SIZE * PCM_FILE_BUFFER_MULT;
             if (frames_needed > max_frames) {
                 frames_needed = max_frames;
             }
-            sample_length = fill_sample_from_file(preset, frames_needed);
-            atomic_fetch_add_explicit(&preset->current_frame, sample_length,
+            bool reached_start = false;
+            if (reverse) {
+                uint32_t here = atomic_load_explicit(&preset->current_frame,
+                                                     memory_order_acquire);
+                uint32_t start = here > frames_needed ? here - frames_needed : 0;
+                uint32_t byte_pos = start * preset->channels * 2U;
+                amy_global.config.amy_external_fseek_hook(
+                    preset->file_handle, preset->file_data_offset + byte_pos);
+                preset->file_bytes_remaining = preset->file_data_bytes - byte_pos;
+                sample_length = fill_sample_from_file(preset, frames_needed);
+                reverse_file_buffer(preset, sample_length);
+                if (played_f > (float)sample_length) played_f = (float)sample_length;
+                preset->play_frac += played_f;
+                uint32_t played = (uint32_t)preset->play_frac;
+                preset->play_frac -= (float)played;
+                uint32_t next_here = here > played ? here - played : 0;
+                atomic_store_explicit(&preset->current_frame, next_here,
                                       memory_order_release);
-            if(sample_length != frames_needed) {
-                // reached end of file
+                reached_start = (start == 0);
+            } else {
+                /* Re-seek to the stored position rather than trusting the
+                 * sequential file pointer: the position advances by the
+                 * consumed amount below, so the read must be derived from it
+                 * too (this also makes direction switches and servo seeks
+                 * land exactly). */
+                uint32_t start = atomic_load_explicit(&preset->current_frame,
+                                                      memory_order_acquire);
+                uint32_t byte_pos = start * preset->channels * 2U;
+                amy_global.config.amy_external_fseek_hook(
+                    preset->file_handle, preset->file_data_offset + byte_pos);
+                preset->file_bytes_remaining = preset->file_data_bytes - byte_pos;
+                sample_length = fill_sample_from_file(preset, frames_needed);
+                if (played_f > (float)sample_length) played_f = (float)sample_length;
+                preset->play_frac += played_f;
+                uint32_t played = (uint32_t)preset->play_frac;
+                preset->play_frac -= (float)played;
+                atomic_store_explicit(&preset->current_frame, start + played,
+                                      memory_order_release);
+            }
+            if(sample_length != frames_needed || reached_start) {
+                // reached end of file (or, playing in reverse, the start)
                 synth[osc]->status = SYNTH_OFF;
             }
             synth[osc]->phase = 0;
@@ -416,6 +491,8 @@ int pcm_load_file() {
     memory_preset->file_data_bytes = data_bytes;
     atomic_init(&memory_preset->current_frame, 0);
     atomic_init(&memory_preset->pending_seek_frame_plus_one, 0);
+    atomic_init(&memory_preset->file_direction, 1);
+    memory_preset->play_frac = 0.0f;
     memory_preset->file_handle = handle;
     memory_preset->sample_ram = malloc_caps(buffer_frames * info.channels * sizeof(int16_t),
                                                      amy_global.config.ram_caps_sample);
@@ -441,6 +518,18 @@ int pcm_seek_file_preset(uint16_t preset_number, uint32_t frame)
     if (frame > total_frames) frame = total_frames;
     atomic_store_explicit(&preset->current_frame, frame, memory_order_release);
     atomic_store_explicit(&preset->pending_seek_frame_plus_one, frame + 1U,
+                          memory_order_release);
+    return 1;
+}
+
+/* Select forward (+1) or reverse (-1) playout for a streamed file preset.
+ * Reverse is implemented by flipping each freshly-read window in RAM, so the
+ * preset position (and therefore the reported progress) walks backwards. */
+int pcm_set_file_direction(uint16_t preset_number, int8_t direction)
+{
+    memorypcm_preset_t *preset = get_preset_for_preset_number(preset_number, NULL);
+    if (!preset || preset->type != AMY_PCM_TYPE_FILE) return 0;
+    atomic_store_explicit(&preset->file_direction, direction < 0 ? -1 : 1,
                           memory_order_release);
     return 1;
 }

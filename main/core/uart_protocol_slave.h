@@ -62,6 +62,10 @@
 #define CMD_DJ_TRANSPORT       0x56  /* Board A→C: + deck(1)+playing(1) */
 #define CMD_DJ_MIX             0x57  /* Board A→C: + param(1)+value(1), value 0-100 */
 #define CMD_DJ_SCRUB           0x58  /* Board A→C: + deck(1)+signed_delta_cdeg(2) */
+#define CMD_DJ_RATE            0x5A  /* Board A→C: + deck(1)+signed_rate_permille(2)
+                                      * 1000 = 33 1/3 RPM, negative = reverse,
+                                      * 0 = stop (position retained) */
+#define CMD_DJ_POS             0x5B  /* Board A→C: + deck(1)+signed_delta_cdeg(4) */
 #define CMD_DJ_STATUS          0x59  /* A→C request; C→A active mask + frame progress */
 #define CMD_USB_HEADSET_REPORT 0x5A  /* Board C→A: len(1)+raw HID report+USB volume(1) */
 

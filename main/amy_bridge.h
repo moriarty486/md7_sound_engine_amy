@@ -41,6 +41,17 @@ esp_err_t amy_bridge_dj_load(uint8_t deck, const char *filename);
 void amy_bridge_dj_transport(uint8_t deck, bool playing);
 void amy_bridge_dj_set_mix(uint8_t param, uint8_t value);
 void amy_bridge_dj_scrub(uint8_t deck, int16_t delta_centidegrees);
+
+/** Varispeed the deck to follow the platter.
+ *  @param rate_permille  1000 = 33 1/3 RPM (native), negative plays the stream
+ *                        backwards, 0 = stop and hold the file position.
+ *                        Clamped to +/-2500. */
+void amy_bridge_dj_set_rate(uint8_t deck, int16_t rate_permille);
+
+/** Platter travel since the previous message, in centidegrees (signed).
+ *  The audio frame position is servoed onto the accumulated angle (within a
+ *  few tens of ms of audio) so forward and reverse retrace the same span. */
+void amy_bridge_dj_apply_position(uint8_t deck, int32_t delta_centidegrees);
 uint8_t amy_bridge_dj_playing_mask(void);
 bool amy_bridge_dj_get_progress(uint8_t deck, uint32_t *current_frame,
                                 uint32_t *total_frames);

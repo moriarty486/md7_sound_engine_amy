@@ -555,6 +555,23 @@ static void handle_command(const uint8_t *buf, int len)
         }
         break;
 
+    case CMD_DJ_RATE:
+        if (len >= 4) {
+            int16_t rate = (int16_t)(((uint16_t)buf[2] << 8) | buf[3]);
+            amy_bridge_dj_set_rate(buf[1], rate);
+        }
+        break;
+
+    case CMD_DJ_POS:
+        if (len >= 6) {
+            int32_t travel = (int32_t)(((uint32_t)buf[2] << 24) |
+                                       ((uint32_t)buf[3] << 16) |
+                                       ((uint32_t)buf[4] << 8) |
+                                       (uint32_t)buf[5]);
+            amy_bridge_dj_apply_position(buf[1], travel);
+        }
+        break;
+
     case CMD_DJ_STATUS:
         uart_slave_send_dj_status();
         break;
