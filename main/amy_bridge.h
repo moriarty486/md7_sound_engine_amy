@@ -36,6 +36,12 @@ void amy_bridge_set_sustain(bool on);
 void amy_bridge_set_octave(int8_t octave);
 void amy_bridge_pitch_bend(uint8_t lo, uint8_t hi);
 
+/* ── AUX3 settings menu (from Board A) ── */
+/** Vibrato depth 0..127 (0 = off); rides the global pitch bend. */
+void amy_bridge_set_vibrato(uint8_t depth);
+/** ADSR parameter (PARAM_ADSR_ATTACK/DECAY/SUSTAIN/RELEASE), 0..127. */
+void amy_bridge_set_adsr(uint8_t param, uint8_t value);
+
 /* ── DJ decks (file-backed WAV presets on SD) ───── */
 esp_err_t amy_bridge_dj_load(uint8_t deck, const char *filename);
 void amy_bridge_dj_transport(uint8_t deck, bool playing);

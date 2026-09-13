@@ -268,6 +268,10 @@ static void handle_command(const uint8_t *buf, int len)
                      buf[1], buf[2]);
             /* Master volume: PARAM_VOLUME (0x00) → amy_bridge */
             if (buf[1] == PARAM_VOLUME) amy_bridge_set_volume(buf[2]);
+            /* AUX3 settings menu: vibrato + ADSR */
+            else if (buf[1] == PARAM_VIBRATO) amy_bridge_set_vibrato(buf[2]);
+            else if (buf[1] >= PARAM_ADSR_ATTACK && buf[1] <= PARAM_ADSR_RELEASE)
+                amy_bridge_set_adsr(buf[1], buf[2]);
         }
         break;
 

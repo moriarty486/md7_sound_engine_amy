@@ -10,6 +10,7 @@
 #include "sd_card_bridge.h"
 #include "usb_audio_host.h"
 #include "pin_config_c.h"
+#include "core/uart_protocol_slave.h"   /* PARAM_* ids for the AUX3 settings */
 
 extern "C" {
 #include "amy/amy.h"
@@ -449,12 +450,90 @@ void amy_bridge_update(void)
 
 /* ── UART command handlers ─────────────────────── */
 
+/* ── AUX3 settings from Board A: vibrato + ADSR ── */
+static uint8_t  s_vib_depth;        /* 0 = off, 1..127 = depth */
+static float    s_vib_base_semi;    /* octave shift + manual bend, semitones */
+static float    s_vib_oct_semi;     /* from CMD_SET_OCTAVE */
+static float    s_vib_man_semi;     /* from CMD_PITCH_BEND */
+static float    s_vib_phase;
+static esp_timer_handle_t s_vib_timer;
+static uint8_t  s_adsr[4] = { 0, 0, 127, 0 };   /* A, D, S, R (0..127) */
+static bool     s_adsr_active;
+
+#define VIB_LFO_HZ     5.5f
+#define VIB_TICK_US    4000
+#define VIB_MAX_SEMI   0.5f          /* +/-50 cents at depth 127 */
+
+/* Vibrato rides the global pitch bend (drums & DJ decks zero their
+ * COEF_BEND, so only the melodic synth is modulated). */
+static void vib_timer_cb(void *arg)
+{
+    (void)arg;
+    if (s_vib_depth == 0) return;
+    s_vib_phase += 2.0f * (float)M_PI * VIB_LFO_HZ * (VIB_TICK_US / 1000000.0f);
+    if (s_vib_phase > 2.0f * (float)M_PI) s_vib_phase -= 2.0f * (float)M_PI;
+    float depth = (s_vib_depth / 127.0f) * VIB_MAX_SEMI;
+    amy_event e = amy_default_event();
+    e.synth      = s_active_synth;
+    e.pitch_bend = s_vib_base_semi + depth * sinf(s_vib_phase);
+    amy_add_event(&e);
+}
+
+void amy_bridge_set_vibrato(uint8_t depth)
+{
+    if (depth > 127) depth = 127;
+    s_vib_depth = depth;
+    if (depth == 0) {
+        if (s_vib_timer) esp_timer_stop(s_vib_timer);
+        s_vib_phase = 0.0f;
+        amy_event e = amy_default_event();
+        e.synth      = s_active_synth;
+        e.pitch_bend = s_vib_base_semi;      /* restore the unmodulated bend */
+        amy_add_event(&e);
+        printf("[AMY_BRIDGE] Vibrato off\n");
+        return;
+    }
+    if (s_vib_timer == NULL) {
+        esp_timer_create_args_t args = { 0 };
+        args.callback = vib_timer_cb;
+        args.name = "vib";
+        esp_timer_create(&args, &s_vib_timer);
+    }
+    esp_timer_start_periodic(s_vib_timer, VIB_TICK_US);
+    printf("[AMY_BRIDGE] Vibrato depth %u (%.0f cents)\n", depth,
+           (double)(depth / 127.0f * VIB_MAX_SEMI * 100.0f));
+}
+
+void amy_bridge_set_adsr(uint8_t param, uint8_t value)
+{
+    int idx;
+    switch (param) {
+        case PARAM_ADSR_ATTACK:  idx = 0; break;
+        case PARAM_ADSR_DECAY:   idx = 1; break;
+        case PARAM_ADSR_SUSTAIN: idx = 2; break;
+        default:                 idx = 3; break;   /* RELEASE */
+    }
+    s_adsr[idx] = value;
+    s_adsr_active = true;
+    printf("[AMY_BRIDGE] ADSR %c = %u (active)\n", "ADSR"[idx], value);
+}
+
 void amy_bridge_note_on(uint8_t note, uint8_t velocity)
 {
     amy_event e = amy_default_event();
     e.synth    = s_active_synth;
     e.midi_note = note;  /* standard MIDI — AMY patches are tuned to note 60 = C4 */
     e.velocity  = (float)velocity / 127.0f;
+    if (s_adsr_active) {
+        /* Amp envelope (eg0): attack -> 1.0, decay -> sustain, release -> 0 */
+        e.eg0_times[0]  = (uint32_t)(s_adsr[0] * 2000u / 127u);
+        e.eg0_values[0] = 1.0f;
+        e.eg0_times[1]  = (uint32_t)(s_adsr[1] * 3000u / 127u);
+        e.eg0_values[1] = (float)s_adsr[2] / 127.0f;
+        e.eg0_times[2]  = (uint32_t)(s_adsr[3] * 3000u / 127u);
+        e.eg0_values[2] = 0.0f;
+        e.bp_is_set[0]  = 1;
+    }
     amy_add_event(&e);
 }
 
@@ -550,6 +629,8 @@ void amy_bridge_set_octave(int8_t octave)
 {
     /* Pitch bend: +/- octaves mapped to +/- 12 semitones per octave */
     float bend = (float)octave * 12.0f;
+    s_vib_oct_semi  = bend;                       /* vibrato rides on top */
+    s_vib_base_semi = s_vib_oct_semi + s_vib_man_semi;
     amy_event e = amy_default_event();
     e.synth      = s_active_synth;
     e.pitch_bend = bend;  /* in semitones */
@@ -561,6 +642,8 @@ void amy_bridge_pitch_bend(uint8_t lo, uint8_t hi)
     /* 14-bit pitch bend: 0..16383, centre 8192 → ±2 semitones */
     int32_t raw  = (int32_t)(((uint16_t)hi << 7) | (uint16_t)lo);
     float   bend = (float)(raw - 8192) / 4096.0f;
+    s_vib_man_semi  = bend;                       /* vibrato rides on top */
+    s_vib_base_semi = s_vib_oct_semi + s_vib_man_semi;
     amy_event e = amy_default_event();
     e.synth      = s_active_synth;
     e.pitch_bend = bend;

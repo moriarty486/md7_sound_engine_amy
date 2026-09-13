@@ -92,6 +92,11 @@
 #define PARAM_SOUND_C1           0x0B
 #define PARAM_SOUND_C2           0x0C
 #define PARAM_SUSTAIN            0x0D  /* 0=off, 1-127=on — piano-style sustain pedal */
+#define PARAM_VIBRATO            0x0E  /* 0 = off, else vibrato depth */
+#define PARAM_ADSR_ATTACK        0x0F
+#define PARAM_ADSR_DECAY         0x10
+#define PARAM_ADSR_SUSTAIN       0x11
+#define PARAM_ADSR_RELEASE       0x12
 
 /* ── Sound Effect IDs (for CMD_SET_SOUND_FX) ─────── */
 /*  0-127: Juno-6 patches
