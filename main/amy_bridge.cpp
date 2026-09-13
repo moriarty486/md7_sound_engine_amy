@@ -416,6 +416,16 @@ void amy_bridge_init(void)
     printf("[AMY_BRIDGE] AMY ready (synth 1 = Juno-6, synth 0 = bleeper)\n");
 }
 
+/* ── VU meter: peak of the rendered audio, read + reset by the UART task ── */
+static volatile uint32_t s_out_peak;
+
+uint16_t amy_bridge_fetch_output_peak(void)
+{
+    uint32_t p = s_out_peak;
+    s_out_peak = 0;
+    return (p > 32767u) ? 32767u : (uint16_t)p;
+}
+
 void amy_bridge_update(void)
 {
     static int16_t mic_mono[AMY_BLOCK_SIZE];
@@ -429,6 +439,17 @@ void amy_bridge_update(void)
     amy_set_external_input_buffer(external_input);
 
     int16_t *buf = amy_update();
+
+    /* Track the loudest sample of this block for Board A's VU meter */
+    {
+        uint32_t peak = s_out_peak;
+        for (int i = 0; i < AMY_BLOCK_SIZE * 2; i++) {
+            int32_t smp = buf[i];
+            if (smp < 0) smp = -smp;
+            if ((uint32_t)smp > peak) peak = (uint32_t)smp;
+        }
+        s_out_peak = peak;
+    }
 
     if (usb_audio_host_is_streaming()) {
         set_usb_output_active(true);

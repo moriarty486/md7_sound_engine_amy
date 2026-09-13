@@ -26,6 +26,10 @@ void amy_bridge_init(void);
  *  AMY renders + pushes to I2S internally. */
 void amy_bridge_update(void);
 
+/** Peak |sample| of the rendered audio since the previous call (0..32767).
+ *  Read + reset by the UART slave to feed Board A's real VU meter. */
+uint16_t amy_bridge_fetch_output_peak(void);
+
 /* ── UART command handlers (called from uart_slave_c.c) ── */
 void amy_bridge_note_on(uint8_t note, uint8_t velocity);
 void amy_bridge_note_off(uint8_t note);

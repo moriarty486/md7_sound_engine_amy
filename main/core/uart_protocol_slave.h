@@ -68,6 +68,8 @@
 #define CMD_DJ_POS             0x5B  /* Board A→C: + deck(1)+signed_delta_cdeg(4) */
 #define CMD_DJ_STATUS          0x59  /* A→C request; C→A active mask + frame progress */
 #define CMD_USB_HEADSET_REPORT 0x5A  /* Board C→A: len(1)+raw HID report+USB volume(1) */
+#define CMD_VU_STREAM          0x5C  /* Board A→C: + enabled(1) — start/stop the 30 Hz VU feed */
+#define CMD_VU_LEVEL           0x5D  /* Board C→A: + level(1): AMY output peak 0-100 (log-mapped) */
 
 #define DJ_MIX_CROSSFADER      0x00
 #define DJ_MIX_MASTER          0x01
