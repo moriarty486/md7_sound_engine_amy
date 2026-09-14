@@ -206,6 +206,9 @@ static const char *s_patch_name(uint16_t fx_id) {
 
 static uint8_t s_active_synth = 1;  /* AMY synth number (MIDI ch 1) */
 
+/* Filter-modulation LFO rate — the 200 Hz sweep lives in flt_service(). */
+#define FILTER_LFO_HZ   5.5f
+
 #define DJ_DECK_COUNT    2
 #define DJ_DECK_OSC_BASE 110
 
@@ -426,8 +429,179 @@ uint16_t amy_bridge_fetch_output_peak(void)
     return (p > 32767u) ? 32767u : (uint16_t)p;
 }
 
+/* ── Waveform capture: rolling ~42 ms of the left output channel ── */
+#define WAVE_BUF_SIZE  2048   /* power of two */
+#define WAVE_POINTS    128
+#define WAVE_STEP      8      /* 128 x 8 samples ≈ 21 ms @ 48 kHz */
+#define WAVE_TRIG_LVL  800    /* rising-edge trigger ≈ 2.4 % full scale */
+static int16_t s_wave_buf[WAVE_BUF_SIZE];
+static volatile uint32_t s_wave_pos;
+
+void amy_bridge_capture_waveform(uint8_t *out, int points)
+{
+    if (points <= 0) return;
+    if (points > WAVE_POINTS) points = WAVE_POINTS;
+    uint32_t head  = s_wave_pos;
+    uint32_t start = head - (uint32_t)(points * WAVE_STEP);
+
+    /* Find a rising-edge trigger so periodic notes hold a stable image;
+     * free-run (newest window) when the signal is too quiet to trigger. */
+    for (uint32_t j = start; j + 32 < head; j++) {
+        int16_t a = s_wave_buf[(j - 1) & (WAVE_BUF_SIZE - 1)];
+        int16_t b = s_wave_buf[j & (WAVE_BUF_SIZE - 1)];
+        if (a <= WAVE_TRIG_LVL && b > WAVE_TRIG_LVL) { start = j; break; }
+    }
+
+    for (int i = 0; i < points; i++) {
+        out[i] = (uint8_t)(s_wave_buf[(start + (uint32_t)i * WAVE_STEP) &
+                                      (WAVE_BUF_SIZE - 1)] >> 8);
+    }
+}
+
+/* ── Filter section (AUX3 FILT/RES/ENV/KBD/TYPE/MOD) ──────────
+ * The Juno voices route their oscillator stack through a silent
+ * "carrier" osc — the voice's base osc — which owns the filter
+ * (patches.h osc 0: w20 + F/R/G).  A synth-level event expands to the
+ * base osc of every voice (patches_event_has_voices), so one
+ * amy_event reaches all four voices.  Settings are sticky and are
+ * re-sent after every note-on so voice re-allocation can't lose them.
+ * MOD sweeps COEF_CONST at 200 Hz from flt_service() — do NOT route it
+ * through AMY's mod-source machinery: the synth[]/msynth[] pointer
+ * arrays end at AMY_OSCS + AMY_NUM_BUSES, so any mod osc beyond the
+ * chorus indices (AMY_OSCS + 0..3) is out-of-bounds heap corruption.
+ * (2026-09-14 fix: an osc at AMY_OSCS + 8 crashed sine_mod_trigger
+ * with LoadProhibited the first time a note sounded with MOD active.) */
+static int16_t s_flt_cutoff = -1;   /* -1 = untouched (patch owns it) */
+static int16_t s_flt_res    = -1;
+static int16_t s_flt_type   = -1;   /* 0=LP12 1=LP24 2=BP 3=HP */
+static int16_t s_flt_env    = -1;
+static int16_t s_flt_kbd    = -1;
+static int16_t s_flt_mod    = -1;
+static float   s_flt_mod_phase;
+static float   s_flt_mod_base_hz;   /* sweep centre, cached on engage */
+
+static const uint8_t s_flt_type_map[4] = {
+    FILTER_LPF, FILTER_LPF24, FILTER_BPF, FILTER_HPF
+};
+
+static float flt_cutoff_hz(int v)
+{
+    /* 65 Hz (AMY's filter floor) to ~12 kHz — 7.53 octaves */
+    return 65.0f * exp2f((float)v * (7.53f / 127.0f));
+}
+
+/* Base cutoff for the MOD sweep: the knob's value once touched, else
+ * whatever the loaded patch put on a carrier osc. */
+static float flt_base_cutoff_hz(void)
+{
+    if (s_flt_cutoff >= 0) return flt_cutoff_hz(s_flt_cutoff);
+    if (synth != NULL) {
+        for (uint16_t i = 0; i < AMY_OSCS; i++) {
+            if (synth[i] == NULL) continue;
+            if (synth[i]->filter_type < FILTER_LPF ||
+                synth[i]->filter_type > FILTER_LPF24) continue;
+            return 440.0f * exp2f(synth[i]->filter_logfreq_coefs[COEF_CONST]);
+        }
+    }
+    return 1000.0f;
+}
+
+/* Push every touched setting to the voices.  While the MOD LFO owns
+ * the cutoff this omits COEF_CONST — the sweep drives it instead. */
+static void flt_queue_event(void)
+{
+    amy_event e = amy_default_event();
+    e.synth = s_active_synth;
+    bool any = false;
+    if (s_flt_cutoff >= 0 && s_flt_mod <= 0) {
+        e.filter_freq_coefs[COEF_CONST] = flt_cutoff_hz(s_flt_cutoff);
+        any = true;
+    }
+    if (s_flt_kbd >= 0) {
+        e.filter_freq_coefs[COEF_NOTE] = (float)s_flt_kbd / 127.0f;
+        any = true;
+    }
+    if (s_flt_env >= 0) {
+        e.filter_freq_coefs[COEF_EG0] = (float)s_flt_env * (5.0f / 127.0f);
+        any = true;
+    }
+    if (s_flt_res >= 0) {
+        e.resonance = 0.7f * exp2f((float)s_flt_res / 32.0f);
+        any = true;
+    }
+    if (s_flt_type >= 0) {
+        e.filter_type = s_flt_type_map[s_flt_type & 3];
+        any = true;
+    }
+    if (any) amy_add_event(&e);
+}
+
+/* Sweep centre: knob value once touched, else the patch's value cached
+ * when MOD engaged (the sweep itself overwrites the live coef). */
+static float flt_mod_base_hz(void)
+{
+    if (s_flt_cutoff >= 0) return flt_cutoff_hz(s_flt_cutoff);
+    return s_flt_mod_base_hz > 0 ? s_flt_mod_base_hz : flt_base_cutoff_hz();
+}
+
+/* Called every audio cycle (before amy_update): 200 Hz MOD sweep while
+ * the LFO depth is non-zero (~36 updates per 5.5 Hz cycle — the same
+ * event rate as the vibrato LFO, well within the delta pool). */
+static void flt_service(void)
+{
+    if (s_flt_mod <= 0) return;
+
+    static int64_t last;
+    int64_t now = esp_timer_get_time();
+    if (now - last < 5000) return;
+    float dt = (last == 0) ? 0.005f : (float)(now - last) * 1e-6f;
+    last = now;
+    if (dt > 0.05f) dt = 0.05f;   /* schedule-hiccup guard */
+    s_flt_mod_phase += 2.0f * (float)M_PI * FILTER_LFO_HZ * dt;
+    if (s_flt_mod_phase > 2.0f * (float)M_PI)
+        s_flt_mod_phase -= 2.0f * (float)M_PI;
+
+    float depth_oct = (float)s_flt_mod * (2.0f / 127.0f);
+    amy_event e = amy_default_event();
+    e.synth = s_active_synth;
+    e.filter_freq_coefs[COEF_CONST] =
+        flt_mod_base_hz() * exp2f(depth_oct * sinf(s_flt_mod_phase));
+    amy_add_event(&e);
+}
+
+void amy_bridge_set_filter_cutoff(uint8_t v) { s_flt_cutoff = v; flt_queue_event(); }
+void amy_bridge_set_filter_res(uint8_t v)    { s_flt_res = v;    flt_queue_event(); }
+void amy_bridge_set_filter_env(uint8_t v)    { s_flt_env = v;    flt_queue_event(); }
+void amy_bridge_set_filter_kbd(uint8_t v)    { s_flt_kbd = v;    flt_queue_event(); }
+void amy_bridge_set_filter_type(uint8_t v)
+{
+    if (s_flt_type != (int16_t)(v & 3))
+        printf("[AMY_BRIDGE] Filter type → %u\n", (unsigned)(v & 3));
+    s_flt_type = v & 3;
+    flt_queue_event();
+}
+void amy_bridge_set_filter_mod(uint8_t v)
+{
+    int16_t prev = s_flt_mod;
+    s_flt_mod = v;
+    if (prev <= 0 && v > 0) {
+        s_flt_mod_base_hz = flt_base_cutoff_hz();   /* before the sweep moves it */
+        printf("[AMY_BRIDGE] Filter MOD → %u\n", (unsigned)v);
+    }
+    if (v == 0 && prev > 0) {
+        /* Stop sweeping — restore the unmodulated cutoff. */
+        amy_event e = amy_default_event();
+        e.synth = s_active_synth;
+        e.filter_freq_coefs[COEF_CONST] = flt_mod_base_hz();
+        amy_add_event(&e);
+    }
+    flt_queue_event();
+}
+
 void amy_bridge_update(void)
 {
+    flt_service();
+
     static int16_t mic_mono[AMY_BLOCK_SIZE];
     static output_sample_type external_input[AMY_BLOCK_SIZE * AMY_NCHANS];
     size_t mic_frames = usb_audio_host_read_mic(mic_mono, AMY_BLOCK_SIZE);
@@ -449,6 +623,16 @@ void amy_bridge_update(void)
             if ((uint32_t)smp > peak) peak = (uint32_t)smp;
         }
         s_out_peak = peak;
+    }
+
+    /* Append the left channel to the waveform ring buffer */
+    {
+        uint32_t pos = s_wave_pos;
+        for (int i = 0; i < AMY_BLOCK_SIZE; i++) {
+            s_wave_buf[pos & (WAVE_BUF_SIZE - 1)] = buf[i * 2];
+            pos++;
+        }
+        s_wave_pos = pos;
     }
 
     if (usb_audio_host_is_streaming()) {
@@ -556,6 +740,11 @@ void amy_bridge_note_on(uint8_t note, uint8_t velocity)
         e.bp_is_set[0]  = 1;
     }
     amy_add_event(&e);
+
+    /* Voice (re)allocation must never lose the sticky filter settings —
+     * the event queue is FIFO, so this lands right after the note-on's
+     * patch deltas for the (possibly fresh) voice. */
+    flt_queue_event();
 }
 
 void amy_bridge_note_off(uint8_t note)

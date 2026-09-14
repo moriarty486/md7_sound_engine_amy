@@ -58,12 +58,16 @@ static bool s_muted = false;  /* Phase 1.1: mute local notes */
 /* ── Real VU feed — Board A enables this while the Free Play page is shown ── */
 static bool s_vu_stream_enabled = false;
 static int64_t s_vu_last_send_us = 0;
-#define VU_SEND_PERIOD_US 30000     /* ~30 Hz */
+#define VU_SEND_PERIOD_US 20000     /* ~50 Hz */
 /* AMY's output is conservative: full-loudness material peaks around
  * 5k-8k of int16.  Treat ~5120 (-16 dBFS) as the meter's 100% mark so
  * loud content lights all eight bars; the sqrt curve below keeps good
  * resolution for softer playing. */
 #define VU_PEAK_REF       5120.0f
+
+/* ── Waveform feed — 128 trigger-aligned samples per 30 Hz tick ── */
+static bool s_wave_stream_enabled = false;
+static uint8_t s_wave_tx[128];
 
 /* ── Frame buffer sizing ─────────────────────────────────── */
 /* UART_FRAME_MAX_TOTAL from uart_frame.h */
@@ -98,14 +102,16 @@ esp_err_t uart_slave_send_framed_response(uint8_t cmd,
     }
     frame[pos++] = cs;
 
-    /* Print hex dump of outgoing frame */
-    char hex_buf[256];
-    size_t off = 0;
-    for (uint8_t i = 0; i < pos && off < sizeof(hex_buf) - 4; i++) {
-        off += snprintf(hex_buf + off, sizeof(hex_buf) - off,
-                        "%02X ", frame[i]);
-    }
-    if (cmd != CMD_PONG && cmd != CMD_BTN_EVENT && cmd != CMD_VU_LEVEL) {
+    /* Hex dump only for low-rate frames — building it costs ~133
+     * snprintf() for every 30 Hz waveform frame otherwise. */
+    if (cmd != CMD_PONG && cmd != CMD_BTN_EVENT && cmd != CMD_VU_LEVEL &&
+        cmd != CMD_WAVE_DATA) {
+        char hex_buf[256];
+        size_t off = 0;
+        for (uint8_t i = 0; i < pos && off < sizeof(hex_buf) - 4; i++) {
+            off += snprintf(hex_buf + off, sizeof(hex_buf) - off,
+                            "%02X ", frame[i]);
+        }
         ESP_LOGD(TAG, "TX cmd=0x%02X frame[%d]: %s", cmd, (int)pos, hex_buf);
     }
 
@@ -289,6 +295,13 @@ static void handle_command(const uint8_t *buf, int len)
             else if (buf[1] == PARAM_VIBRATO) amy_bridge_set_vibrato(buf[2]);
             else if (buf[1] >= PARAM_ADSR_ATTACK && buf[1] <= PARAM_ADSR_RELEASE)
                 amy_bridge_set_adsr(buf[1], buf[2]);
+            /* Filter section: FILT / RES / ENV / KBD / TYPE / MOD */
+            else if (buf[1] == PARAM_FILTER_CUTOFF) amy_bridge_set_filter_cutoff(buf[2]);
+            else if (buf[1] == PARAM_FILTER_RES)    amy_bridge_set_filter_res(buf[2]);
+            else if (buf[1] == PARAM_FILTER_ENV)    amy_bridge_set_filter_env(buf[2]);
+            else if (buf[1] == PARAM_FILTER_KBD)    amy_bridge_set_filter_kbd(buf[2]);
+            else if (buf[1] == PARAM_FILTER_TYPE)   amy_bridge_set_filter_type(buf[2]);
+            else if (buf[1] == PARAM_FILTER_MOD)    amy_bridge_set_filter_mod(buf[2]);
         }
         break;
 
@@ -662,6 +675,17 @@ static void handle_command(const uint8_t *buf, int len)
         }
         break;
 
+    case CMD_WAVE_STREAM:
+        if (len >= 2) {
+            bool on = (buf[1] != 0);
+            if (on != s_wave_stream_enabled) {
+                ESP_LOGI(TAG, "Wave stream %s", on ? "on" : "off");
+            }
+            s_wave_stream_enabled = on;
+            s_vu_last_send_us = esp_timer_get_time();
+        }
+        break;
+
     case CMD_UART_TEST:
         /* Echo back payload with ACK command */
         if (len >= 3) {
@@ -694,17 +718,31 @@ ESP_LOGD(TAG, "UART slave RX task started (baud=%d)", UART_BAUD_DEFAULT);
     exp_len = 0;
 
     for (;;) {
-        /* Real-VU feed: while Board A shows the Free Play page, stream the
-         * AMY output peak at ~30 Hz (5-byte frames ≈ 150 B/s ≈ 0.3%% of the
-         * 460800-baud link).  Auto-stops when Board A leaves the page. */
-        if (s_vu_stream_enabled) {
+        /* 50 Hz feeds while Board A shows the Free Play page:
+         *  - VU level (5-byte frame)
+         *  - waveform (133-byte frame, 128 samples ≈ 6.6 kB/s)
+         * Together ≈ 6.9 kB/s ≈ 15% of the 460800-baud link.
+         * Auto-stops when Board A leaves the page. */
+        if (s_vu_stream_enabled || s_wave_stream_enabled) {
             int64_t now_us = esp_timer_get_time();
             if (now_us - s_vu_last_send_us >= VU_SEND_PERIOD_US) {
-                s_vu_last_send_us = now_us;
-                float amp = (float)amy_bridge_fetch_output_peak() / VU_PEAK_REF;
-                uint8_t lvl = (uint8_t)(100.0f * sqrtf(amp) + 0.5f);
-                if (lvl > 100) lvl = 100;
-                uart_slave_send_vu_level(lvl);
+                /* Fixed-cadence accumulator: resetting to now_us quantised
+                 * the tick to the 10 ms read grid (~43 Hz average). Keep
+                 * the phase and only resync after a long hitch. */
+                s_vu_last_send_us += VU_SEND_PERIOD_US;
+                if (now_us - s_vu_last_send_us > VU_SEND_PERIOD_US) {
+                    s_vu_last_send_us = now_us - VU_SEND_PERIOD_US;
+                }
+                if (s_vu_stream_enabled) {
+                    float amp = (float)amy_bridge_fetch_output_peak() / VU_PEAK_REF;
+                    uint8_t lvl = (uint8_t)(100.0f * sqrtf(amp) + 0.5f);
+                    if (lvl > 100) lvl = 100;
+                    uart_slave_send_vu_level(lvl);
+                }
+                if (s_wave_stream_enabled) {
+                    amy_bridge_capture_waveform(s_wave_tx, 128);
+                    uart_slave_send_framed_response(CMD_WAVE_DATA, s_wave_tx, 128);
+                }
             }
         }
 

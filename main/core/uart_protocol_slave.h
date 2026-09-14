@@ -70,6 +70,8 @@
 #define CMD_USB_HEADSET_REPORT 0x5A  /* Board C→A: len(1)+raw HID report+USB volume(1) */
 #define CMD_VU_STREAM          0x5C  /* Board A→C: + enabled(1) — start/stop the 30 Hz VU feed */
 #define CMD_VU_LEVEL           0x5D  /* Board C→A: + level(1): AMY output peak 0-100 (log-mapped) */
+#define CMD_WAVE_STREAM        0x5E  /* Board A→C: + enabled(1) — start/stop the 30 Hz waveform feed */
+#define CMD_WAVE_DATA          0x5F  /* Board C→A: 128 signed 8-bit samples (left ch, trigger-aligned) */
 
 #define DJ_MIX_CROSSFADER      0x00
 #define DJ_MIX_MASTER          0x01
@@ -99,6 +101,10 @@
 #define PARAM_ADSR_DECAY         0x10
 #define PARAM_ADSR_SUSTAIN       0x11
 #define PARAM_ADSR_RELEASE       0x12
+#define PARAM_FILTER_TYPE        0x13  /* 0=LP12, 1=LP24, 2=BP, 3=HP */
+#define PARAM_FILTER_ENV         0x14  /* eg0 → cutoff depth, 0-127 */
+#define PARAM_FILTER_KBD         0x15  /* key tracking, 0-127 */
+#define PARAM_FILTER_MOD         0x16  /* LFO → cutoff depth, 0-127 */
 
 /* ── Sound Effect IDs (for CMD_SET_SOUND_FX) ─────── */
 /*  0-127: Juno-6 patches

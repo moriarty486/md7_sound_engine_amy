@@ -30,6 +30,10 @@ void amy_bridge_update(void);
  *  Read + reset by the UART slave to feed Board A's real VU meter. */
 uint16_t amy_bridge_fetch_output_peak(void);
 
+/** Snapshot `points` (≤ 128) trigger-aligned samples of the left output
+ *  channel as signed 8-bit values for Board A's waveform scope. */
+void amy_bridge_capture_waveform(uint8_t *out, int points);
+
 /* ── UART command handlers (called from uart_slave_c.c) ── */
 void amy_bridge_note_on(uint8_t note, uint8_t velocity);
 void amy_bridge_note_off(uint8_t note);
@@ -45,6 +49,20 @@ void amy_bridge_pitch_bend(uint8_t lo, uint8_t hi);
 void amy_bridge_set_vibrato(uint8_t depth);
 /** ADSR parameter (PARAM_ADSR_ATTACK/DECAY/SUSTAIN/RELEASE), 0..127. */
 void amy_bridge_set_adsr(uint8_t param, uint8_t value);
+
+/* ── Filter section (applied to every voice's filter-carrier osc) ── */
+/** Cutoff 0..127 → 65 Hz .. ~12 kHz (exponential, AMY log-freq domain). */
+void amy_bridge_set_filter_cutoff(uint8_t v);
+/** Resonance 0..127 → Q 0.7 (=patch baseline) .. ~11. */
+void amy_bridge_set_filter_res(uint8_t v);
+/** Type: 0=LP12, 1=LP24, 2=BP, 3=HP (AMY filter types). */
+void amy_bridge_set_filter_type(uint8_t v);
+/** Envelope (eg0) → cutoff depth, 0..127 → 0..5 octaves. */
+void amy_bridge_set_filter_env(uint8_t v);
+/** Key tracking, 0..127 → 0..1 (full tracking). */
+void amy_bridge_set_filter_kbd(uint8_t v);
+/** LFO → cutoff depth (silent 5.5 Hz sine mod-source), 0..127 → 0..±2 oct. */
+void amy_bridge_set_filter_mod(uint8_t v);
 
 /* ── DJ decks (file-backed WAV presets on SD) ───── */
 esp_err_t amy_bridge_dj_load(uint8_t deck, const char *filename);
