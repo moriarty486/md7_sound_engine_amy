@@ -100,10 +100,12 @@ void es8388_set_hp_vol(uint8_t pct)
     SemaphoreHandle_t mutex = codec_mutex();
     if (!mutex || xSemaphoreTake(mutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
     s_headphone_pct = pct;
+    bool applied = s_headphone_active;
     if (s_headphone_active) apply_active_volume_locked();
     xSemaphoreGive(mutex);
-    ESP_LOGI(TAG, "HP volume: %u%% (OUT1=0x%02x%s)", pct,
-             volume_to_out1_reg(pct), pct == 0 ? ", muted" : "");
+    ESP_LOGI(TAG, "HP volume: %u%% (OUT1=0x%02x%s)%s", pct,
+             volume_to_out1_reg(pct), pct == 0 ? ", muted" : "",
+             applied ? "" : " [stored — HP path not active, jacks unplugged?]");
 }
 
 void es8388_set_headphone_active(bool active)

@@ -129,6 +129,18 @@ void pcm_deinit() {
 // The number of bits used to hold the table index.
 #define PCM_INDEX_BITS (31 - PCM_INDEX_FRAC_BITS)
 
+/* Streamed files use a finer phase grid than baked ROM tables.  At 8
+ * fraction bits the per-output phase step truncates to trunc(fpo*256),
+ * which is -0.1% at 44.1 kHz but -0.4% at 16 kHz and -1.6% at 8 kHz —
+ * exactly the low-rate ("256 kbps") WAVs.  Combined with the integer
+ * position catch-up that skipped ~1 source frame every few 5.3 ms
+ * blocks, low-rate files rattled (62-125 Hz grit).  14 bits bounds the
+ * step error to <0.02% and the residual seam to sub-microseconds.  The
+ * stream window is only AMY_BLOCK_SIZE*PCM_FILE_BUFFER_MULT (2048)
+ * frames, so a 2^17 index space is ample. */
+#define PCM_FILE_INDEX_FRAC_BITS 14
+#define PCM_FILE_INDEX_BITS (31 - PCM_FILE_INDEX_FRAC_BITS)
+
 static void fclose_if_file(memorypcm_preset_t *preset) {
     if (preset == NULL) {
         return;
@@ -256,6 +268,11 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
         memorypcm_preset_t rom_local;
         memorypcm_preset_t *preset =
             get_preset_for_preset_number(synth[osc]->preset, &rom_local);
+        /* Streamed files get the finer phase grid; ROM/other presets keep
+         * the historical 8-bit fraction (bit-identical behaviour). */
+        const int pcm_bits = (preset->type == AMY_PCM_TYPE_FILE)
+                                 ? PCM_FILE_INDEX_BITS : PCM_INDEX_BITS;
+        const float pcm_scale = (float)(1 << pcm_bits);
         float logfreq = msynth[osc]->logfreq;
         // If osc[midi_note] is set, shift the freq by the preset's default base_note.
         if (AMY_IS_SET(synth[osc]->midi_note)) {
@@ -292,7 +309,7 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
              * content every block (~0.4%: the track played short, and the
              * position ran ahead of the audio, so the disc-angle servo had
              * to seek it back every few seconds). */
-            uint32_t frames_needed = (uint32_t)ceilf(frames_per_output * AMY_BLOCK_SIZE) + 1;
+            uint32_t frames_needed = (uint32_t)ceilf(frames_per_output * AMY_BLOCK_SIZE) + 2;
             float played_f = frames_per_output * (float)AMY_BLOCK_SIZE;
             uint32_t max_frames = AMY_BLOCK_SIZE * PCM_FILE_BUFFER_MULT;
             if (frames_needed > max_frames) {
@@ -341,7 +358,12 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                 // reached end of file (or, playing in reverse, the start)
                 synth[osc]->status = SYNTH_OFF;
             }
-            synth[osc]->phase = 0;
+            /* Seed the phase with the sub-frame position carried in
+             * play_frac so this block starts exactly where the previous
+             * block's timeline ended.  Resetting to 0 lost the carry and
+             * the integer position catch-up then skipped ~1 source frame
+             * every few blocks — a gritty rattle at low sample rates. */
+            synth[osc]->phase = reverse ? 0 : F2P(preset->play_frac / pcm_scale);
         }
         if (preset->sample_ram == NULL || sample_length == 0) {
             synth[osc]->status = SYNTH_OFF;
@@ -349,11 +371,11 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
         }
 
         SAMPLE amp = F2S(msynth[osc]->amp);
-        PHASOR step = F2P((playback_freq / (float)AMY_SAMPLE_RATE) / (float)(1 << PCM_INDEX_BITS));
+        PHASOR step = F2P((playback_freq / (float)AMY_SAMPLE_RATE) / pcm_scale);
         const LUTSAMPLE* table = preset->sample_ram;
-        uint32_t base_index = INT_OF_P(synth[osc]->phase, PCM_INDEX_BITS);
+        uint32_t base_index = INT_OF_P(synth[osc]->phase, pcm_bits);
         for(uint16_t i=0; i < AMY_BLOCK_SIZE; i++) {
-            SAMPLE frac = S_FRAC_OF_P(synth[osc]->phase, PCM_INDEX_BITS);
+            SAMPLE frac = S_FRAC_OF_P(synth[osc]->phase, pcm_bits);
             LUTSAMPLE b = 0;
             LUTSAMPLE c = 0;
             uint32_t next_index = base_index + 1;
@@ -391,7 +413,7 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
             }
             SAMPLE sample = L2S(b) + MUL4_SS(L2S(c - b), frac);
             synth[osc]->phase = P_WRAPPED_SUM(synth[osc]->phase, step);
-            base_index = INT_OF_P(synth[osc]->phase, PCM_INDEX_BITS);
+            base_index = INT_OF_P(synth[osc]->phase, pcm_bits);
 
             if(preset->type != AMY_PCM_TYPE_FILE) {
                 // For non-file samples, we have to check for end of sample/looping.

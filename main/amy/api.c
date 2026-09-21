@@ -351,7 +351,9 @@ void amy_bleep_synth(uint32_t start) {
     // you have to use notes with synths, so the voice manager can grok.
     e.midi_note = 57;
     e.pan_coefs[COEF_CONST] = 0.9;
-    e.velocity = 1;
+    e.velocity = 0.6f;  /* LOCAL 2026-09-21: was 1.0 — the overlapped notes summed to
+                           1.303 FS at AMY_BUS0_FULL_SCALE 7.0 and hard-clipped
+                           (crunchy boot beep); 0.6 keeps it clear of the knee. */
     amy_add_event(&e);
     e.time = start + 150;
     e.midi_note = 69;

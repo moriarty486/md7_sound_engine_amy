@@ -221,6 +221,8 @@ static int16_t s_dj_rate_permille[DJ_DECK_COUNT];
 /* Platter travel since the deck started, and the frame that travel maps to. */
 static float s_dj_disc_cdeg[DJ_DECK_COUNT];
 static uint32_t s_dj_disc_anchor_frame[DJ_DECK_COUNT];
+/* Latched at the first position report after transport, not at transport. */
+static bool s_dj_disc_anchor_pending[DJ_DECK_COUNT];
 #define DJ_RATE_MAX_PERMILLE 2500
 /* Position is pulled back onto the disc once the error exceeds ~30 ms of
  * audio; below that the rate-following is already close enough. */
@@ -309,6 +311,13 @@ static bool s_usb_output_active = false;
 
 #define LOCAL_I2S_DMA_DESC_NUM 6
 
+/* Engine output calibration: AMY scales each bus by 0.1 × volume[bus], so
+ * this is the deck-wide full-scale gain (7.0 = 0.7 linear ≈ −3 dB vs
+ * AMY's documented max of 10.0).  Calibration constant, NOT a user
+ * volume — the per-mode nav volumes (codec DAC/OUT1, UAC) remain the
+ * user-facing control. */
+#define AMY_BUS0_FULL_SCALE 7.0f
+
 static void set_usb_output_active(bool active)
 {
     if (active == s_usb_output_active || !s_tx_handle) return;
@@ -357,6 +366,22 @@ void amy_bridge_init(void)
         e.synth = 10;
         e.freq_coefs[COEF_BEND] = 0.0f;
         amy_add_event(&e);
+    }
+
+    /* ── Bus 0 output gain ──
+     * amy_fill_buffer() scales every bus by 0.1 × volume[bus] and the bus
+     * default is volume = 1.0 → 0.1 gain (−20 dB); the ESP output stage
+     * drops one more bit (>>1, −6 dB).  AMY's documented full-volume point
+     * is 10.0 (MAX_VOLUME 11.0), but at 10.0 several voices/decks summing
+     * ride the soft limiter constantly — 7.0 keeps ~3 dB of headroom below
+     * the knee while still ~+17 dB over the stock default.  Bus 0 is the
+     * only bus used here.  This is calibration, not a user volume. */
+    {
+        amy_event e = amy_default_event();
+        e.volume[0] = AMY_BUS0_FULL_SCALE;
+        amy_add_event(&e);
+        printf("[AMY_BRIDGE] Bus 0 output volume = %.1f (headroom-calibrated)\n",
+               (double)AMY_BUS0_FULL_SCALE);
     }
 
     /* ── Initialise sequencer for drum patterns (64 tags max) ── */
@@ -820,8 +845,11 @@ void amy_bridge_all_notes_off(void)
 
 void amy_bridge_set_volume(uint8_t volume)
 {
-    /* AMY bus volume: 0.0 – 1.0 */
-    float vol = (float)volume / 127.0f;
+    /* Diagnostic/service hook (PARAM_VOLUME).  Maps the 0–127 wire value
+     * onto the engine's calibrated range (AMY multiplies by 0.1 internally)
+     * so a "max" command lands exactly on AMY_BUS0_FULL_SCALE and can never
+     * push the bus past the chosen headroom. */
+    float vol = (float)volume * (AMY_BUS0_FULL_SCALE / 127.0f);
     amy_event e = amy_default_event();
     e.volume[0] = vol;  /* bus 0 volume */
     amy_add_event(&e);
@@ -882,6 +910,7 @@ void amy_bridge_dj_transport(uint8_t deck, bool playing)
     if (deck >= DJ_DECK_COUNT) return;
     if (!playing) {
         printf("[DJDBG] d%u transport OFF\n", deck);
+        s_dj_disc_anchor_pending[deck] = false;
         dj_reset_deck(deck);
         return;
     }
@@ -894,9 +923,14 @@ void amy_bridge_dj_transport(uint8_t deck, bool playing)
         pcm_seek_file_preset(preset, 0);
         current = 0;
     }
-    /* Anchor the disc-angle mapping at wherever this play-through starts. */
+    /* Anchor the disc-angle mapping at wherever this play-through starts.
+     * Re-latched lazily at the first position report (see
+     * amy_bridge_dj_apply_position): Board A starts reporting travel only
+     * after its 0.7 s start grace, so anchoring here would leave the whole
+     * grace window uncounted and yank the stream on the first servo check. */
     s_dj_disc_anchor_frame[deck] = current;
     s_dj_disc_cdeg[deck] = 0.0f;
+    s_dj_disc_anchor_pending[deck] = true;
     printf("[DJDBG] d%u transport ON anchor=%lu\n", deck, (unsigned long)current);
     dj_reset_deck(deck);
     amy_event event = amy_default_event();
@@ -1009,12 +1043,26 @@ void amy_bridge_dj_set_rate(uint8_t deck, int16_t rate_permille)
 void amy_bridge_dj_apply_position(uint8_t deck, int32_t delta_centidegrees)
 {
     if (deck >= DJ_DECK_COUNT || !s_dj_loaded[deck] || delta_centidegrees == 0) return;
-    s_dj_disc_cdeg[deck] += (float)delta_centidegrees;
 
     uint32_t current = 0, total = 0, sample_rate = 0;
     uint16_t preset = sd_card_get_wav_preset(deck);
     if (!pcm_get_file_progress(preset, &current, &total, &sample_rate) ||
         sample_rate == 0 || total == 0) return;
+
+    if (s_dj_disc_anchor_pending[deck]) {
+        /* Latch the disc mapping on the FIRST position report and drop that
+         * report: its travel covers the window between transport and this
+         * moment, during which Board A counted nothing (start grace) while
+         * the stream already ran at nominal.  Anchoring here makes disc
+         * travel and stream position agree from the servo's first step. */
+        s_dj_disc_anchor_pending[deck] = false;
+        s_dj_disc_anchor_frame[deck] = current;
+        s_dj_disc_cdeg[deck] = 0.0f;
+        dj_debug_log(deck, esp_timer_get_time(), delta_centidegrees,
+                     (int64_t)current, current, sample_rate);
+        return;
+    }
+    s_dj_disc_cdeg[deck] += (float)delta_centidegrees;
 
     /* 20000 cdeg of platter travel = 1 s of audio ("1 rev = 1.8 s"). */
     int64_t expected = (int64_t)s_dj_disc_anchor_frame[deck] +
@@ -1024,6 +1072,20 @@ void amy_bridge_dj_apply_position(uint8_t deck, int32_t delta_centidegrees)
     if (expected > (int64_t)total) expected = (int64_t)total;
 
     int64_t error = expected - (int64_t)current;
+
+    /* While the commanded rate sits on the ±DJ_RATE_MAX_PERMILLE clamp the
+     * stream is already running as fast as it can and physically cannot
+     * follow the platter; the disc mapping then outruns the audio and every
+     * report would yank the stream forward — heard as broken/chopped sound
+     * when the disc is spun very fast.  Keep accumulating travel (s_dj_disc_
+     * cdeg above stays true) and let the resync happen once, from the full
+     * error, when the spin comes back into range. */
+    if (s_dj_rate_permille[deck] >= DJ_RATE_MAX_PERMILLE) {
+        dj_debug_log(deck, esp_timer_get_time(), delta_centidegrees, expected,
+                     current, sample_rate);
+        return;
+    }
+
     if (error < 0) error = -error;
     if (error < (int64_t)(sample_rate / DJ_POS_CORRECT_DIVISOR)) {
         dj_debug_log(deck, esp_timer_get_time(), delta_centidegrees, expected,

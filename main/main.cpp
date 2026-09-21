@@ -98,7 +98,16 @@ static void hp_detect_task(void *param) {
     };
 
     bool last_plugged = hp_voltage_mv() < 3000;
-    uint32_t last_sent_ms = 0;
+    /* Apply the detected state NOW: the codec path select, amp enable and
+     * Board A report must reflect reality even when no plug transition
+     * has occurred yet.  (Previously only the boot-time DIGITAL read of
+     * this analog pin set the state, and the change-only task could then
+     * never correct it — the HP volume path stayed inactive while A was
+     * told headphones were plugged, so nav volume did nothing.) */
+    es8388_set_headphone_active(last_plugged);
+    gpio_set_level(PIN_AMP_EN, last_plugged ? 0 : 1);
+    uart_slave_c_send_hp_status(last_plugged ? 1 : 0);
+    uint32_t last_sent_ms = (uint32_t)(esp_timer_get_time() / 1000);
     while (1) {
         bool plugged = hp_voltage_mv() < 3000;  /* <3.0 V = plugged in */
         uint32_t now_ms = esp_timer_get_time() / 1000;
@@ -157,10 +166,12 @@ extern "C" void app_main(void)
 
     /* ── Init peripherals ── */
     es8388_init_i2c();
-    bool headphones_plugged = gpio_get_level(PIN_HP_DET) == 0;
-    es8388_set_headphone_active(headphones_plugged);
+    /* PIN_HP_DET is an ANALOG line (GPIO2 = ADC1_CH1): do NOT read it
+     * digitally here — a bogus value would latch the wrong headphone-
+     * active state that the change-only detect task never corrects.
+     * hp_detect_task applies the real (ADC) state when it starts. */
+    gpio_set_level(PIN_AMP_EN, 0);   /* amp silent until the detect task runs */
     amy_bridge_init();      /* allocates PSRAM for I2S DMA / audio buffers */
-    gpio_set_level(PIN_AMP_EN, headphones_plugged ? 0 : 1);
     uart_slave_c_init();
     bt_antenna_test_init(); /* low-duty broadcast only; no scan/poll task */
     esp_err_t usb_ret = usb_audio_host_start();
