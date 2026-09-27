@@ -23,6 +23,12 @@ extern "C" {
 /** AMY file-backed PCM preset range reserved for SD WAV banks. */
 #define SD_WAV_PRESET_BASE   240
 
+/** Number of loadable SD WAV banks (presets 240..255).
+ *  Banks 0/1 are the DJ decks, 2..14 are the Beat & Sampler kit keys
+ *  (key k -> bank 2+k), 15 is spare.  Streamed from SD — each loaded bank
+ *  holds only a 16 KB stdio buffer + an 8 KB AMY stream window (PSRAM). */
+#define SD_WAV_BANKS         16
+
 /** File entry returned in a directory listing */
 typedef struct {
     char    name[SD_MAX_FILENAME];
@@ -57,14 +63,18 @@ esp_err_t sd_card_list_dir(sd_file_entry_t *entries, int max_entries,
                            int *out_count);
 
 /**
- * Load a WAV file from SD card into the sampler engine.
- * The file is loaded as a multi-key (chromatic) sample.
+ * Load a WAV file from SD card into a WAV bank (streamed from SD, not RAM).
+ * The file is loaded as a file-backed AMY PCM preset pitched from its
+ * own sample rate; MIDI note 60 plays it at native speed.
  *
- * @param filename  Full path, e.g. "/Piano.wav"
- * @param bank      Sampler bank index (0-3) to load into
+ * @param filename  Root-directory file name, e.g. "Kick.wav"
+ * @param bank      WAV bank index (0..SD_WAV_BANKS-1) to load into
  * @return ESP_OK on success
  */
 esp_err_t sd_card_load_wav(const char *filename, uint8_t bank);
+
+/** Unload a WAV bank: closes its file handle and frees its stream buffers. */
+esp_err_t sd_card_unload_wav(uint8_t bank);
 
 /** Load a root-directory WAV as a file-backed DJ deck preset. */
 esp_err_t sd_card_load_dj_wav(const char *filename, uint8_t deck);

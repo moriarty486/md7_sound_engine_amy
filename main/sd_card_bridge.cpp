@@ -23,10 +23,15 @@ extern "C" {
 static const char *SD_TAG = "SD_BRIDGE";
 static bool s_sd_mounted = false;
 static sdmmc_card_t *s_card = NULL;
-static char s_loaded_name[4][SD_MAX_FILENAME];
+static char s_loaded_name[SD_WAV_BANKS][SD_MAX_FILENAME];
 static uint8_t s_loaded_bank;
 
-#define AMY_SD_MAX_OPEN_FILES 5
+/* File-handle pool for AMY's streamed WAV presets.  Handle 0 is reserved
+ * (0 = failure on open), so AMY_SD_MAX_OPEN_FILES-1 files can be open at
+ * once.  20 handles cover 2 DJ decks + 13 kit keys + spare, with the
+ * per-file buffers (16 KB stdio + 8 KB stream window) allocated from
+ * PSRAM by main.cpp's reservation margin. */
+#define AMY_SD_MAX_OPEN_FILES 21
 #define AMY_SD_STREAM_BUFFER_BYTES (16 * 1024)
 static FILE *s_amy_files[AMY_SD_MAX_OPEN_FILES];
 
@@ -89,7 +94,7 @@ esp_err_t sd_card_init(void)
 
     esp_vfs_fat_sdmmc_mount_config_t mount = {
         .format_if_mount_failed = false,
-        .max_files = 5,
+        .max_files = 24,               /* 20 AMY stream handles + listing/ops */
         .allocation_unit_size = 16 * 1024,
     };
 
@@ -164,7 +169,7 @@ esp_err_t sd_card_list_dir(sd_file_entry_t *entries, int max_entries,
 /* ── WAV FILE PRESETS ── */
 esp_err_t sd_card_load_dj_wav(const char *filename, uint8_t bank)
 {
-    if (!s_sd_mounted || !filename || bank >= 4) return ESP_ERR_INVALID_ARG;
+    if (!s_sd_mounted || !filename || bank >= SD_WAV_BANKS) return ESP_ERR_INVALID_ARG;
     if (strstr(filename, "..") || strchr(filename, '/')) return ESP_ERR_INVALID_ARG;
     if (!is_wav_ext(filename)) return ESP_ERR_NOT_SUPPORTED;
 
@@ -198,9 +203,22 @@ esp_err_t sd_card_load_dj_wav(const char *filename, uint8_t bank)
 
 esp_err_t sd_card_load_wav(const char *filename, uint8_t bank)
 {
-    (void)filename;
-    (void)bank;
-    return ESP_ERR_NOT_SUPPORTED;
+    /* The AMY sampler path uses the same file-backed PCM preset loader as
+     * the DJ decks — bank 0..SD_WAV_BANKS-1 → preset SD_WAV_PRESET_BASE + bank.
+     * Nothing is copied to RAM: AMY streams the WAV from SD through its
+     * ~8 KB window while the 16 KB stdio buffer smooths the physical reads. */
+    return sd_card_load_dj_wav(filename, bank);
+}
+
+esp_err_t sd_card_unload_wav(uint8_t bank)
+{
+    if (!s_sd_mounted || bank >= SD_WAV_BANKS) return ESP_ERR_INVALID_ARG;
+    /* pcm_unload_preset closes the stream FILE and frees its buffers
+     * (no-op when the bank is already empty). */
+    pcm_unload_preset(sd_card_get_wav_preset(bank));
+    s_loaded_name[bank][0] = '\0';
+    ESP_LOGI(SD_TAG, "WAV bank %u unloaded", bank);
+    return ESP_OK;
 }
 
 uint16_t sd_card_get_wav_preset(uint8_t bank)
@@ -210,7 +228,7 @@ uint16_t sd_card_get_wav_preset(uint8_t bank)
 
 const char *sd_card_get_loaded_name(uint8_t bank)
 {
-    return bank < 4 ? s_loaded_name[bank] : "";
+    return bank < SD_WAV_BANKS ? s_loaded_name[bank] : "";
 }
 
 uint8_t sd_card_get_loaded_bank(void) { return s_loaded_bank; }

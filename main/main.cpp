@@ -185,12 +185,21 @@ extern "C" void app_main(void)
     xTaskCreate(hp_detect_task, "hp_detect", 4096, NULL, 5, NULL);
     xTaskCreate(beat_report_task, "beat_report", 3072, NULL, 3, NULL);
 
-    /* ── PSRAM pre-allocation: reserve REMAINING PSRAM after AMY ── */
-    size_t psram_sz = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    /* ── PSRAM pre-allocation: keep the excess out of the general heap ──
+     * SD WAV streams need PSRAM headroom: every open file holds a 16 KB
+     * stdio buffer plus an ~8 KB AMY stream window (17 banks ≈ 450 KB).
+     * Leave 4 MB free for those buffers and hold on to the remainder so
+     * unrelated allocations cannot splinter it. */
+    #define PSRAM_KEEP_FREE_BYTES (4 * 1024 * 1024)
+    size_t psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    size_t psram_sz = (psram_free > PSRAM_KEEP_FREE_BYTES)
+                        ? psram_free - PSRAM_KEEP_FREE_BYTES : 0;
     if (psram_sz > 0) {
         void *ps = heap_caps_calloc(1, psram_sz, MALLOC_CAP_SPIRAM);
         if (ps) {
-            printf("PSRAM: %u bytes reserved\n", (unsigned)psram_sz);
+            printf("PSRAM: %u bytes reserved, %u left for audio buffers\n",
+                   (unsigned)psram_sz,
+                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
         }
     }
 

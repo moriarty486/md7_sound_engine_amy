@@ -326,6 +326,25 @@ static void handle_command(const uint8_t *buf, int len)
         }
         break;
 
+    case CMD_SAMPLER_MODE:
+        /* [enabled(1)] [bank(1), 0xFF = last loaded SD WAV] — while
+         * enabled, note on/off play the file-backed WAV pitched from C4
+         * instead of the AMY patch. */
+        if (len >= 2) {
+            uint8_t bank = (len >= 3) ? buf[2] : 0xFF;
+            ESP_LOGI(TAG, "DISPATCH: SAMPLER_MODE on=%d bank=%u", buf[1], bank);
+            amy_bridge_set_sampler_mode(buf[1] != 0, bank);
+        }
+        break;
+
+    case CMD_SAMPLER_KIT:
+        /* 13 bytes: WAV bank per key (C4..B4, C-HIGH); 0xFF = default. */
+        if (len >= 14) {
+            ESP_LOGI(TAG, "DISPATCH: SAMPLER_KIT");
+            amy_bridge_set_sampler_kit(&buf[1]);
+        }
+        break;
+
     case CMD_SET_USB_AUDIO:
         if (len >= 2) {
             esp_err_t ret = usb_audio_host_set_enabled(buf[1] != 0);
@@ -499,6 +518,15 @@ static void handle_command(const uint8_t *buf, int len)
         printf("[SD_RESP] Sending SD_LOAD_RESP bank=%d name=\"%s\" nl=%d payload=%d\n",
                bank, loaded, nl, 4 + nl);
         uart_slave_send_framed_response(CMD_SD_LOAD_RESP, resp, 4 + nl);
+        break;
+    }
+
+    case CMD_SD_UNLOAD: {
+        /* Payload: [bank(1)] — drop the bank's file-backed preset
+         * (closes the stream handle, frees its PSRAM buffers). */
+        if (len < 2) break;
+        ESP_LOGI(TAG, "DISPATCH: SD_UNLOAD bank=%d", buf[1]);
+        sd_card_unload_wav(buf[1]);
         break;
     }
 

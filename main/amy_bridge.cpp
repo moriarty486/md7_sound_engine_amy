@@ -212,6 +212,36 @@ static uint8_t s_active_synth = 1;  /* AMY synth number (MIDI ch 1) */
 #define DJ_DECK_COUNT    2
 #define DJ_DECK_OSC_BASE 110
 
+/* ── SD sampler mode: file-backed WAV played by the keyboard ──
+ * Voices sit just above the DJ decks (110/111) and stay below the
+ * chorus mod sources (AMY_OSCS + 0..3) — never beyond AMY_OSCS +
+ * AMY_NUM_BUSES - 1. */
+#define SAMPLER_OSC_BASE 112
+#define SAMPLER_VOICES   4
+#define SAMPLER_KEYS     13   /* C4..B4 + C-HIGH */
+static bool    s_sampler_on   = false;
+static uint8_t s_sampler_bank = 0;
+static uint8_t s_sampler_note[SAMPLER_VOICES] = {0};  /* note per voice, 0 = free */
+static uint8_t s_sampler_key_bank[SAMPLER_KEYS];      /* 0xFF = default bank */
+/* Trigger time per voice.  AMY's osc status is written by the audio task
+ * a block later, so a note-on processed NOW still sees the previous
+ * note's status — for a grace window after a trigger the bridge treats
+ * the voice as busy even if the status reads OFF.  Without this, three
+ * keys pressed together all allocated voice 0 (status still stale-OFF)
+ * and only the last one sounded. */
+static int64_t s_sampler_start_us[SAMPLER_VOICES] = {0};
+#define SAMPLER_TRIGGER_GRACE_US 100000   /* 100 ms */
+
+/* Is voice i busy?  note==0 = free; AUDIBLE = busy; a very recent
+ * trigger (status still stale) also counts as busy. */
+static bool sampler_voice_busy(uint8_t i, int64_t now)
+{
+    if (s_sampler_note[i] == 0) return false;
+    if (synth[SAMPLER_OSC_BASE + i] == NULL) return false;
+    if (synth[SAMPLER_OSC_BASE + i]->status == SYNTH_AUDIBLE) return true;
+    return (now - s_sampler_start_us[i]) < SAMPLER_TRIGGER_GRACE_US;
+}
+
 static bool s_dj_loaded[DJ_DECK_COUNT];
 static bool s_dj_playing[DJ_DECK_COUNT];
 static uint8_t s_dj_crossfader = 50;
@@ -441,6 +471,10 @@ void amy_bridge_init(void)
            PIN_I2S_BCLK, PIN_I2S_LRCK, PIN_I2S_DOUT, PIN_I2S_MCLK);
 
     s_active_synth = 1;
+
+    /* Kit map: every key starts on the default (last loaded) WAV bank. */
+    for (int i = 0; i < SAMPLER_KEYS; i++) s_sampler_key_bank[i] = 0xFF;
+
     printf("[AMY_BRIDGE] AMY ready (synth 1 = Juno-6, synth 0 = bleeper)\n");
 }
 
@@ -748,8 +782,144 @@ void amy_bridge_set_adsr(uint8_t param, uint8_t value)
     printf("[AMY_BRIDGE] ADSR %c = %u (active)\n", "ADSR"[idx], value);
 }
 
+/* ══════════ SD sampler mode (file-backed WAV keyboard) ══════════ */
+
+static void sampler_stop_all(void)
+{
+    for (uint8_t v = 0; v < SAMPLER_VOICES; v++) {
+        amy_event e = amy_default_event();
+        e.reset_osc = SAMPLER_OSC_BASE + v;
+        amy_add_event(&e);
+        s_sampler_note[v]     = 0;
+        s_sampler_start_us[v] = 0;
+    }
+}
+
+void amy_bridge_set_sampler_mode(bool on, uint8_t bank)
+{
+    if (!on) {
+        if (s_sampler_on) {
+            sampler_stop_all();
+            s_sampler_on = false;
+            printf("[SAMPLER] off\n");
+        }
+        return;
+    }
+    if (bank == 0xFF) bank = sd_card_get_loaded_bank();
+    if (bank >= SD_WAV_BANKS) bank = 0;
+    if (s_sampler_on && bank == s_sampler_bank) return;
+
+    sampler_stop_all();
+    s_sampler_bank = bank;
+    s_sampler_on   = true;
+    printf("[SAMPLER] on bank=%u preset=%u (%s)\n", bank,
+           sd_card_get_wav_preset(bank), sd_card_get_loaded_name(bank));
+}
+
+void amy_bridge_set_sampler_kit(const uint8_t *banks)
+{
+    if (!banks) return;
+    for (int i = 0; i < SAMPLER_KEYS; i++) s_sampler_key_bank[i] = banks[i];
+    printf("[SAMPLER] kit:");
+    for (int i = 0; i < SAMPLER_KEYS; i++) printf(" %02X", banks[i]);
+    printf("\n");
+}
+
+/* Key released in sampler mode: stop the voice playing this note NOW
+ * (hard stop, same reset_osc idiom as sampler_stop_all).  Matches by
+ * note only — a fast tap can release before AMY has run the note-on, so
+ * the osc status is not a reliable gate here. */
+static void sampler_note_off(uint8_t note)
+{
+    for (uint8_t i = 0; i < SAMPLER_VOICES; i++) {
+        if (s_sampler_note[i] == note) {
+            amy_event e = amy_default_event();
+            e.reset_osc = SAMPLER_OSC_BASE + i;
+            amy_add_event(&e);
+            s_sampler_note[i]     = 0;
+            s_sampler_start_us[i] = 0;
+            return;
+        }
+    }
+}
+
+static void sampler_note_on(uint8_t note, uint8_t velocity)
+{
+    /* Per-key WAV bank from the kit map (0xFF = default/last loaded). */
+    uint8_t bank = s_sampler_bank;
+    int idx = (int)note - 60;
+    if (idx >= 0 && idx < SAMPLER_KEYS && s_sampler_key_bank[idx] != 0xFF) {
+        bank = s_sampler_key_bank[idx];
+    }
+    if (bank >= SD_WAV_BANKS) bank = 0;
+    /* Assigned but nothing loaded in that bank → stay silent. */
+    if (sd_card_get_loaded_name(bank)[0] == '\0') return;
+
+    /* Reuse the voice already playing this note, else the first free
+     * voice, else steal round-robin.  "Free" must not trust AMY's osc
+     * status alone: it is updated a block later by the audio task, so
+     * back-to-back note-ons would all see stale-OFF and pile onto the
+     * same voice (see sampler_voice_busy). */
+    int64_t now_us = esp_timer_get_time();
+    uint8_t v = SAMPLER_VOICES;
+    for (uint8_t i = 0; i < SAMPLER_VOICES; i++) {
+        if (s_sampler_note[i] == note && sampler_voice_busy(i, now_us)) {
+            v = i;
+            break;
+        }
+    }
+    if (v == SAMPLER_VOICES) {
+        for (uint8_t i = 0; i < SAMPLER_VOICES; i++) {
+            if (!sampler_voice_busy(i, now_us)) {
+                v = i;
+                break;
+            }
+        }
+    }
+    if (v == SAMPLER_VOICES) {
+        static uint8_t s_steal = 0;
+        v = s_steal;
+        s_steal = (uint8_t)((s_steal + 1) % SAMPLER_VOICES);
+    }
+
+    /* One-shots always restart from the top: rewind the streamed file's
+     * read position.  At EOF the preset's byte cursor sits at the end, so
+     * without this every re-press would read 0 frames and stay silent
+     * (the DJ decks solve the same problem with a rewind-at-EOF check). */
+    uint16_t preset = sd_card_get_wav_preset(bank);
+    pcm_seek_file_preset(preset, 0);
+
+    /* Retrigger the file from the top on this voice */
+    amy_event r = amy_default_event();
+    r.reset_osc = SAMPLER_OSC_BASE + v;
+    amy_add_event(&r);
+
+    /* Phase: ORIGINAL pitch — every key fires the sample exactly as
+     * recorded (no key tracking; the per-slot ORIGINAL/KEY-TRACK modes
+     * and tuning arrive with the Sample-Pitch phase).  The sampler osc
+     * stays immune to the global bend (COEF_BEND 0), same as the DJ
+     * decks; COEF_CONST = 440 * rate gives exactly `rate`× playback. */
+    amy_event e = amy_default_event();
+    e.osc       = SAMPLER_OSC_BASE + v;
+    e.wave      = PCM_MIX;
+    e.preset    = preset;
+    e.velocity  = (float)velocity / 127.0f;
+    e.amp_coefs[COEF_CONST]  = 1.0f;
+    e.freq_coefs[COEF_CONST] = 440.0f;   /* rate 1.0× — native sample rate */
+    e.freq_coefs[COEF_BEND]  = 0.0f;
+    e.pan_coefs[COEF_CONST]  = 0.5f;
+    amy_add_event(&e);
+
+    s_sampler_note[v]     = note;
+    s_sampler_start_us[v] = esp_timer_get_time();
+}
+
 void amy_bridge_note_on(uint8_t note, uint8_t velocity)
 {
+    if (s_sampler_on) {
+        sampler_note_on(note, velocity);
+        return;
+    }
     amy_event e = amy_default_event();
     e.synth    = s_active_synth;
     e.midi_note = note;  /* standard MIDI — AMY patches are tuned to note 60 = C4 */
@@ -774,6 +944,10 @@ void amy_bridge_note_on(uint8_t note, uint8_t velocity)
 
 void amy_bridge_note_off(uint8_t note)
 {
+    if (s_sampler_on) {
+        sampler_note_off(note);   /* release cuts the one-shot */
+        return;
+    }
     amy_event e = amy_default_event();
     e.synth    = s_active_synth;
     e.midi_note = note;  /* match note_on */
@@ -833,6 +1007,7 @@ void amy_bridge_set_sound_fx(uint16_t fx_id)
 
 void amy_bridge_all_notes_off(void)
 {
+    sampler_stop_all();
     /* Stop all voices by sending velocity=0 to all notes */
     for (int n = 0; n < 128; n++) {
         amy_event e = amy_default_event();

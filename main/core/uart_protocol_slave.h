@@ -39,6 +39,7 @@
 /* ── SD Card / Sampler File Ops ───────────────── */
 #define CMD_SD_LIST             0x41  /* Board A→C: request file listing */
 #define CMD_SD_LOAD             0x42  /* Board A→C: + bank(1)+preset_idx(1)+fname_len(1)+fname(N) */
+#define CMD_SD_UNLOAD           0x63  /* Board A→C: + bank(1) — unload WAV bank (frees file+buffers) */
 #define CMD_SD_LIST_RESP        0x43  /* Board C→A: file listing entry */
 #define CMD_SD_LOAD_RESP        0x44  /* Board C→A: + bank(1)+result(1)+preset_cnt(1)+name_len(1)+name(N)+[pN_len(1)+pN_name(N)...] */
 #define CMD_SD_LIST_PRESETS     0x45  /* Board A→C: + fname_len(1)+fname(N) — list presets in SF2 */
@@ -72,6 +73,11 @@
 #define CMD_VU_LEVEL           0x5D  /* Board C→A: + level(1): AMY output peak 0-100 (log-mapped) */
 #define CMD_WAVE_STREAM        0x5E  /* Board A→C: + enabled(1) — start/stop the 30 Hz waveform feed */
 #define CMD_WAVE_DATA          0x5F  /* Board C→A: 128 signed 8-bit samples (left ch, trigger-aligned) */
+#define CMD_SAMPLER_MODE       0x60  /* Board A→C: + enabled(1) + bank(1): 0xFF = last loaded SD WAV.
+                                      * While enabled, note on/off play the file-backed PCM
+                                      * sample (pitched from C4) instead of the AMY patch */
+#define CMD_SAMPLER_KIT        0x61  /* Board A→C: + 13 bytes: WAV bank per key (C4..B4, C-HIGH);
+                                      * 0xFF = default bank from CMD_SAMPLER_MODE */
 
 #define DJ_MIX_CROSSFADER      0x00
 #define DJ_MIX_MASTER          0x01
