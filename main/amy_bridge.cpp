@@ -6,6 +6,7 @@
  */
 
 #include "amy_bridge.h"
+#include "mic_recorder.h"
 #include "es8388_driver.h"
 #include "sd_card_bridge.h"
 #include "load_info.h"
@@ -669,6 +670,7 @@ void amy_bridge_update(void)
     static int16_t mic_mono[AMY_BLOCK_SIZE];
     static output_sample_type external_input[AMY_BLOCK_SIZE * AMY_NCHANS];
     size_t mic_frames = usb_audio_host_read_mic(mic_mono, AMY_BLOCK_SIZE);
+    mic_recorder_push(mic_mono, mic_frames);   /* take recorder tap */
     for (size_t frame = 0; frame < AMY_BLOCK_SIZE; frame++) {
         output_sample_type sample = frame < mic_frames ? mic_mono[frame] : 0;
         external_input[frame * AMY_NCHANS] = sample;

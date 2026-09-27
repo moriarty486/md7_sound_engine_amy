@@ -7,6 +7,7 @@ idf_component_register(
         "amy_bridge.cpp"
         "sd_card_bridge.cpp"
         "load_info.c"
+        "mic_recorder.c"
         "bt_antenna_test.cpp"
         "usb_audio_host.c"
         "usb_headset_hid.c"

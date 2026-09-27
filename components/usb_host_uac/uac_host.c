@@ -92,6 +92,15 @@ static inline bool ptr_is_writable(const void *ptr)
 
 static const char *TAG = "uac-host";
 
+/* Local diagnostics: which step of uac_host_device_start() failed last
+ * (1 = interface state check, 2 = claim + transfer prepare, 3 = resume)
+ * and, when resume failed, which of its sub-steps (1 = UAC2 clock,
+ * 2 = alt-0 reset, 3 = alt switch, 4 = RX submit) plus its esp_err_t.
+ * All zero when the last sequence succeeded. */
+static volatile uint8_t s_last_start_stage;
+static volatile uint8_t s_last_resume_stage;
+static volatile uint16_t s_last_resume_err;
+
 #define DEFAULT_CTRL_XFER_TIMEOUT_MS        (5000)
 #define DEFAULT_ISOC_XFER_TIMEOUT_MS        (100)
 #define INTERFACE_FLAGS_OFFSET              (16)
@@ -1277,7 +1286,23 @@ static esp_err_t uac_host_interface_release_and_free_transfer(uac_iface_t *iface
     UAC_RETURN_ON_INVALID_ARG(iface->parent);
 
     UAC_RETURN_ON_FALSE(is_interface_in_list(iface), ESP_ERR_NOT_FOUND, "Interface handle not found");
-    UAC_RETURN_ON_ERROR(usb_host_interface_release(s_uac_driver->client_handle, iface->parent->dev_hdl, iface->dev_info.iface_num), "Unable to release UAC Interface");
+    esp_err_t rel_ret = usb_host_interface_release(s_uac_driver->client_handle, iface->parent->dev_hdl, iface->dev_info.iface_num);
+    if (rel_ret == ESP_ERR_INVALID_STATE && iface->cur_alt != UINT8_MAX) {
+        /* In-flight URBs block the release (e.g. after a failed stream
+         * start).  Halt+flush the endpoint to cancel them, then retry —
+         * otherwise the EP stays allocated and every later claim fails
+         * with "EP already allocated". */
+        uint8_t ep_addr = iface->iface_alt[iface->cur_alt].ep_addr;
+        ESP_LOGW(TAG, "Release blocked, cancelling URBs on EP 0x%02X", ep_addr);
+        for (int attempt = 0; rel_ret == ESP_ERR_INVALID_STATE && attempt < 3; attempt++) {
+            usb_host_endpoint_halt(iface->parent->dev_hdl, ep_addr);
+            usb_host_endpoint_flush(iface->parent->dev_hdl, ep_addr);
+            usb_host_endpoint_clear(iface->parent->dev_hdl, ep_addr);
+            vTaskDelay(pdMS_TO_TICKS(20));
+            rel_ret = usb_host_interface_release(s_uac_driver->client_handle, iface->parent->dev_hdl, iface->dev_info.iface_num);
+        }
+    }
+    UAC_RETURN_ON_ERROR(rel_ret, "Unable to release UAC Interface");
 
     if (iface->free_xfer_list) {
         for (int i = 0; i < iface->xfer_num; i++) {
@@ -1520,6 +1545,29 @@ static void stream_tx_xfer_done(usb_transfer_t *out_xfer)
     uac_host_user_interface_callback(iface, UAC_HOST_DEVICE_EVENT_TRANSFER_ERROR);
 }
 
+/* ── AB13X-class interface-setup quirk (local addition) ─────────────────
+ * The Linux kernel flags these chips with QUIRK_FLAG_FORCE_IFACE_RESET |
+ * QUIRK_FLAG_IFACE_DELAY (sound/usb/quirks.c): setting up the streaming
+ * interface fails without an alt-0 reset first, and each interface setup
+ * needs ~50 ms settling time.  Mirror that here. */
+static bool uac_iface_needs_reset_quirk(const uac_iface_t *iface)
+{
+    static const struct { uint16_t vid, pid; } quirk_list[] = {
+        { 0x001F, 0x0B21 }, /* AB13X USB Audio (this project's test mic) */
+        { 0x3C20, 0x3D21 }, /* AB13X USB Audio */
+        { 0x0020, 0x0B21 }, /* GHW-123P */
+        { 0x0624, 0x3D3F }, /* AB13X USB Audio */
+        { 0x001F, 0x0B23 }, /* AB17X USB Audio */
+    };
+    for (size_t i = 0; i < sizeof(quirk_list) / sizeof(quirk_list[0]); i++) {
+        if (iface->dev_info.VID == quirk_list[i].vid &&
+            iface->dev_info.PID == quirk_list[i].pid) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /**
  * @brief Suspend active interface, the interface will be in READY state
  *
@@ -1547,6 +1595,9 @@ static esp_err_t uac_host_interface_suspend(uac_iface_t *iface)
         ESP_LOGW(TAG, "Suspend Interface %d-%d Failed", iface->dev_info.iface_num, 0);
     } else {
         ESP_LOGI(TAG, "Suspend Interface %d-%d", iface->dev_info.iface_num, 0);
+    }
+    if (uac_iface_needs_reset_quirk(iface)) {
+        vTaskDelay(pdMS_TO_TICKS(50));  /* IFACE_DELAY: settle */
     }
 
     uint8_t ep_addr = iface->iface_alt[iface->cur_alt].ep_addr;
@@ -1585,22 +1636,52 @@ static esp_err_t uac_host_interface_resume(uac_iface_t *iface)
     UAC_RETURN_ON_FALSE((UAC_INTERFACE_STATE_READY == iface->state), ESP_ERR_INVALID_STATE, "Interface wrong state");
 
     uac_iface_alt_t *iface_alt = &iface->iface_alt[iface->cur_alt];
+    s_last_resume_stage = 1;
     if (iface->parent->bcd_adc == UAC_VERSION_2_0 && iface_alt->freq_ctrl_supported) {
         ESP_LOGI(TAG, "Set UAC2 clock %d frequency %"PRIu32, iface_alt->clock_source,
                  iface_alt->cur_sampling_freq);
-        UAC_RETURN_ON_ERROR(uac2_cs_request_set_clock_frequency(iface, iface_alt->clock_source,
-                                                                iface_alt->cur_sampling_freq),
-                            "Unable to set UAC2 clock frequency");
+        esp_err_t clk_ret = uac2_cs_request_set_clock_frequency(iface, iface_alt->clock_source,
+                                                                iface_alt->cur_sampling_freq);
+        if (clk_ret != ESP_OK) {
+            s_last_resume_err = (uint16_t)clk_ret;
+            return clk_ret;
+        }
+    }
+
+    // AB13X-class chips: the interface setup fails unless the interface is
+    // reset to alternate 0 first (Linux QUIRK_FLAG_FORCE_IFACE_RESET).
+    const bool iface_quirk = uac_iface_needs_reset_quirk(iface);
+    s_last_resume_stage = 2;
+    if (iface_quirk) {
+        usb_setup_packet_t reset_request;
+        USB_SETUP_PACKET_INIT_SET_INTERFACE(&reset_request, iface->dev_info.iface_num, 0);
+        uac_cs_request_t reset_cs = {0};
+        memcpy(&reset_cs, &reset_request, sizeof(usb_setup_packet_t));
+        esp_err_t reset_ret = uac_cs_request_set(iface->parent, &reset_cs);
+        if (reset_ret != ESP_OK) {
+            s_last_resume_err = (uint16_t)reset_ret;
+            ESP_LOGW(TAG, "Interface reset %d-0 failed: %s",
+                     iface->dev_info.iface_num, esp_err_to_name(reset_ret));
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));  /* IFACE_DELAY: settle */
     }
 
     // Set Interface alternate setting
+    s_last_resume_stage = 3;
     usb_setup_packet_t usb_request;
     USB_SETUP_PACKET_INIT_SET_INTERFACE(&usb_request, iface->dev_info.iface_num, iface_alt->alt_idx);
 
     // memcpy, because of alignment warning
     uac_cs_request_t uac_request = {0};
     memcpy(&uac_request, &usb_request, sizeof(usb_setup_packet_t));
-    UAC_RETURN_ON_ERROR(uac_cs_request_set(iface->parent, &uac_request), "Unable to set Interface alternate");
+    esp_err_t alt_ret = uac_cs_request_set(iface->parent, &uac_request);
+    if (alt_ret != ESP_OK) {
+        s_last_resume_err = (uint16_t)alt_ret;
+        return alt_ret;
+    }
+    if (iface_quirk) {
+        vTaskDelay(pdMS_TO_TICKS(100));  /* IFACE_DELAY: settle */
+    }
     ESP_LOGI(TAG, "Resume Interface %d-%d", iface->dev_info.iface_num, iface_alt->alt_idx);
     // Set endpoint frequency control
     if (iface->parent->bcd_adc == UAC_VERSION_1_0 && iface_alt->freq_ctrl_supported) {
@@ -1626,7 +1707,12 @@ static esp_err_t uac_host_interface_resume(uac_iface_t *iface)
             }
             iface->xfer_list[i] = iface->free_xfer_list[i];
             iface->free_xfer_list[i] = NULL;
-            UAC_RETURN_ON_ERROR(usb_host_transfer_submit(iface->xfer_list[i]), "Unable to submit RX transfer");
+            s_last_resume_stage = 4;
+            esp_err_t sub_ret = usb_host_transfer_submit(iface->xfer_list[i]);
+            if (sub_ret != ESP_OK) {
+                s_last_resume_err = (uint16_t)sub_ret;
+                return sub_ret;
+            }
         }
     } else if (iface->dev_info.type == UAC_STREAM_TX) {
         assert(!(iface->iface_alt[iface->cur_alt].ep_addr & USB_B_ENDPOINT_ADDRESS_EP_DIR_MASK));
@@ -1648,6 +1734,7 @@ static esp_err_t uac_host_interface_resume(uac_iface_t *iface)
     }
 
     // for TX, we check if data is available in the ringbuffer, if yes, we submit the transfer
+    s_last_resume_stage = 0;
     iface->state = UAC_INTERFACE_STATE_ACTIVE;
 
     return ESP_OK;
@@ -2587,6 +2674,19 @@ fail:
     return ret;
 }
 
+/**
+ * @brief [Local override] Get the current state of a UAC interface handle.
+ *
+ * Added for mic diagnostics: lets the application see whether a handle
+ * returned by uac_host_device_open() is usable (IDLE) or a stale entry
+ * left behind by a missed disconnect close.
+ */
+uint8_t uac_host_device_get_iface_state(uac_host_device_handle_t uac_dev_handle)
+{
+    uac_iface_t *iface = get_iface_by_handle(uac_dev_handle);
+    return iface ? (uint8_t)iface->state : 0xFF;
+}
+
 esp_err_t uac_host_handle_events(TickType_t timeout)
 {
     UAC_RETURN_ON_FALSE(s_uac_driver != NULL, ESP_ERR_INVALID_STATE, "UAC Driver is not installed");
@@ -2643,6 +2743,24 @@ esp_err_t uac_host_printf_device_param(uac_host_device_handle_t uac_dev_handle)
 
 // ------------------------ USB UAC Host driver API ----------------------------
 
+/* Which step of uac_host_device_start() failed last (local diagnostic):
+ * 1 = interface state check, 2 = claim + transfer prepare, 3 = resume
+ * (SET_INTERFACE / RX submits). 0 = last start sequence left no failure. */
+uint8_t uac_host_get_last_start_stage(void)
+{
+    return s_last_start_stage;
+}
+
+uint8_t uac_host_get_last_resume_stage(void)
+{
+    return s_last_resume_stage;
+}
+
+uint16_t uac_host_get_last_resume_err(void)
+{
+    return s_last_resume_err;
+}
+
 esp_err_t uac_host_device_start(uac_host_device_handle_t uac_dev_handle, const uac_host_stream_config_t *stream_config)
 {
     uac_iface_t *iface = get_iface_by_handle(uac_dev_handle);
@@ -2662,6 +2780,7 @@ esp_err_t uac_host_device_start(uac_host_device_handle_t uac_dev_handle, const u
 
     esp_err_t ret = ESP_OK;
     bool iface_claimed = false;
+    s_last_start_stage = 1;
     UAC_GOTO_ON_FALSE((UAC_INTERFACE_STATE_IDLE == iface->state), ESP_ERR_INVALID_STATE, "Interface wrong state");
 
     // check if any alt setting meets the channels, sample frequency and bit resolution requirements
@@ -2701,13 +2820,16 @@ esp_err_t uac_host_device_start(uac_host_device_handle_t uac_dev_handle, const u
                       ESP_ERR_INVALID_SIZE, "Calculated packet size exceeds endpoint max packet size");
 
     // Claim Interface and prepare transfer
+    s_last_start_stage = 2;
     UAC_GOTO_ON_ERROR(uac_host_interface_claim_and_prepare_transfer(iface), "Unable to claim Interface");
     iface_claimed = true;
     iface->flags |= stream_config->flags;
 
     if (!(iface->flags & FLAG_STREAM_SUSPEND_AFTER_START)) {
+        s_last_start_stage = 3;
         UAC_GOTO_ON_ERROR(uac_host_interface_resume(iface), "Unable to enable UAC Interface");
     }
+    s_last_start_stage = 0;
     uac_host_interface_unlock(iface);
     return ESP_OK;
 

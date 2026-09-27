@@ -96,6 +96,10 @@
 #define CMD_KIT_GET_RESP       0x71  /* Board C→A: + ok(1) + 13×slot(2); ok=0 = not restored yet */
 #define CMD_KIT_SET            0x72  /* Board A→C: + 13×slot(2) — persist the kit into the SD manifest */
 #define CMD_KIT_SET_RESP       0x73  /* Board C→A: + ok(1) */
+#define CMD_MIC_REC            0x74  /* Board A→C: + action(1): 1=start, 0=stop, 2=status, 3=clear result,
+                                      * 4=cancel+delete */
+#define CMD_MIC_RESP           0x75  /* Board C→A: + state(1)+level(1)+peak(1)+secs(2)+name_len(1)+name(N);
+                                      * state: 0 idle, 1 rec, 2 no-mic, 3 saved, 4 error, 5 saving */
 /* ── Beat & Sampler · slot info / waveform / trim ── */
 #define CMD_SLOT_INFO          0x64  /* Board A→C: + slot_lo(1) + slot_hi(1) — query a slot's WAV info */
 #define CMD_SLOT_INFO_RESP     0x65  /* Board C→A: + slot(2)+ok(1)+rate_hz(4)+ch(1)+frames(4)+dur_ms(4)+trim_start(4)+trim_end(4) = 24B */

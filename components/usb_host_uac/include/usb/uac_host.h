@@ -317,6 +317,33 @@ esp_err_t uac_host_printf_device_param(uac_host_device_handle_t uac_dev_handle);
  *      - ESP_FAIL if event handling is finished and the function should no longer be called
  *      - Other error codes returned by usb_host_client_handle_events()
  */
+/**
+ * @brief [Local override] Get the current interface state of an opened handle.
+ *
+ * @return Interface state (0=not-initialized, 1=idle, 2=ready, 3=active,
+ *         4=suspending) or 0xFF when the handle is invalid.
+ */
+uint8_t uac_host_device_get_iface_state(uac_host_device_handle_t uac_dev_handle);
+
+/**
+ * @brief [Local override] Which uac_host_device_start() step failed last.
+ *
+ * @return 1 = state check, 2 = claim+prepare, 3 = resume, 0 = none/failed
+ *         before the stage markers were reached.
+ */
+uint8_t uac_host_get_last_start_stage(void);
+
+/**
+ * @brief [Local override] Which uac_host_interface_resume() step failed last.
+ *
+ * @return 1 = clock, 2 = alt-0 reset, 3 = alt switch, 4 = RX submit,
+ *         0 = resume succeeded.
+ */
+uint8_t uac_host_get_last_resume_stage(void);
+
+/** @brief [Local override] esp_err_t of the last failed resume step. */
+uint16_t uac_host_get_last_resume_err(void);
+
 esp_err_t uac_host_handle_events(TickType_t timeout);
 
 // ------------------------ USB UAC Host driver API ----------------------------

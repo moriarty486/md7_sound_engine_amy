@@ -94,6 +94,8 @@ static atomic_bool s_mic_streaming;
 static atomic_bool s_mic_drain_pending;
 static atomic_uchar s_mic_level;
 static atomic_uint s_diagnostics;
+static atomic_uint s_mic_diag;
+static atomic_uint s_mic_diag_prev;
 static atomic_uint s_dropped_blocks;
 static atomic_uchar s_volume = 100;
 static atomic_uint s_stream_sample_rate = USB_AUDIO_SAMPLE_RATE;
@@ -108,6 +110,20 @@ static void set_status(uint8_t status, esp_err_t error)
 static void set_error_status(uint8_t status, esp_err_t error)
 {
     set_status(status, error);
+}
+
+/* Mic path diagnostics (same encoding as the main one): stage in the low
+ * byte, esp_err_t in bits 8+. Reported to Board A via PONG so mic failures
+ * stay visible while Board C's own USB console is offline in host mode.
+ * The previous value is kept too, so a record that lives for less than one
+ * heartbeat still shows up as "prev" on the next PONG. */
+static void set_mic_status(uint8_t status, esp_err_t error)
+{
+    uint32_t diagnostics = status | ((uint32_t)(uint16_t)error << 8);
+    atomic_store_explicit(&s_mic_diag_prev,
+                          atomic_load_explicit(&s_mic_diag, memory_order_relaxed),
+                          memory_order_relaxed);
+    atomic_store_explicit(&s_mic_diag, diagnostics, memory_order_release);
 }
 
 static bool alt_supports_rate(const uac_host_dev_alt_param_t *alt,
@@ -229,6 +245,33 @@ static void uac_driver_callback(uint8_t addr, uint8_t iface_num,
     xQueueSend(s_event_queue, &queued, 0);
 }
 
+/* Publish a mic start failure via the PONG diagnostics.  The mic diag is
+ * only visible when a PONG happens to sample it, so each record is held
+ * ~1.5 s (enough for the ~1 s status heartbeat) before the next change.
+ * Layout: bits 0-8 = esp_err_t, 9-11 = stage, 12-15 = iface state.
+ * A stage==3 (resume) failure also publishes a detail record whose state
+ * nibble is 0xB: bits 9-11 = resume stage (1 clock, 2 alt0-reset, 3 alt
+ * switch, 4 RX submit), bits 0-8 = the failing call's esp_err_t. */
+static void mic_publish_start_failure(esp_err_t err, uint8_t stage,
+                                      uint8_t state, bool pre_retry)
+{
+    uint16_t packed = (uint16_t)((err & 0x1FF) |
+                                 ((uint16_t)(stage & 0x7) << 9) |
+                                 ((uint16_t)(state & 0xF) << 12));
+    if (pre_retry) packed |= 0x8000;
+    set_mic_status(USB_AUDIO_STATUS_START_ERROR, packed);
+    if (stage == 3) {
+        vTaskDelay(pdMS_TO_TICKS(2500));
+        uint16_t rerr = uac_host_get_last_resume_err();
+        uint8_t rstage = uac_host_get_last_resume_stage();
+        set_mic_status(USB_AUDIO_STATUS_START_ERROR,
+                       (uint16_t)((rerr & 0x1FF) |
+                                  ((uint16_t)(rstage & 0x7) << 9) |
+                                  (0xB << 12)));
+    }
+    vTaskDelay(pdMS_TO_TICKS(2500));
+}
+
 static esp_err_t open_microphone(uint8_t addr, uint8_t iface_num)
 {
     if (s_microphone != NULL) return ESP_ERR_INVALID_STATE;
@@ -243,11 +286,17 @@ static esp_err_t open_microphone(uint8_t addr, uint8_t iface_num)
     };
     uac_host_device_handle_t handle = NULL;
     esp_err_t ret = uac_host_device_open(&device_config, &handle);
-    if (ret != ESP_OK) return ret;
+    if (ret != ESP_OK) {
+        set_mic_status(USB_AUDIO_STATUS_OPEN_ERROR, ret);
+        return ret;
+    }
 
     uac_host_dev_info_t info;
     ret = uac_host_get_device_info(handle, &info);
-    if (ret != ESP_OK) goto fail;
+    if (ret != ESP_OK) {
+        set_mic_status(USB_AUDIO_STATUS_OPEN_ERROR, ret);
+        goto fail;
+    }
 
     uac_host_dev_alt_param_t selected = {0};
     bool found = false;
@@ -269,6 +318,7 @@ static esp_err_t open_microphone(uint8_t addr, uint8_t iface_num)
     }
     if (!found) {
         ret = ESP_ERR_NOT_SUPPORTED;
+        set_mic_status(USB_AUDIO_STATUS_UNSUPPORTED, ret);
         goto fail;
     }
 
@@ -278,8 +328,33 @@ static esp_err_t open_microphone(uint8_t addr, uint8_t iface_num)
         .sample_freq = USB_AUDIO_SAMPLE_RATE,
         .flags = 0,
     };
+    bool retried_stale = false;
     ret = uac_host_device_start(handle, &stream_config);
-    if (ret != ESP_OK) goto fail;
+    if (ret == ESP_ERR_INVALID_STATE) {
+        /* Publish attempt #1's failure first (bit 15 = pre-retry record). */
+        mic_publish_start_failure(ret, uac_host_get_last_start_stage(),
+                                  uac_host_device_get_iface_state(handle), true);
+        ESP_LOGW(TAG, "Mic start: retry after stage %u",
+                 (unsigned)uac_host_get_last_start_stage());
+        esp_err_t close_ret = uac_host_device_close(handle);
+        handle = NULL;
+        if (close_ret != ESP_OK) {
+            /* Stale entry survived the close (release blocked) — report
+             * stage 7 and stop; a reopen would just revive the zombie. */
+            mic_publish_start_failure(ret, 7, 0xF, false);
+            return ret;
+        }
+        ret = uac_host_device_open(&device_config, &handle);
+        if (ret == ESP_OK) {
+            ret = uac_host_device_start(handle, &stream_config);
+            retried_stale = (ret == ESP_OK);
+        }
+    }
+    if (ret != ESP_OK) {
+        mic_publish_start_failure(ret, uac_host_get_last_start_stage(),
+                                  uac_host_device_get_iface_state(handle), false);
+        goto fail;
+    }
 
     esp_err_t mute_ret = uac_host_device_set_mute(handle, false);
     if (mute_ret != ESP_OK && mute_ret != ESP_ERR_NOT_SUPPORTED) {
@@ -289,6 +364,8 @@ static esp_err_t open_microphone(uint8_t addr, uint8_t iface_num)
     s_microphone = handle;
     atomic_store_explicit(&s_mic_level, 0, memory_order_relaxed);
     atomic_store_explicit(&s_mic_streaming, true, memory_order_release);
+    set_mic_status(USB_AUDIO_STATUS_STREAMING,
+                   retried_stale ? (esp_err_t)0xBEEF : ESP_OK);
     ESP_LOGI(TAG, "USB microphone active: %uHz 16-bit mono",
              USB_AUDIO_SAMPLE_RATE);
     return ESP_OK;
@@ -364,7 +441,20 @@ static esp_err_t open_speaker(uint8_t addr, uint8_t iface_num)
         .sample_freq = selected_rate,
         .flags = 0,
     };
+    bool retried_stale = false;
     ret = uac_host_device_start(handle, &stream_config);
+    if (ret == ESP_ERR_INVALID_STATE) {
+        /* Stale handle from a missed disconnect close — reopen and retry. */
+        ESP_LOGW(TAG, "Speaker start: stale handle (state %u), re-opening",
+                 (unsigned)uac_host_device_get_iface_state(handle));
+        uac_host_device_close(handle);
+        handle = NULL;
+        ret = uac_host_device_open(&device_config, &handle);
+        if (ret == ESP_OK) {
+            ret = uac_host_device_start(handle, &stream_config);
+            retried_stale = (ret == ESP_OK);
+        }
+    }
     if (ret != ESP_OK) {
         set_error_status(USB_AUDIO_STATUS_START_ERROR, ret);
         goto fail;
@@ -386,7 +476,8 @@ static esp_err_t open_speaker(uint8_t addr, uint8_t iface_num)
                           memory_order_relaxed);
     s_speaker = handle;
     atomic_store_explicit(&s_streaming, true, memory_order_release);
-    set_status(USB_AUDIO_STATUS_STREAMING, ESP_OK);
+    set_status(USB_AUDIO_STATUS_STREAMING,
+               retried_stale ? (esp_err_t)0xBEEF : ESP_OK);
     ESP_LOGI(TAG, "USB speaker active: %" PRIu32 "Hz 16-bit stereo, volume %u%%",
              selected_rate, volume);
     return ESP_OK;
@@ -426,6 +517,7 @@ static void close_microphone(uac_host_device_handle_t handle)
     s_microphone = NULL;
     clear_mic_ring();
     uac_host_device_close(handle);
+    set_mic_status(USB_AUDIO_STATUS_WAITING, ESP_OK);
     ESP_LOGW(TAG, "USB microphone disconnected");
 }
 
@@ -486,8 +578,18 @@ static void usb_audio_manager_task(void *arg)
                 }
             } else if (event.group == USB_AUDIO_EVENT_DEVICE) {
                 if (event.device.event == UAC_HOST_DRIVER_EVENT_DISCONNECTED) {
-                    close_speaker(event.device.handle);
-                    close_microphone(event.device.handle);
+                    uac_host_device_handle_t disconnected = event.device.handle;
+                    bool tracked = (disconnected == s_speaker) ||
+                                   (disconnected == s_microphone);
+                    close_speaker(disconnected);
+                    close_microphone(disconnected);
+                    if (!tracked) {
+                        /* Interface that never reached the open state
+                         * (failed open/start): still complete the driver's
+                         * deferred delete, or the stale entry survives and
+                         * poisons every later attach. */
+                        uac_host_device_close(disconnected);
+                    }
                 } else if (event.device.event == UAC_HOST_DEVICE_EVENT_RX_DONE &&
                            event.device.handle == s_microphone) {
                       atomic_store_explicit(&s_mic_drain_pending, false,
@@ -582,6 +684,22 @@ void usb_audio_host_get_diagnostics(uint8_t *status, uint16_t *error)
     if (error) *error = (uint16_t)(diagnostics >> 8);
 }
 
+void usb_audio_host_get_mic_diagnostics(uint8_t *status, uint16_t *error)
+{
+    uint32_t diagnostics = atomic_load_explicit(&s_mic_diag,
+                                                 memory_order_acquire);
+    if (status) *status = (uint8_t)diagnostics;
+    if (error) *error = (uint16_t)(diagnostics >> 8);
+}
+
+void usb_audio_host_get_mic_prev_diagnostics(uint8_t *status, uint16_t *error)
+{
+    uint32_t diagnostics = atomic_load_explicit(&s_mic_diag_prev,
+                                                 memory_order_acquire);
+    if (status) *status = (uint8_t)diagnostics;
+    if (error) *error = (uint16_t)(diagnostics >> 8);
+}
+
 esp_err_t usb_audio_host_set_enabled(bool enabled)
 {
     bool previous = usb_audio_host_is_enabled();
@@ -668,9 +786,20 @@ esp_err_t usb_audio_host_start(void)
     xQueueAddToSet(s_event_queue, s_queue_set);
     xQueueAddToSet(s_pcm_queue, s_queue_set);
 
+    /* Custom FIFO split so BOTH endpoints of this class of headset fit in
+     * the 200-line (S3) FIFO RAM:
+     *   - mic isoc IN  MPS 208 needs RX  lines > 208/4+2 = 54 -> 70 (272 B)
+     *   - speaker isoc OUT MPS 384 needs PTX lines > 384/4   = 96 -> 112 (448 B)
+     * The default "Periodic OUT" bias leaves RX at 34 lines (128 B), which
+     * makes hcd_pipe_alloc reject the mic pipe with ESP_ERR_NOT_SUPPORTED. */
     const usb_host_config_t host_config = {
         .skip_phy_setup = false,
         .intr_flags = 0,
+        .fifo_settings_custom = {
+            .nptx_fifo_lines = 16,
+            .ptx_fifo_lines = 112,
+            .rx_fifo_lines = 70,
+        },
     };
     esp_err_t ret = usb_host_install(&host_config);
     if (ret != ESP_OK) {
@@ -711,6 +840,7 @@ esp_err_t usb_audio_host_start(void)
     }
 
     set_status(USB_AUDIO_STATUS_WAITING, ESP_OK);
+    set_mic_status(USB_AUDIO_STATUS_WAITING, ESP_OK);
     ESP_LOGW(TAG, "USB host mode active on GPIO19/20; programming USB offline");
     return ESP_OK;
 }

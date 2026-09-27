@@ -9,6 +9,7 @@
 #include "pin_config_c.h"
 #include "sd_card_bridge.h"
 #include "load_info.h"
+#include "mic_recorder.h"
 #include "es8388_driver.h"
 #include "bt_antenna_test.h"
 #include "usb_audio_host.h"
@@ -209,6 +210,7 @@ extern "C" void app_main(void)
      * per-bank stream buffers land in the 4 MB margin.  Logs and skips
      * on failure — boot must never be blocked by a bad manifest. */
     load_info_restore();
+    mic_recorder_init();   /* USB mic take recorder (ring + SD writer task) */
 
     printf("MD-7 ready\n");
 

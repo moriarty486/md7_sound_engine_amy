@@ -50,6 +50,7 @@
 
 /* SD load-info JSON — persist slot loads for automatic boot restore */
 #include "../load_info.h"
+#include "../mic_recorder.h"
 
 static const char *TAG = "UART_SLAVE_C";
 
@@ -157,7 +158,7 @@ static esp_err_t uart_slave_send_pong(void)
     uint8_t usb_status;
     uint16_t usb_error;
     usb_audio_host_get_diagnostics(&usb_status, &usb_error);
-    uint8_t data[28] = {0};
+    uint8_t data[34] = {0};
     data[0] = 0;  /* CPU load */
     data[1] = 0;  /* no underrun */
     data[2] = usb_status;
@@ -183,6 +184,18 @@ static esp_err_t uart_slave_send_pong(void)
     data[25] = usb_headset_hid_get_report_count();
     data[26] = usb_headset_hid_get_last_mask();
     data[27] = usb_audio_host_get_volume();
+    uint8_t mic_status;
+    uint16_t mic_error;
+    usb_audio_host_get_mic_diagnostics(&mic_status, &mic_error);
+    data[28] = mic_status;
+    data[29] = (uint8_t)mic_error;
+    data[30] = (uint8_t)(mic_error >> 8);
+    uint8_t mic_prev_status;
+    uint16_t mic_prev_error;
+    usb_audio_host_get_mic_prev_diagnostics(&mic_prev_status, &mic_prev_error);
+    data[31] = mic_prev_status;
+    data[32] = (uint8_t)mic_prev_error;
+    data[33] = (uint8_t)(mic_prev_error >> 8);
     return uart_slave_send_framed_response(CMD_PONG, data, sizeof(data));
 }
 
@@ -665,6 +678,40 @@ static void handle_command(const uint8_t *buf, int len)
         ESP_LOGI(TAG, "KIT_SET -> %s", ok ? "saved" : "failed");
         uint8_t resp[1] = { ok ? 1 : 0 };
         uart_slave_send_framed_response(CMD_KIT_SET_RESP, resp, 1);
+        break;
+    }
+
+    case CMD_MIC_REC: {
+        /* USB mic take recorder: action(1) — 1=start, 0=stop, 2=status,
+         * 3=clear result, 4=cancel+delete.  Always answers with the full
+         * status snapshot. */
+        if (len < 2) break;
+        uint8_t action = buf[1];
+        if (action == 1) {
+            mic_recorder_start();
+        } else if (action == 0) {
+            mic_recorder_stop();
+        } else if (action == 3) {
+            mic_recorder_clear_result();
+        } else if (action == 4) {
+            mic_recorder_cancel();
+        }
+        uint8_t state = 0, level = 0, peak = 0;
+        uint16_t secs = 0;
+        char nm[MIC_NAME_MAX] = {0};
+        mic_recorder_get_state(&state, &level, &peak, &secs, nm, sizeof(nm));
+        size_t nlen = strlen(nm);
+        if (nlen > 31) nlen = 31;
+        uint8_t resp[6 + 32];
+        resp[0] = state;
+        resp[1] = level;
+        resp[2] = peak;
+        resp[3] = (uint8_t)(secs & 0xFF);
+        resp[4] = (uint8_t)(secs >> 8);
+        resp[5] = (uint8_t)nlen;
+        memcpy(&resp[6], nm, nlen);
+        uart_slave_send_framed_response(CMD_MIC_RESP, resp,
+                                        (uint8_t)(6 + nlen));
         break;
     }
 
