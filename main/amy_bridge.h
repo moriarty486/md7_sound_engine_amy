@@ -45,10 +45,11 @@ void amy_bridge_set_sound_fx(uint16_t fx_id);
  *  current AMY patch.  One-shot: note-off does not stop the sample. */
 void amy_bridge_set_sampler_mode(bool on, uint8_t bank);
 
-/** Kit map (CMD_SAMPLER_KIT): WAV bank 0..3 per key, C4..C-HIGH
- *  (13 entries); 0xFF = the default bank from set_sampler_mode().
+/** Kit map (CMD_SAMPLER_KIT): 13 entries for C4..C-HIGH — the FX slot
+ *  and WAV bank each key plays.  slot 0xFFFF = no slot (trim lookup
+ *  skipped), bank 0xFF = the default bank from set_sampler_mode().
  *  Keys pointing at a bank with no loaded WAV stay silent. */
-void amy_bridge_set_sampler_kit(const uint8_t *banks);
+void amy_bridge_set_sampler_kit(const uint16_t *slots, const uint8_t *banks);
 void amy_bridge_all_notes_off(void);
 void amy_bridge_set_volume(uint8_t volume);
 void amy_bridge_set_sustain(bool on);

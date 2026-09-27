@@ -45,6 +45,12 @@
 /* SD card bridge — file listing and sample loading */
 #include "../sd_card_bridge.h"
 
+/* AMY engine API (trim setters, preset info) */
+#include "../amy/amy.h"
+
+/* SD load-info JSON — persist slot loads for automatic boot restore */
+#include "../load_info.h"
+
 static const char *TAG = "UART_SLAVE_C";
 
 /* ── Forward declarations ───────────────────────────── */
@@ -338,10 +344,17 @@ static void handle_command(const uint8_t *buf, int len)
         break;
 
     case CMD_SAMPLER_KIT:
-        /* 13 bytes: WAV bank per key (C4..B4, C-HIGH); 0xFF = default. */
-        if (len >= 14) {
+        /* 39 bytes: 13×{slot_lo, slot_hi, bank} for keys C4..C-HIGH.
+         * slot 0xFFFF = no slot, bank 0xFF = default bank. */
+        if (len >= 40) {
+            uint16_t slots[13];
+            uint8_t banks[13];
+            for (int i = 0; i < 13; i++) {
+                slots[i] = (uint16_t)(buf[1 + i * 3] | (buf[2 + i * 3] << 8));
+                banks[i] = buf[3 + i * 3];
+            }
             ESP_LOGI(TAG, "DISPATCH: SAMPLER_KIT");
-            amy_bridge_set_sampler_kit(&buf[1]);
+            amy_bridge_set_sampler_kit(slots, banks);
         }
         break;
 
@@ -496,6 +509,8 @@ static void handle_command(const uint8_t *buf, int len)
         esp_err_t load_ret;
         size_t flen = strlen(fname);
         if (flen >= 4 && strcasecmp(fname + flen - 4, ".wav") == 0) {
+            /* Bank loads are playback resources only — slot FILE RECORDS
+             * are set separately via CMD_SLOT_SET (Board A bookkeeping). */
             load_ret = sd_card_load_wav(fname, bank);
         } else if (flen >= 4 && strcasecmp(fname + flen - 4, ".sf2") == 0) {
             load_ret = sd_card_load_sf2(fname, bank, preset_idx);
@@ -523,10 +538,249 @@ static void handle_command(const uint8_t *buf, int len)
 
     case CMD_SD_UNLOAD: {
         /* Payload: [bank(1)] — drop the bank's file-backed preset
-         * (closes the stream handle, frees its PSRAM buffers). */
+         * (closes the stream handle, frees its PSRAM buffers).  Slot file
+         * records are NOT touched — banks and slots are independent. */
         if (len < 2) break;
         ESP_LOGI(TAG, "DISPATCH: SD_UNLOAD bank=%d", buf[1]);
         sd_card_unload_wav(buf[1]);
+        break;
+    }
+
+    case CMD_SLOT_SET: {
+        /* Payload: [slot(2)][fname_len(1)][fname(N)] — set a slot's WAV
+         * file record.  Probes the header only; NO bank is opened. */
+        if (len < 4) break;
+        uint16_t slot = (uint16_t)(buf[1] | (buf[2] << 8));
+        uint8_t fname_len = buf[3];
+        if ((int)(4 + fname_len) > len) break;
+        char fname[SD_MAX_FILENAME];
+        size_t copy_len = (fname_len < SD_MAX_FILENAME - 1)
+                              ? fname_len : SD_MAX_FILENAME - 1;
+        memcpy(fname, &buf[4], copy_len);
+        fname[copy_len] = '\0';
+        uint32_t rate = 0, frames = 0;
+        uint8_t ch = 0;
+        esp_err_t e = load_info_ready()
+                          ? sd_card_probe_wav(fname, &rate, &ch, &frames)
+                          : ESP_ERR_INVALID_STATE;
+        bool ok = false;
+        if (e == ESP_OK) {
+            ok = load_info_set_slot_file(slot, fname, rate, ch, frames);
+        }
+        ESP_LOGI(TAG, "SLOT_SET %u <- %s (%s)", (unsigned)slot, fname,
+                 ok ? "ok" : (e == ESP_OK ? "bad slot" : esp_err_to_name(e)));
+        uint8_t resp[3] = { (uint8_t)(slot & 0xFF), (uint8_t)(slot >> 8),
+                            ok ? 1 : 0 };
+        uart_slave_send_framed_response(CMD_SLOT_SET_RESP, resp, 3);
+        break;
+    }
+
+    case CMD_SLOT_LIST_REQ: {
+        /* No payload — reply with one CMD_SLOT_LIST_RESP frame per
+         * populated slot: total(1)+idx(1)+slot(2)+name_len(1)+name(N).
+         * Board A uses this to sync its slot-name cache (load_info.json
+         * is the single source of truth for slot file names). */
+        if (!load_info_ready()) {
+            /* Boot race: A asked before the SD manifest was parsed.
+             * Stay SILENT (A retries) — replying "0 records" here would
+             * make A believe the slots are empty. */
+            ESP_LOGW(TAG, "SLOT_LIST before load_info restore — ignored");
+            break;
+        }
+        uint16_t slots[LI_SLOT_COUNT];
+        int total = load_info_list_slots(slots, LI_SLOT_COUNT);
+        if (total == 0) {
+            uint8_t empty[5] = { 0, 0, 0xFF, 0xFF, 0 };
+            uart_slave_send_framed_response(CMD_SLOT_LIST_RESP, empty, 5);
+            ESP_LOGI(TAG, "SLOT_LIST -> 0 record(s)");
+            break;
+        }
+        char fname[SD_MAX_FILENAME];
+        for (int i = 0; i < total; i++) {
+            if (!load_info_get_file(slots[i], fname, sizeof(fname))) continue;
+            size_t nlen = strlen(fname);
+            if (nlen > 20) nlen = 20;      /* Board A's cache is 20 chars */
+            uint8_t resp[5 + 20];
+            resp[0] = (uint8_t)total;
+            resp[1] = (uint8_t)i;
+            resp[2] = (uint8_t)(slots[i] & 0xFF);
+            resp[3] = (uint8_t)(slots[i] >> 8);
+            resp[4] = (uint8_t)nlen;
+            memcpy(&resp[5], fname, nlen);
+            uart_slave_send_framed_response(CMD_SLOT_LIST_RESP, resp,
+                                            (uint8_t)(5 + nlen));
+            if ((i & 3) == 3) vTaskDelay(1);   /* keep the RX loop alive */
+        }
+        ESP_LOGI(TAG, "SLOT_LIST -> %d record(s)", total);
+        break;
+    }
+
+    case CMD_SLOT_BANK_LOAD: {
+        /* Payload: [slot(2)][bank(1)] — open the slot's file record into
+         * a WAV bank.  The file name comes from load_info.json (the full
+         * name — Board A only knows a 20-char display version). */
+        if (len < 4) break;
+        uint16_t slot = (uint16_t)(buf[1] | (buf[2] << 8));
+        uint8_t bank = buf[3];
+        bool ok = false;
+        char fname[SD_MAX_FILENAME];
+        if (load_info_ready() && bank < SD_WAV_BANKS &&
+            load_info_get_file(slot, fname, sizeof(fname))) {
+            ok = (sd_card_load_wav(fname, bank) == ESP_OK);
+        }
+        ESP_LOGI(TAG, "SLOT_BANK_LOAD slot %u -> bank %u (%s)",
+                 (unsigned)slot, (unsigned)bank, ok ? "ok" : "failed");
+        uint8_t resp[4] = { (uint8_t)(slot & 0xFF), (uint8_t)(slot >> 8),
+                            bank, ok ? 1 : 0 };
+        uart_slave_send_framed_response(CMD_SLOT_BANK_LOAD_RESP, resp, 4);
+        break;
+    }
+
+    case CMD_KIT_GET: {
+        /* No payload — reply with the whole key→slot kit from the SD
+         * manifest: ok(1) + 13×slot(2).  ok=0 = restore not finished,
+         * Board A treats it as "not received" and retries. */
+        uint8_t resp[1 + LI_KIT_KEYS * 2];
+        uint16_t kit[LI_KIT_KEYS];
+        load_info_get_kit(kit);
+        resp[0] = load_info_ready() ? 1 : 0;
+        for (int i = 0; i < LI_KIT_KEYS; i++) {
+            resp[1 + i * 2] = (uint8_t)(kit[i] & 0xFF);
+            resp[2 + i * 2] = (uint8_t)(kit[i] >> 8);
+        }
+        uart_slave_send_framed_response(CMD_KIT_GET_RESP, resp, sizeof(resp));
+        ESP_LOGI(TAG, "KIT_GET -> ok=%u", (unsigned)resp[0]);
+        break;
+    }
+
+    case CMD_KIT_SET: {
+        /* Payload: 13×slot(2) — persist the key→slot kit into the SD
+         * manifest (load_info.json). */
+        if (len < 1 + LI_KIT_KEYS * 2) break;
+        uint16_t kit[LI_KIT_KEYS];
+        for (int i = 0; i < LI_KIT_KEYS; i++) {
+            kit[i] = (uint16_t)(buf[1 + i * 2] | (buf[2 + i * 2] << 8));
+        }
+        bool ok = load_info_set_kit(kit);
+        ESP_LOGI(TAG, "KIT_SET -> %s", ok ? "saved" : "failed");
+        uint8_t resp[1] = { ok ? 1 : 0 };
+        uart_slave_send_framed_response(CMD_KIT_SET_RESP, resp, 1);
+        break;
+    }
+
+    case CMD_SLOT_INFO: {
+        /* Payload: [slot_lo][slot_hi] — query one slot's WAV info.
+         * Response: slot(2)+ok(1)+rate_hz(4)+ch(1)+frames(4)+dur_ms(4)
+         *           +trim_start(4)+trim_end(4), all little-endian. */
+        if (len < 3) break;
+        uint16_t slot = (uint16_t)(buf[1] | (buf[2] << 8));
+        uint8_t resp[24] = {0};
+        resp[0] = (uint8_t)(slot & 0xFF);
+        resp[1] = (uint8_t)(slot >> 8);
+        uint32_t rate = 0, frames = 0, ts = 0, te = 0;
+        uint8_t ch = 0;
+        bool ok = false;
+        /* Slot FILE RECORDS are the source of truth (WAV banks are
+         * independent playback resources). */
+        uint32_t lrate = 0, lframes = 0, ldur = 0;
+        uint8_t lch = 0;
+        if (load_info_get_format(slot, &lrate, &lch, &lframes, &ldur) &&
+            lrate > 0 && lframes > 0) {
+            rate = lrate;
+            ch = lch;
+            frames = lframes;
+            ok = true;
+        }
+        load_info_get_trim(slot, &ts, &te);
+        resp[2] = ok ? 1 : 0;
+        uint32_t dur_ms = rate ? (uint32_t)(((uint64_t)frames * 1000ULL) / rate) : 0;
+        resp[3]  = (uint8_t)(rate & 0xFF);
+        resp[4]  = (uint8_t)((rate >> 8) & 0xFF);
+        resp[5]  = (uint8_t)((rate >> 16) & 0xFF);
+        resp[6]  = (uint8_t)((rate >> 24) & 0xFF);
+        resp[7]  = ch;
+        resp[8]  = (uint8_t)(frames & 0xFF);
+        resp[9]  = (uint8_t)((frames >> 8) & 0xFF);
+        resp[10] = (uint8_t)((frames >> 16) & 0xFF);
+        resp[11] = (uint8_t)((frames >> 24) & 0xFF);
+        resp[12] = (uint8_t)(dur_ms & 0xFF);
+        resp[13] = (uint8_t)((dur_ms >> 8) & 0xFF);
+        resp[14] = (uint8_t)((dur_ms >> 16) & 0xFF);
+        resp[15] = (uint8_t)((dur_ms >> 24) & 0xFF);
+        resp[16] = (uint8_t)(ts & 0xFF);
+        resp[17] = (uint8_t)((ts >> 8) & 0xFF);
+        resp[18] = (uint8_t)((ts >> 16) & 0xFF);
+        resp[19] = (uint8_t)((ts >> 24) & 0xFF);
+        resp[20] = (uint8_t)(te & 0xFF);
+        resp[21] = (uint8_t)((te >> 8) & 0xFF);
+        resp[22] = (uint8_t)((te >> 16) & 0xFF);
+        resp[23] = (uint8_t)((te >> 24) & 0xFF);
+        uart_slave_send_framed_response(CMD_SLOT_INFO_RESP, resp, 24);
+        break;
+    }
+
+    case CMD_WAVEFORM: {
+        /* Payload: [slot_lo][slot_hi][buckets] — build + stream the
+         * min/max envelope.  Response chunks: seq(1)+total(1)+n(1)+
+         * n×(min,max int8).  total = 0 signals failure. */
+        if (len < 4) break;
+        uint16_t slot = (uint16_t)(buf[1] | (buf[2] << 8));
+        uint8_t buckets = buf[3];
+        if (buckets < 8) buckets = 8;
+        if (buckets > 240) buckets = 240;
+        char wf_name[SD_MAX_FILENAME];
+        static int8_t wf_min[240], wf_max[240];
+        esp_err_t e = load_info_get_file(slot, wf_name, sizeof(wf_name))
+                          ? sd_card_build_waveform(wf_name, wf_min, wf_max, buckets)
+                          : ESP_ERR_NOT_FOUND;
+        if (e != ESP_OK) {
+            ESP_LOGW(TAG, "WAVEFORM: slot %u failed (%s)", (unsigned)slot,
+                     esp_err_to_name(e));
+            uint8_t resp[3] = {0, 0, 0};
+            uart_slave_send_framed_response(CMD_WAVEFORM_RESP, resp, 3);
+            break;
+        }
+        const uint8_t chunk = 48;
+        uint8_t total = (uint8_t)((buckets + chunk - 1) / chunk);
+        uint8_t resp[3 + 2 * 48];
+        for (uint8_t seq = 0; seq < total; seq++) {
+            uint8_t n = 0;
+            for (uint8_t i = 0; i < chunk; i++) {
+                uint16_t idx = (uint16_t)(seq * chunk + i);
+                if (idx >= buckets) break;
+                resp[3 + 2 * i]     = (uint8_t)wf_min[idx];
+                resp[3 + 2 * i + 1] = (uint8_t)wf_max[idx];
+                n++;
+            }
+            resp[0] = seq;
+            resp[1] = total;
+            resp[2] = n;
+            uart_slave_send_framed_response(CMD_WAVEFORM_RESP, resp,
+                                            (uint8_t)(3 + 2 * n));
+            vTaskDelay(1);   /* keep the RX task responsive between chunks */
+        }
+        ESP_LOGI(TAG, "WAVEFORM: slot %u %u buckets in %u chunks",
+                 (unsigned)slot, buckets, total);
+        break;
+    }
+
+    case CMD_TRIM_SET: {
+        /* Payload: [slot_lo][slot_hi][start(4)][end(4)] — save the trim
+         * range to load_info.json (end 0 = to EOF) and apply it live. */
+        if (len < 11) break;
+        uint16_t slot = (uint16_t)(buf[1] | (buf[2] << 8));
+        uint32_t start = (uint32_t)buf[3] | ((uint32_t)buf[4] << 8) |
+                         ((uint32_t)buf[5] << 16) | ((uint32_t)buf[6] << 24);
+        uint32_t end = (uint32_t)buf[7] | ((uint32_t)buf[8] << 8) |
+                       ((uint32_t)buf[9] << 16) | ((uint32_t)buf[10] << 24);
+        /* Trim is a slot RECORD property; playback reads it at note-on.
+         * Pre-restore writes are refused (would clobber the JSON). */
+        bool ok = load_info_ready() && load_info_set_trim(slot, start, end);
+        ESP_LOGI(TAG, "TRIM_SET slot %u: %u..%u -> %s", (unsigned)slot,
+                 (unsigned)start, (unsigned)end, ok ? "ok" : "failed");
+        uint8_t resp[3] = { (uint8_t)(slot & 0xFF), (uint8_t)(slot >> 8),
+                            ok ? 1 : 0 };
+        uart_slave_send_framed_response(CMD_TRIM_SET_RESP, resp, 3);
         break;
     }
 

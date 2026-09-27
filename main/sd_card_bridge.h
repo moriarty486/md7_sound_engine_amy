@@ -82,6 +82,25 @@ esp_err_t sd_card_load_dj_wav(const char *filename, uint8_t deck);
 /** Get the AMY PCM preset assigned to a WAV bank. */
 uint16_t sd_card_get_wav_preset(uint8_t bank);
 
+/** Query the format of a loaded WAV bank: sample rate (Hz), channels
+ *  (1 = mono, 2 = stereo) and whole-file frame count.
+ *  Returns ESP_ERR_NOT_FOUND when the bank is empty. */
+esp_err_t sd_card_get_wav_info(uint8_t bank, uint32_t *sample_rate_hz,
+                               uint8_t *channels, uint32_t *total_frames);
+
+/** Probe a root-directory WAV: parse its header only (no WAV bank, no
+ *  stream kept open).  Fills rate (Hz), channels and whole-file frames.
+ *  Used for slot file records (CMD_SLOT_SET). */
+esp_err_t sd_card_probe_wav(const char *filename, uint32_t *sample_rate_hz,
+                            uint8_t *channels, uint32_t *total_frames);
+
+/** Build a min/max waveform envelope for a root-directory WAV file.
+ *  Reads the file directly (sparse sampling for long files, ~2 MB max),
+ *  decimating into `buckets` min/max pairs (int8, -128..127).
+ *  Used by the UART waveform command for Board A's trim editor. */
+esp_err_t sd_card_build_waveform(const char *filename, int8_t *out_min,
+                                 int8_t *out_max, uint16_t buckets);
+
 /**
  * Load a single preset from a SoundFont (.sf2) file.
  *

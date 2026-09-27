@@ -1118,6 +1118,10 @@ int pcm_seek_file_preset(uint16_t preset_number, uint32_t frame);
 int pcm_set_file_direction(uint16_t preset_number, int8_t direction);
 int pcm_get_file_progress(uint16_t preset_number, uint32_t *current_frame,
                           uint32_t *total_frames, uint32_t *sample_rate);
+int pcm_get_file_info(uint16_t preset_number, uint32_t *sample_rate,
+                      uint8_t *channels, uint32_t *total_frames);
+void pcm_set_file_trim(uint16_t preset_number, uint32_t start_frame,
+                       uint32_t end_frame);
 extern void pcm_unload_preset(uint16_t preset_number);
 extern void pcm_unload_all_presets();
 

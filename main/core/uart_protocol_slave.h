@@ -76,8 +76,33 @@
 #define CMD_SAMPLER_MODE       0x60  /* Board A→C: + enabled(1) + bank(1): 0xFF = last loaded SD WAV.
                                       * While enabled, note on/off play the file-backed PCM
                                       * sample (pitched from C4) instead of the AMY patch */
-#define CMD_SAMPLER_KIT        0x61  /* Board A→C: + 13 bytes: WAV bank per key (C4..B4, C-HIGH);
-                                      * 0xFF = default bank from CMD_SAMPLER_MODE */
+#define CMD_SAMPLER_KIT        0x61  /* Board A→C: + 13×{slot_lo(1),slot_hi(1),bank(1)} = 39 bytes;
+                                      * slot 0xFFFF = no slot, bank 0xFF = default bank */
+
+/* ── Beat & Sampler · slot records / waveform / trim ── */
+#define CMD_SLOT_SET           0x6A  /* Board A→C: + slot(2) + fname_len(1) + fname(N) — set a slot's
+                                      * WAV FILE RECORD (probe header only; NO bank is opened) */
+#define CMD_SLOT_SET_RESP      0x6B  /* Board C→A: + slot(2) + ok(1) */
+#define CMD_SLOT_LIST_REQ      0x6C  /* Board A→C: no payload — list all populated slot file records */
+#define CMD_SLOT_LIST_RESP     0x6D  /* Board C→A: + total(1)+idx(1)+slot(2)+name_len(1)+name(N);
+                                      * one frame per populated slot (idx 0..total-1);
+                                      * total=0 = no slot records */
+#define CMD_SLOT_BANK_LOAD     0x6E  /* Board A→C: + slot(2) + bank(1) — open the slot's file record
+                                      * into a WAV bank; the FULL file name is resolved from
+                                      * load_info.json (never sent over the wire) */
+#define CMD_SLOT_BANK_LOAD_RESP 0x6F /* Board C→A: + slot(2) + bank(1) + ok(1) */
+#define CMD_KIT_GET            0x70  /* Board A→C: no payload — read the key→slot kit from the
+                                      * SD manifest (load_info.json is the single truth) */
+#define CMD_KIT_GET_RESP       0x71  /* Board C→A: + ok(1) + 13×slot(2); ok=0 = not restored yet */
+#define CMD_KIT_SET            0x72  /* Board A→C: + 13×slot(2) — persist the kit into the SD manifest */
+#define CMD_KIT_SET_RESP       0x73  /* Board C→A: + ok(1) */
+/* ── Beat & Sampler · slot info / waveform / trim ── */
+#define CMD_SLOT_INFO          0x64  /* Board A→C: + slot_lo(1) + slot_hi(1) — query a slot's WAV info */
+#define CMD_SLOT_INFO_RESP     0x65  /* Board C→A: + slot(2)+ok(1)+rate_hz(4)+ch(1)+frames(4)+dur_ms(4)+trim_start(4)+trim_end(4) = 24B */
+#define CMD_WAVEFORM           0x66  /* Board A→C: + slot(2) + buckets(1) — request min/max envelope */
+#define CMD_WAVEFORM_RESP      0x67  /* Board C→A: + seq(1)+total(1)+n(1)+n×(min,max int8) — streamed chunks */
+#define CMD_TRIM_SET           0x68  /* Board A→C: + slot(2) + start(4) + end(4) — save trim range (frames) */
+#define CMD_TRIM_SET_RESP      0x69  /* Board C→A: + slot(2) + ok(1) */
 
 #define DJ_MIX_CROSSFADER      0x00
 #define DJ_MIX_MASTER          0x01

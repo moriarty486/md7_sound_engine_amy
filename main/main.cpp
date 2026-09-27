@@ -8,6 +8,7 @@
 #include "amy_bridge.h"
 #include "pin_config_c.h"
 #include "sd_card_bridge.h"
+#include "load_info.h"
 #include "es8388_driver.h"
 #include "bt_antenna_test.h"
 #include "usb_audio_host.h"
@@ -202,6 +203,12 @@ extern "C" void app_main(void)
                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
         }
     }
+
+    /* ── Restore the WAV banks from /sdcard/load_info.json ──
+     * Runs after AMY + SD init and after the PSRAM reservation, so the
+     * per-bank stream buffers land in the 4 MB margin.  Logs and skips
+     * on failure — boot must never be blocked by a bad manifest. */
+    load_info_restore();
 
     printf("MD-7 ready\n");
 

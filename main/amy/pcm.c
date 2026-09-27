@@ -25,6 +25,9 @@ typedef struct {
     uint32_t file_data_bytes;
     _Atomic uint32_t current_frame;
     _Atomic uint32_t pending_seek_frame_plus_one;
+    /* One-past-last frame to play (0 = to end of file).  Set by the
+     * sampler's trim feature; forward streaming stops here. */
+    _Atomic uint32_t play_end_frame;
     /* +1 = play forward, -1 = play in reverse (DJ back-scrubbing). */
     _Atomic int32_t file_direction;
     int16_t * sample_ram;
@@ -342,6 +345,19 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                  * land exactly). */
                 uint32_t start = atomic_load_explicit(&preset->current_frame,
                                                       memory_order_acquire);
+                /* Trim: stop at the one-past-last frame set by the editor
+                 * (0 = whole file).  Limiting frames_needed makes the
+                 * standard end-of-file path below stop the note. */
+                uint32_t play_end = atomic_load_explicit(&preset->play_end_frame,
+                                                         memory_order_acquire);
+                if (play_end != 0) {
+                    if (start >= play_end) {
+                        synth[osc]->status = SYNTH_OFF;
+                        return 0;
+                    }
+                    uint32_t remaining = play_end - start;
+                    if (frames_needed > remaining) frames_needed = remaining;
+                }
                 uint32_t byte_pos = start * preset->channels * 2U;
                 amy_global.config.amy_external_fseek_hook(
                     preset->file_handle, preset->file_data_offset + byte_pos);
@@ -569,6 +585,32 @@ int pcm_get_file_progress(uint16_t preset_number, uint32_t *current_frame,
     if (total_frames) *total_frames = total;
     if (sample_rate) *sample_rate = preset->samplerate;
     return 1;
+}
+
+/* Static format info for a streamed file preset (channels included).
+ * Returns 1 when the preset is a loaded file. */
+int pcm_get_file_info(uint16_t preset_number, uint32_t *sample_rate,
+                      uint8_t *channels, uint32_t *total_frames)
+{
+    memorypcm_preset_t *preset = get_preset_for_preset_number(preset_number, NULL);
+    if (!preset || preset->type != AMY_PCM_TYPE_FILE || preset->channels == 0) return 0;
+    if (sample_rate)  *sample_rate = preset->samplerate;
+    if (channels)     *channels = preset->channels;
+    if (total_frames) *total_frames = preset->file_data_bytes / (preset->channels * 2U);
+    return 1;
+}
+
+/* Trim range for a streamed file preset: playback runs [start, end).
+ * end_frame == 0 means "to end of file".  Read at every block by the
+ * forward-stream path; the trim editor updates it live. */
+void pcm_set_file_trim(uint16_t preset_number, uint32_t start_frame,
+                       uint32_t end_frame)
+{
+    memorypcm_preset_t *preset = get_preset_for_preset_number(preset_number, NULL);
+    if (!preset || preset->type != AMY_PCM_TYPE_FILE) return;
+    atomic_store_explicit(&preset->play_end_frame, end_frame,
+                          memory_order_release);
+    (void)start_frame;  /* start is applied by seeking (pcm_seek_file_preset) */
 }
 
 

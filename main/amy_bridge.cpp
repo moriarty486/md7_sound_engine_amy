@@ -8,6 +8,7 @@
 #include "amy_bridge.h"
 #include "es8388_driver.h"
 #include "sd_card_bridge.h"
+#include "load_info.h"
 #include "usb_audio_host.h"
 #include "pin_config_c.h"
 #include "core/uart_protocol_slave.h"   /* PARAM_* ids for the AUX3 settings */
@@ -223,6 +224,7 @@ static bool    s_sampler_on   = false;
 static uint8_t s_sampler_bank = 0;
 static uint8_t s_sampler_note[SAMPLER_VOICES] = {0};  /* note per voice, 0 = free */
 static uint8_t s_sampler_key_bank[SAMPLER_KEYS];      /* 0xFF = default bank */
+static uint16_t s_sampler_key_slot[SAMPLER_KEYS];     /* FX slot per key (trim), 0xFFFF = none */
 /* Trigger time per voice.  AMY's osc status is written by the audio task
  * a block later, so a note-on processed NOW still sees the previous
  * note's status — for a grace window after a trigger the bridge treats
@@ -473,7 +475,10 @@ void amy_bridge_init(void)
     s_active_synth = 1;
 
     /* Kit map: every key starts on the default (last loaded) WAV bank. */
-    for (int i = 0; i < SAMPLER_KEYS; i++) s_sampler_key_bank[i] = 0xFF;
+    for (int i = 0; i < SAMPLER_KEYS; i++) {
+        s_sampler_key_bank[i] = 0xFF;
+        s_sampler_key_slot[i] = 0xFFFF;
+    }
 
     printf("[AMY_BRIDGE] AMY ready (synth 1 = Juno-6, synth 0 = bleeper)\n");
 }
@@ -816,12 +821,16 @@ void amy_bridge_set_sampler_mode(bool on, uint8_t bank)
            sd_card_get_wav_preset(bank), sd_card_get_loaded_name(bank));
 }
 
-void amy_bridge_set_sampler_kit(const uint8_t *banks)
+void amy_bridge_set_sampler_kit(const uint16_t *slots, const uint8_t *banks)
 {
-    if (!banks) return;
-    for (int i = 0; i < SAMPLER_KEYS; i++) s_sampler_key_bank[i] = banks[i];
+    if (!slots || !banks) return;
+    for (int i = 0; i < SAMPLER_KEYS; i++) {
+        s_sampler_key_slot[i] = slots[i];
+        s_sampler_key_bank[i] = banks[i];
+    }
     printf("[SAMPLER] kit:");
-    for (int i = 0; i < SAMPLER_KEYS; i++) printf(" %02X", banks[i]);
+    for (int i = 0; i < SAMPLER_KEYS; i++)
+        printf(" %u/%02X", (unsigned)slots[i], banks[i]);
     printf("\n");
 }
 
@@ -885,9 +894,18 @@ static void sampler_note_on(uint8_t note, uint8_t velocity)
     /* One-shots always restart from the top: rewind the streamed file's
      * read position.  At EOF the preset's byte cursor sits at the end, so
      * without this every re-press would read 0 frames and stay silent
-     * (the DJ decks solve the same problem with a rewind-at-EOF check). */
+     * (the DJ decks solve the same problem with a rewind-at-EOF check).
+     * The slot's trim range (Waveform Trim editor) sets the actual start
+     * and caps playback at the end (0 = to EOF). */
     uint16_t preset = sd_card_get_wav_preset(bank);
-    pcm_seek_file_preset(preset, 0);
+    uint32_t trim_start = 0, trim_end = 0;
+    /* Trim is looked up by the key's FX SLOT (banks and slots are
+     * independent — the bank holds the open file, the slot the range). */
+    if (idx >= 0 && idx < SAMPLER_KEYS && s_sampler_key_slot[idx] != 0xFFFF) {
+        load_info_get_trim(s_sampler_key_slot[idx], &trim_start, &trim_end);
+    }
+    pcm_set_file_trim(preset, trim_start, trim_end);
+    pcm_seek_file_preset(preset, trim_start);
 
     /* Retrigger the file from the top on this voice */
     amy_event r = amy_default_event();

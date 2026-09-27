@@ -6,6 +6,7 @@ idf_component_register(
         "comm/uart_slave_c.c"
         "amy_bridge.cpp"
         "sd_card_bridge.cpp"
+        "load_info.c"
         "bt_antenna_test.cpp"
         "usb_audio_host.c"
         "usb_headset_hid.c"
@@ -54,6 +55,7 @@ idf_component_register(
         fatfs
         sdmmc
         vfs
+        json
 )
 
 # C++ is stricter about int→enum conversion than C; the pin_config_c.h
