@@ -223,6 +223,7 @@ static uint8_t s_active_synth = 1;  /* AMY synth number (MIDI ch 1) */
 #define SAMPLER_KEYS     13   /* C4..B4 + C-HIGH */
 static bool    s_sampler_on   = false;
 static uint8_t s_sampler_bank = 0;
+static bool    s_sampler_keytrack = false;   /* freeplay: keys track from C4 */
 static uint8_t s_sampler_note[SAMPLER_VOICES] = {0};  /* note per voice, 0 = free */
 static uint8_t s_sampler_key_bank[SAMPLER_KEYS];      /* 0xFF = default bank */
 static uint16_t s_sampler_key_slot[SAMPLER_KEYS];     /* FX slot per key (trim), 0xFFFF = none */
@@ -802,7 +803,7 @@ static void sampler_stop_all(void)
     }
 }
 
-void amy_bridge_set_sampler_mode(bool on, uint8_t bank)
+void amy_bridge_set_sampler_mode(bool on, uint8_t bank, bool keytrack)
 {
     if (!on) {
         if (s_sampler_on) {
@@ -814,13 +815,16 @@ void amy_bridge_set_sampler_mode(bool on, uint8_t bank)
     }
     if (bank == 0xFF) bank = sd_card_get_loaded_bank();
     if (bank >= SD_WAV_BANKS) bank = 0;
-    if (s_sampler_on && bank == s_sampler_bank) return;
+    if (s_sampler_on && bank == s_sampler_bank &&
+        keytrack == s_sampler_keytrack) return;
 
     sampler_stop_all();
     s_sampler_bank = bank;
     s_sampler_on   = true;
-    printf("[SAMPLER] on bank=%u preset=%u (%s)\n", bank,
-           sd_card_get_wav_preset(bank), sd_card_get_loaded_name(bank));
+    s_sampler_keytrack = keytrack;
+    printf("[SAMPLER] on bank=%u preset=%u (%s) keytrack=%d\n", bank,
+           sd_card_get_wav_preset(bank), sd_card_get_loaded_name(bank),
+           (int)keytrack);
 }
 
 void amy_bridge_set_sampler_kit(const uint16_t *slots, const uint8_t *banks)
@@ -901,10 +905,26 @@ static void sampler_note_on(uint8_t note, uint8_t velocity)
      * and caps playback at the end (0 = to EOF). */
     uint16_t preset = sd_card_get_wav_preset(bank);
     uint32_t trim_start = 0, trim_end = 0;
-    /* Trim is looked up by the key's FX SLOT (banks and slots are
-     * independent — the bank holds the open file, the slot the range). */
+    float pitch_mul = 1.0f;
+    /* Trim + base-pitch tune are looked up by the key's FX SLOT (banks
+     * and slots are independent — the bank holds the open file, the
+     * slot the range/tuning).  Pitch = 2^((base-60 + fine/100)/12),
+     * persisted per slot in load_info.json's pitch section. */
     if (idx >= 0 && idx < SAMPLER_KEYS && s_sampler_key_slot[idx] != 0xFFFF) {
-        load_info_get_trim(s_sampler_key_slot[idx], &trim_start, &trim_end);
+        uint16_t slot = s_sampler_key_slot[idx];
+        load_info_get_trim(slot, &trim_start, &trim_end);
+        uint8_t pmode = 0;
+        int16_t pbase = 60, pfine = 0;
+        if (load_info_get_pitch(slot, &pmode, &pbase, &pfine)) {
+            pitch_mul = exp2f(((float)(pbase - 60) + (float)pfine / 100.0f)
+                              / 12.0f);
+        }
+    }
+    /* Freeplay: keys TRACK from C4 — the C key plays the tuned base
+     * pitch, every key transposes (press C4 = base).  The Beat &
+     * Sampler kit stays original-pitch (drum one-shots). */
+    if (s_sampler_keytrack) {
+        pitch_mul *= exp2f((float)((int)note - 60) / 12.0f);
     }
     pcm_set_file_trim(preset, trim_start, trim_end);
     pcm_seek_file_preset(preset, trim_start);
@@ -914,18 +934,18 @@ static void sampler_note_on(uint8_t note, uint8_t velocity)
     r.reset_osc = SAMPLER_OSC_BASE + v;
     amy_add_event(&r);
 
-    /* Phase: ORIGINAL pitch — every key fires the sample exactly as
-     * recorded (no key tracking; the per-slot ORIGINAL/KEY-TRACK modes
-     * and tuning arrive with the Sample-Pitch phase).  The sampler osc
-     * stays immune to the global bend (COEF_BEND 0), same as the DJ
-     * decks; COEF_CONST = 440 * rate gives exactly `rate`× playback. */
+    /* ORIGINAL pitch + per-slot base tune: every key fires the sample
+     * transposed by the slot's stored semi+fine (no key tracking yet;
+     * KEY-TRACK mode arrives with the full Sample-Pitch editor).  The
+     * sampler osc stays immune to the global bend (COEF_BEND 0), same
+     * as the DJ decks; COEF_CONST = 440 * rate gives exactly `rate`×. */
     amy_event e = amy_default_event();
     e.osc       = SAMPLER_OSC_BASE + v;
     e.wave      = PCM_MIX;
     e.preset    = preset;
     e.velocity  = (float)velocity / 127.0f;
     e.amp_coefs[COEF_CONST]  = 1.0f;
-    e.freq_coefs[COEF_CONST] = 440.0f;   /* rate 1.0× — native sample rate */
+    e.freq_coefs[COEF_CONST] = 440.0f * pitch_mul;  /* native × slot tune */
     e.freq_coefs[COEF_BEND]  = 0.0f;
     e.pan_coefs[COEF_CONST]  = 0.5f;
     amy_add_event(&e);

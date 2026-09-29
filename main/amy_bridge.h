@@ -41,9 +41,12 @@ void amy_bridge_set_sound_fx(uint16_t fx_id);
 
 /** Enable/disable SD sampler mode (CMD_SAMPLER_MODE).
  *  While enabled, note on/off play the file-backed WAV of SD bank
- *  `bank` (0..3, 0xFF = last loaded) pitched from C4, instead of the
- *  current AMY patch.  One-shot: note-off does not stop the sample. */
-void amy_bridge_set_sampler_mode(bool on, uint8_t bank);
+ *  `bank` (0..3, 0xFF = last loaded), instead of the current AMY patch.
+ *  `keytrack`: every key transposes from C4 — press C4 for the tuned
+ *  base pitch (freeplay sample playback); false = every key plays the
+ *  original pitch (drum-style kit).
+ *  One-shot: note-off does not stop the sample. */
+void amy_bridge_set_sampler_mode(bool on, uint8_t bank, bool keytrack);
 
 /** Kit map (CMD_SAMPLER_KIT): 13 entries for C4..C-HIGH — the FX slot
  *  and WAV bank each key plays.  slot 0xFFFF = no slot (trim lookup

@@ -26,6 +26,10 @@ esp_err_t usb_audio_host_start(void);
 esp_err_t usb_audio_host_set_enabled(bool enabled);
 esp_err_t usb_audio_host_set_volume(uint8_t pct);
 uint8_t usb_audio_host_get_volume(void);
+/** USB mic input volume 0-100 — drives the chip's UAC capture feature unit
+ *  (SET_CUR; the same control macOS exposes as input volume). Applied live
+ *  while streaming, persisted board-side via CMD_SET_MIC_VOL. */
+void usb_audio_host_set_mic_volume(uint8_t pct);
 uint8_t usb_audio_host_adjust_volume(int8_t delta);
 bool usb_audio_host_write(const int16_t *samples, size_t bytes);
 /** Read up to max_frames captured mono 16-bit frames without blocking. */

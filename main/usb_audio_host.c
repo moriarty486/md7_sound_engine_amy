@@ -34,6 +34,12 @@ static const char *TAG = "USB_AUDIO";
 #define USB_AUDIO_MIC_BUFFER    8192U
 #define USB_AUDIO_MIC_THRESHOLD 512U
 #define USB_AUDIO_MIC_RING_SIZE 8192U
+
+/* TEMP DIAGNOSTIC — full-duplex test. When 1, the USB speaker interface is
+ * never opened: the AB13X runs capture-only, isolating whether simultaneous
+ * playback+capture on this chip is what corrupts the mic stream to noise.
+ * Set back to 0 after the experiment. */
+#define USB_AUDIO_MIC_ONLY_TEST 1
 #define USB_AUDIO_UAC_PRIO      (configMAX_PRIORITIES - 1)
 #define USB_AUDIO_MANAGER_PRIO  (configMAX_PRIORITIES - 2)
 #define USB_AUDIO_HOST_PRIO     (configMAX_PRIORITIES - 3)
@@ -93,6 +99,7 @@ static atomic_bool s_streaming;
 static atomic_bool s_mic_streaming;
 static atomic_bool s_mic_drain_pending;
 static atomic_uchar s_mic_level;
+static atomic_uchar s_mic_volume = 50;      /* 0-100 → UAC capture volume (FU) */
 static atomic_uint s_diagnostics;
 static atomic_uint s_mic_diag;
 static atomic_uint s_mic_diag_prev;
@@ -360,12 +367,26 @@ static esp_err_t open_microphone(uint8_t addr, uint8_t iface_num)
     if (mute_ret != ESP_OK && mute_ret != ESP_ERR_NOT_SUPPORTED) {
         ESP_LOGW(TAG, "Mic unmute failed: %s", esp_err_to_name(mute_ret));
     }
+    /* Restore the user's capture volume on the chip's feature unit. */
+    esp_err_t mic_vol_ret = uac_host_device_set_volume(
+        handle,
+        (uint8_t)atomic_load_explicit(&s_mic_volume, memory_order_relaxed));
+    if (mic_vol_ret != ESP_OK && mic_vol_ret != ESP_ERR_NOT_SUPPORTED) {
+        ESP_LOGW(TAG, "Mic volume failed: %s", esp_err_to_name(mic_vol_ret));
+    }
 
     s_microphone = handle;
     atomic_store_explicit(&s_mic_level, 0, memory_order_relaxed);
     atomic_store_explicit(&s_mic_streaming, true, memory_order_release);
-    set_mic_status(USB_AUDIO_STATUS_STREAMING,
-                   retried_stale ? (esp_err_t)0xBEEF : ESP_OK);
+    /* Breadcrumbs for Board A's "Board C MIC: streaming (2), err=0xXXXX":
+     *   0xBEEF = stale-handle retry succeeded
+     *   0xBADD = chip has no UAC capture volume (SET_CUR refused) — the
+     *            IN VOL knob would be a no-op on this device */
+    esp_err_t oc = retried_stale ? (esp_err_t)0xBEEF : ESP_OK;
+    if (!retried_stale && mic_vol_ret == ESP_ERR_NOT_SUPPORTED) {
+        oc = (esp_err_t)0xBADD;
+    }
+    set_mic_status(USB_AUDIO_STATUS_STREAMING, oc);
     ESP_LOGI(TAG, "USB microphone active: %uHz 16-bit mono",
              USB_AUDIO_SAMPLE_RATE);
     return ESP_OK;
@@ -531,9 +552,15 @@ static void drain_microphone(void)
                                          sizeof(samples), &bytes_read, 0);
     if (ret != ESP_OK || bytes_read == 0) return;
 
+    /* Fixed 2x makeup boost; the volume knob drives the chip's UAC capture
+     * feature unit (master VOLUME+MUTE — the same control macOS shows). */
     uint16_t peak = 0;
     size_t sample_count = bytes_read / sizeof(int16_t);
     for (size_t i = 0; i < sample_count; i++) {
+        int32_t value = (int32_t)samples[i] * 2;
+        if (value > 32767) value = 32767;
+        else if (value < -32768) value = -32768;
+        samples[i] = (int16_t)value;
         int32_t magnitude = samples[i];
         if (magnitude < 0) magnitude = -magnitude;
         if (magnitude > peak) peak = magnitude;
@@ -562,12 +589,17 @@ static void usb_audio_manager_task(void *arg)
             if (xQueueReceive(s_event_queue, &event, 0) != pdTRUE) continue;
             if (event.group == USB_AUDIO_EVENT_DRIVER &&
                 event.driver.event == UAC_HOST_DRIVER_EVENT_TX_CONNECTED) {
+#if USB_AUDIO_MIC_ONLY_TEST
+                ESP_LOGW(TAG, "MIC-ONLY TEST: speaker open skipped (iface %u)",
+                         (unsigned)event.driver.iface_num);
+#else
                 esp_err_t ret = open_speaker(event.driver.addr,
                                              event.driver.iface_num);
                 if (ret != ESP_OK) {
                     ESP_LOGE(TAG, "Open speaker failed: %s",
                              esp_err_to_name(ret));
                 }
+#endif
             } else if (event.group == USB_AUDIO_EVENT_DRIVER &&
                        event.driver.event == UAC_HOST_DRIVER_EVENT_RX_CONNECTED) {
                 esp_err_t ret = open_microphone(event.driver.addr,
@@ -887,4 +919,19 @@ size_t usb_audio_host_read_mic(int16_t *samples, size_t max_frames)
     memcpy(samples, data, bytes_read);
     vRingbufferReturnItem(s_mic_ring, data);
     return bytes_read / sizeof(int16_t);
+}
+
+void usb_audio_host_set_mic_volume(uint8_t pct)
+{
+    if (pct > 100) pct = 100;
+    atomic_store_explicit(&s_mic_volume, pct, memory_order_relaxed);
+    /* Apply to the capture feature unit (SET_CUR) when the mic is open. */
+    if (s_microphone != NULL) {
+        esp_err_t ret = uac_host_device_set_volume(s_microphone, pct);
+        if (ret != ESP_OK && ret != ESP_ERR_NOT_SUPPORTED) {
+            ESP_LOGW(TAG, "Mic UAC volume %u%% failed: %s", (unsigned)pct,
+                     esp_err_to_name(ret));
+        }
+    }
+    ESP_LOGI(TAG, "USB mic input vol -> %u%% (UAC capture)", (unsigned)pct);
 }

@@ -44,6 +44,9 @@
 #define CMD_HP_STATUS           0x52  /* Board C→A: + plugged(1): 1=HP plugged, 0=speaker */
 #define CMD_SET_USB_AUDIO       0x53  /* Board A→C: + enabled(1), persist and reboot into USB role */
 #define CMD_SET_USB_VOL         0x54  /* Board A→C: + vol_pct(1): USB speaker volume 0-100 */
+#define CMD_SET_MIC_VOL         0x76  /* Board A→C: + gain_pct(1): USB mic input gain 0-100 */
+#define CMD_SLOT_PITCH_SET      0x77  /* Board A→C: +slot(2)+semi(1)+cents(1) — base pitch tune (JSON) */
+#define CMD_SLOT_PITCH_SET_RESP 0x78  /* Board C→A: +slot(2)+ok(1) */
 #define CMD_PITCH_BEND          0x4D  /* Board A→C: + bend_lo(1) + bend_hi(1) — 14-bit pitch bend, centre=8192 */
 #define CMD_SET_PATTERN_LEN     0x4E  /* Board A→C: + len(1) — beat hook pattern length */
 

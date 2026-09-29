@@ -346,13 +346,14 @@ static void handle_command(const uint8_t *buf, int len)
         break;
 
     case CMD_SAMPLER_MODE:
-        /* [enabled(1)] [bank(1), 0xFF = last loaded SD WAV] — while
-         * enabled, note on/off play the file-backed WAV pitched from C4
-         * instead of the AMY patch. */
+        /* [enabled(1)] [bank(1), 0xFF = last loaded SD WAV]
+         * [keytrack(1), optional — 1 = keys transpose from C4 (freeplay)] */
         if (len >= 2) {
             uint8_t bank = (len >= 3) ? buf[2] : 0xFF;
-            ESP_LOGI(TAG, "DISPATCH: SAMPLER_MODE on=%d bank=%u", buf[1], bank);
-            amy_bridge_set_sampler_mode(buf[1] != 0, bank);
+            bool keytrack = (len >= 4) && (buf[3] != 0);
+            ESP_LOGI(TAG, "DISPATCH: SAMPLER_MODE on=%d bank=%u keytrack=%d",
+                     buf[1], bank, (int)keytrack);
+            amy_bridge_set_sampler_mode(buf[1] != 0, bank, keytrack);
         }
         break;
 
@@ -455,6 +456,13 @@ static void handle_command(const uint8_t *buf, int len)
             if (ret != ESP_OK) {
                 ESP_LOGW(TAG, "SET_USB_VOL failed: %s", esp_err_to_name(ret));
             }
+        }
+        break;
+
+    case CMD_SET_MIC_VOL:
+        if (len >= 2) {
+            ESP_LOGI(TAG, "DISPATCH: SET_MIC_VOL  pct=%d", buf[1]);
+            usb_audio_host_set_mic_volume(buf[1]);
         }
         break;
 
@@ -718,10 +726,10 @@ static void handle_command(const uint8_t *buf, int len)
     case CMD_SLOT_INFO: {
         /* Payload: [slot_lo][slot_hi] — query one slot's WAV info.
          * Response: slot(2)+ok(1)+rate_hz(4)+ch(1)+frames(4)+dur_ms(4)
-         *           +trim_start(4)+trim_end(4), all little-endian. */
+         *           +trim_start(4)+trim_end(4)+semi(1)+cents(1) LE. */
         if (len < 3) break;
         uint16_t slot = (uint16_t)(buf[1] | (buf[2] << 8));
-        uint8_t resp[24] = {0};
+        uint8_t resp[26] = {0};
         resp[0] = (uint8_t)(slot & 0xFF);
         resp[1] = (uint8_t)(slot >> 8);
         uint32_t rate = 0, frames = 0, ts = 0, te = 0;
@@ -762,7 +770,13 @@ static void handle_command(const uint8_t *buf, int len)
         resp[21] = (uint8_t)((te >> 8) & 0xFF);
         resp[22] = (uint8_t)((te >> 16) & 0xFF);
         resp[23] = (uint8_t)((te >> 24) & 0xFF);
-        uart_slave_send_framed_response(CMD_SLOT_INFO_RESP, resp, 24);
+        /* Base pitch tune (load_info.json pitch section): semi = base-60. */
+        uint8_t pmode = 0;
+        int16_t pbase = 60, pfine = 0;
+        bool pk = load_info_get_pitch(slot, &pmode, &pbase, &pfine);
+        resp[24] = pk ? (uint8_t)(int8_t)(pbase - 60) : 0;
+        resp[25] = pk ? (uint8_t)(int8_t)pfine : 0;
+        uart_slave_send_framed_response(CMD_SLOT_INFO_RESP, resp, 26);
         break;
     }
 
@@ -828,6 +842,32 @@ static void handle_command(const uint8_t *buf, int len)
         uint8_t resp[3] = { (uint8_t)(slot & 0xFF), (uint8_t)(slot >> 8),
                             ok ? 1 : 0 };
         uart_slave_send_framed_response(CMD_TRIM_SET_RESP, resp, 3);
+        break;
+    }
+
+    case CMD_SLOT_PITCH_SET: {
+        /* Payload: [slot_lo][slot_hi][semi(int8)][cents(int8)] — base-pitch
+         * tune for a user slot; persisted in load_info.json (pitch section,
+         * base_note = 60 + semi, mode preserved).  Playback reads it at
+         * every note-on. */
+        if (len < 5) break;
+        uint16_t slot = (uint16_t)(buf[1] | (buf[2] << 8));
+        int8_t semi = (int8_t)buf[3];
+        int8_t cents = (int8_t)buf[4];
+        if (semi < -24) semi = -24;
+        if (semi > 24) semi = 24;
+        if (cents < -100) cents = -100;
+        if (cents > 100) cents = 100;
+        uint8_t pmode = 0;
+        int16_t pbase = 60, pfine = 0;
+        load_info_get_pitch(slot, &pmode, &pbase, &pfine);   /* keep mode */
+        bool ok = load_info_ready() &&
+                  load_info_set_pitch(slot, pmode, (int16_t)(60 + semi), cents);
+        ESP_LOGI(TAG, "SLOT_PITCH_SET slot %u: %+d semi %+d cents -> %s",
+                 (unsigned)slot, (int)semi, (int)cents, ok ? "ok" : "failed");
+        uint8_t resp[3] = { (uint8_t)(slot & 0xFF), (uint8_t)(slot >> 8),
+                            ok ? 1 : 0 };
+        uart_slave_send_framed_response(CMD_SLOT_PITCH_SET_RESP, resp, 3);
         break;
     }
 
