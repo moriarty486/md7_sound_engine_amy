@@ -17,9 +17,11 @@
 extern "C" {
 #include "amy/amy.h"
 #include "amy/sequencer.h"
+#include "amy/transfer.h"   /* wave_parse_header / wave_read_pcm_frames_s16 */
 }
 
 #include <stdio.h>
+#include <string.h>
 #include <math.h>
 #include <esp_timer.h>
 
@@ -805,6 +807,10 @@ static void sampler_stop_all(void)
 
 void amy_bridge_set_sampler_mode(bool on, uint8_t bank, bool keytrack)
 {
+    /* The two sample engines are mutually exclusive — a running patch
+     * sampler steps aside for either the kit's streamed sampler or an
+     * explicit off (freeplay returning to a factory patch). */
+    amy_bridge_sample_patch_off();
     if (!on) {
         if (s_sampler_on) {
             sampler_stop_all();
@@ -954,8 +960,219 @@ static void sampler_note_on(uint8_t note, uint8_t velocity)
     s_sampler_start_us[v] = esp_timer_get_time();
 }
 
+/* ══════════ Slot patch sampler — WAV-as-patch (user patch 1024) ══════════
+ * Alternative to the manual 4-voice streamer above: the slot's WAV is
+ * decoded into a RAM PCM preset (PSRAM) and wrapped in user patch 1024 —
+ * a single PCM osc whose freq tracks the pressed key from preset base
+ * note 60, times the slot's stored base tune.  Assigning that patch to
+ * a multi-voice synth makes AMY's standard allocator render every note
+ * (true polyphony, voice stealing, envelopes) — our FILE (streamed)
+ * presets keep ONE playback cursor per preset, RAM presets render with
+ * a per-osc phase (see doc/wav_as_patch_study.md). */
+#define PATCH_SAMPLER_SYNTH   3
+#define PATCH_SAMPLER_PATCH   1024
+#define PATCH_SAMPLER_VOICES  8
+/* Alternating RAM preset pair: a load never overwrites a preset that
+ * could still be referenced by a just-released voice (pcm_load() frees
+ * the LL entry it replaces). */
+static const uint16_t s_patch_presets[2] = { 260, 261 };
+static uint8_t  s_patch_preset_idx = 0;
+/* Longest WAV accepted for RAM load (frames per channel; 512k ≈ 11.9 s
+ * mono @44.1k, ≈ 2 MB stereo).  Longer slots keep the streamed kit path. */
+#define PATCH_SAMPLER_MAX_FRAMES 524288
+
+static bool     s_patch_sampler_on   = false;
+static uint16_t s_patch_sampler_slot = 0xFFFF;
+
+/* Slot base tune: 2^(((base-60) + fine/100)/12) — same math the streamed
+ * sampler applies per note-on (load_info.json is the source of truth). */
+static float patch_slot_tune_mul(uint16_t slot)
+{
+    uint8_t pmode = 0;
+    int16_t pbase = 60, pfine = 0;
+    if (load_info_get_pitch(slot, &pmode, &pbase, &pfine)) {
+        return exp2f(((float)(pbase - 60) + (float)pfine / 100.0f) / 12.0f);
+    }
+    return 1.0f;
+}
+
+/* Freq coefs of the PCM osc inside patch 1024: const carries the slot
+ * tune, note tracks the pressed key from preset midinote 60, bend is
+ * zeroed so the global pitch bend never transposes a sample. */
+static void patch_set_freq_coefs(amy_event *e, float tune_mul)
+{
+    e->freq_coefs[COEF_CONST] = 440.0f * tune_mul;
+    e->freq_coefs[COEF_NOTE]  = 1.0f;
+    e->freq_coefs[COEF_BEND]  = 0.0f;
+}
+
+void amy_bridge_sample_patch_off(void)
+{
+    if (!s_patch_sampler_on) return;
+    /* Release the synth's voices (instrument_release inside AMY). */
+    amy_event r = amy_default_event();
+    r.synth      = PATCH_SAMPLER_SYNTH;
+    r.num_voices = 0;
+    amy_add_event(&r);
+    s_patch_sampler_on   = false;
+    s_patch_sampler_slot = 0xFFFF;
+    printf("[SAMPLE_PATCH] off\n");
+}
+
+int amy_bridge_sample_patch_arm(uint16_t slot)
+{
+    if (!load_info_ready()) return 0;
+    char filename[SD_MAX_FILENAME];
+    if (!load_info_get_file(slot, filename, sizeof(filename))) {
+        printf("[SAMPLE_PATCH] slot %u has no file record\n", (unsigned)slot);
+        return 0;
+    }
+
+    /* 1. Open + parse the WAV (AMY's SD hooks; full path like the banks) */
+    char path[128];
+    snprintf(path, sizeof(path), "/sdcard/%s", filename);
+    uint32_t handle = amy_global.config.amy_external_fopen_hook
+                          ? amy_global.config.amy_external_fopen_hook(path, "rb")
+                          : 0;
+    if (handle == 0) {
+        printf("[SAMPLE_PATCH] cannot open %s\n", path);
+        return 0;
+    }
+    wave_info_t info = {0};
+    uint32_t data_bytes = 0, data_offset = 0;
+    if (!wave_parse_header(handle, &info, &data_bytes, &data_offset) ||
+        info.channels == 0) {
+        printf("[SAMPLE_PATCH] bad WAV %s\n", path);
+        amy_global.config.amy_external_fclose_hook(handle);
+        return 0;
+    }
+    uint32_t total_frames = data_bytes / ((uint32_t)info.channels * 2u);
+
+    /* 2. Trim range (frame indices, from the Waveform Trim editor) —
+     * applied once at load time: the RAM preset holds only the range. */
+    uint32_t trim_start = 0, trim_end = 0;
+    load_info_get_trim(slot, &trim_start, &trim_end);
+    if (trim_end == 0 || trim_end > total_frames) trim_end = total_frames;
+    if (trim_start >= trim_end) trim_start = 0;
+    uint32_t frames = trim_end - trim_start;
+    if (frames == 0 || frames > PATCH_SAMPLER_MAX_FRAMES) {
+        printf("[SAMPLE_PATCH] slot %u length %lu frames (max %u) — refused\n",
+               (unsigned)slot, (unsigned long)frames,
+               (unsigned)PATCH_SAMPLER_MAX_FRAMES);
+        amy_global.config.amy_external_fclose_hook(handle);
+        return 0;
+    }
+
+    /* 3. Stop the current patch sampler, then load into the alternate
+     *    RAM preset (never the one that was just released). */
+    amy_bridge_sample_patch_off();
+    s_patch_preset_idx ^= 1;
+    uint16_t preset = s_patch_presets[s_patch_preset_idx];
+
+    int16_t *ram = pcm_load(preset, frames, info.sample_rate,
+                            (uint8_t)info.channels, 60 /* C4 = native */, 0, 0);
+    if (ram == NULL) {
+        printf("[SAMPLE_PATCH] no PSRAM for %lu frames\n",
+               (unsigned long)frames);
+        amy_global.config.amy_external_fclose_hook(handle);
+        return 0;
+    }
+    uint32_t bytes_from_start = data_bytes -
+                                trim_start * (uint32_t)info.channels * 2u;
+    amy_global.config.amy_external_fseek_hook(
+        handle, data_offset + trim_start * (uint32_t)info.channels * 2u);
+    uint32_t bytes_remaining = bytes_from_start;
+    uint32_t done = 0;
+    while (done < frames) {
+        uint32_t got = wave_read_pcm_frames_s16(
+            handle, info.channels, &bytes_remaining,
+            ram + done * (uint32_t)info.channels, frames - done);
+        if (got == 0) break;
+        done += got;
+    }
+    amy_global.config.amy_external_fclose_hook(handle);
+    if (done == 0) {
+        pcm_unload_preset(preset);
+        printf("[SAMPLE_PATCH] read failed %s\n", path);
+        return 0;
+    }
+    if (done < frames) {   /* short read — silence the tail */
+        memset(ram + done * (uint32_t)info.channels, 0,
+               (frames - done) * (uint32_t)info.channels * sizeof(int16_t));
+    }
+
+    /* 4. (Re)define user patch 1024: one PCM osc reading the RAM preset */
+    float tune_mul = patch_slot_tune_mul(slot);
+
+    amy_event rst = amy_default_event();
+    rst.patch_number = PATCH_SAMPLER_PATCH;
+    rst.reset_osc    = RESET_PATCH;   /* handled immediately (amy_process_event) */
+    amy_add_event(&rst);
+
+    amy_event cfg = amy_default_event();
+    cfg.patch_number = PATCH_SAMPLER_PATCH;
+    cfg.osc          = 0;             /* voice-relative osc 0 */
+    cfg.wave         = PCM_MIX;
+    cfg.preset       = preset;
+    patch_set_freq_coefs(&cfg, tune_mul);
+    amy_add_event(&cfg);
+
+    /* 5. Assign the patch to the dedicated synth — allocates the voices */
+    amy_event ld = amy_default_event();
+    ld.synth        = PATCH_SAMPLER_SYNTH;
+    ld.num_voices   = PATCH_SAMPLER_VOICES;
+    ld.patch_number = PATCH_SAMPLER_PATCH;
+    amy_add_event(&ld);
+
+    /* 6. The streamed sampler must not double-play */
+    if (s_sampler_on) {
+        sampler_stop_all();
+        s_sampler_on = false;
+    }
+
+    s_patch_sampler_on   = true;
+    s_patch_sampler_slot = slot;
+    printf("[SAMPLE_PATCH] slot %u armed: %s rate=%lu ch=%u frames=%lu "
+           "tune=x%.4f preset=%u synth=%u v=%u\n",
+           (unsigned)slot, filename, (unsigned long)info.sample_rate,
+           info.channels, (unsigned long)frames, (double)tune_mul,
+           (unsigned)preset, (unsigned)PATCH_SAMPLER_SYNTH,
+           (unsigned)PATCH_SAMPLER_VOICES);
+    return 1;
+}
+
+void amy_bridge_sample_patch_update_tune(uint16_t slot)
+{
+    if (!s_patch_sampler_on || slot != s_patch_sampler_slot) return;
+    float tune_mul = patch_slot_tune_mul(slot);
+    /* Stored patch — used by the next arm ... */
+    amy_event p = amy_default_event();
+    p.patch_number = PATCH_SAMPLER_PATCH;
+    p.osc          = 0;
+    patch_set_freq_coefs(&p, tune_mul);
+    amy_add_event(&p);
+    /* ... and the live synth voices' oscs (heard immediately) */
+    amy_event l = amy_default_event();
+    l.synth = PATCH_SAMPLER_SYNTH;
+    l.osc   = 0;
+    patch_set_freq_coefs(&l, tune_mul);
+    amy_add_event(&l);
+    printf("[SAMPLE_PATCH] tune slot %u → x%.4f (live)\n",
+           (unsigned)slot, (double)tune_mul);
+}
+
 void amy_bridge_note_on(uint8_t note, uint8_t velocity)
 {
+    if (s_patch_sampler_on) {
+        /* WAV-as-patch: every key allocates one of the synth's voices —
+         * AMY renders each note independently (true polyphony). */
+        amy_event pe = amy_default_event();
+        pe.synth     = PATCH_SAMPLER_SYNTH;
+        pe.midi_note = note;   /* preset midinote 60 → C4 = tuned base */
+        pe.velocity  = (float)velocity / 127.0f;
+        amy_add_event(&pe);
+        return;
+    }
     if (s_sampler_on) {
         sampler_note_on(note, velocity);
         return;
@@ -984,6 +1201,14 @@ void amy_bridge_note_on(uint8_t note, uint8_t velocity)
 
 void amy_bridge_note_off(uint8_t note)
 {
+    if (s_patch_sampler_on) {
+        amy_event pe = amy_default_event();
+        pe.synth     = PATCH_SAMPLER_SYNTH;
+        pe.midi_note = note;
+        pe.velocity  = 0.0f;
+        amy_add_event(&pe);
+        return;
+    }
     if (s_sampler_on) {
         sampler_note_off(note);   /* release cuts the one-shot */
         return;
@@ -1048,6 +1273,13 @@ void amy_bridge_set_sound_fx(uint16_t fx_id)
 void amy_bridge_all_notes_off(void)
 {
     sampler_stop_all();
+    if (s_patch_sampler_on) {
+        /* Synth-wide note-off (velocity 0, no note) for the patch sampler */
+        amy_event spo = amy_default_event();
+        spo.synth    = PATCH_SAMPLER_SYNTH;
+        spo.velocity = 0.0f;
+        amy_add_event(&spo);
+    }
     /* Stop all voices by sending velocity=0 to all notes */
     for (int n = 0; n < 128; n++) {
         amy_event e = amy_default_event();

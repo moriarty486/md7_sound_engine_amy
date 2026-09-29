@@ -53,6 +53,22 @@ void amy_bridge_set_sampler_mode(bool on, uint8_t bank, bool keytrack);
  *  skipped), bank 0xFF = the default bank from set_sampler_mode().
  *  Keys pointing at a bank with no loaded WAV stay silent. */
 void amy_bridge_set_sampler_kit(const uint16_t *slots, const uint8_t *banks);
+
+/** Slot patch sampler (WAV-as-patch): decode the user slot's WAV into a
+ *  RAM PCM preset, (re)define user patch 1024 (one PCM osc: preset +
+ *  key-tracking freq, base tune from load_info.json) and assign it to a
+ *  dedicated multi-voice synth.  Every key then renders through AMY's
+ *  regular voice allocator — true polyphony.  Returns 1 on success;
+ *  the SD read can take ~0.1-1 s.  Only one slot is armed at a time. */
+int amy_bridge_sample_patch_arm(uint16_t slot);
+
+/** Disarm the patch sampler (notes route back to the melodic synth). */
+void amy_bridge_sample_patch_off(void);
+
+/** Slot base tune changed — re-apply the freq tuning live when `slot`
+ *  is the one currently armed (no reload). */
+void amy_bridge_sample_patch_update_tune(uint16_t slot);
+
 void amy_bridge_all_notes_off(void);
 void amy_bridge_set_volume(uint8_t volume);
 void amy_bridge_set_sustain(bool on);

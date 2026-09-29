@@ -62,6 +62,9 @@
 #define CMD_SET_MIC_VOL        0x76  /* Board A→C: + gain_pct(1): USB mic input gain 0-100 */
 #define CMD_SLOT_PITCH_SET     0x77  /* Board A→C: +slot(2)+semi(1)+cents(1) — base pitch tune (JSON) */
 #define CMD_SLOT_PITCH_SET_RESP 0x78 /* Board C→A: +slot(2)+ok(1) */
+#define CMD_SLOT_PATCH_ARM      0x79 /* Board A→C: +slot(2) — decode the slot's WAV into a RAM PCM
+                                      * preset and arm the patch sampler (user patch 1024) */
+#define CMD_SLOT_PATCH_ARM_RESP 0x7A /* Board C→A: +slot(2)+ok(1) */
 #define CMD_DJ_LOAD            0x55  /* Board A→C: + deck(1)+fname_len(1)+fname(N) */
 #define CMD_DJ_TRANSPORT       0x56  /* Board A→C: + deck(1)+playing(1) */
 #define CMD_DJ_MIX             0x57  /* Board A→C: + param(1)+value(1), value 0-100 */

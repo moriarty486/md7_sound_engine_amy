@@ -865,9 +865,27 @@ static void handle_command(const uint8_t *buf, int len)
                   load_info_set_pitch(slot, pmode, (int16_t)(60 + semi), cents);
         ESP_LOGI(TAG, "SLOT_PITCH_SET slot %u: %+d semi %+d cents -> %s",
                  (unsigned)slot, (int)semi, (int)cents, ok ? "ok" : "failed");
+        /* Live patch sampler: re-apply the freq tuning immediately when
+         * this slot is the one its user patch currently plays. */
+        if (ok) amy_bridge_sample_patch_update_tune(slot);
         uint8_t resp[3] = { (uint8_t)(slot & 0xFF), (uint8_t)(slot >> 8),
                             ok ? 1 : 0 };
         uart_slave_send_framed_response(CMD_SLOT_PITCH_SET_RESP, resp, 3);
+        break;
+    }
+
+    case CMD_SLOT_PATCH_ARM: {
+        /* Payload: [slot_lo][slot_hi] — decode the slot's WAV into a RAM
+         * PCM preset and arm the patch sampler (user patch 1024 on the
+         * dedicated synth): keys then render through AMY's regular voice
+         * allocator — polyphonic.  The SD read blocks this task for
+         * ~0.1–1 s; Board A waits for the ack. */
+        if (len < 3) break;
+        uint16_t slot = (uint16_t)(buf[1] | (buf[2] << 8));
+        int ok = amy_bridge_sample_patch_arm(slot);
+        uint8_t resp[3] = { (uint8_t)(slot & 0xFF), (uint8_t)(slot >> 8),
+                            ok ? 1 : 0 };
+        uart_slave_send_framed_response(CMD_SLOT_PATCH_ARM_RESP, resp, 3);
         break;
     }
 
@@ -1222,9 +1240,12 @@ esp_err_t uart_slave_c_init(void)
    */
     /* Launch UART receive task — needs 12 KiB stack because
      * handle_command may process SD card listing/loading ops
-     * which use Arduino File objects and temporary buffers. */
+     * which use Arduino File objects and temporary buffers, and the slot
+     * patch-arm path (CMD_SLOT_PATCH_ARM) calls AMY's
+     * wave_read_pcm_frames_s16 — an 8.2 KiB stack buffer per read — on
+     * top of the FATFS/VFS chain.  12 KiB overflowed on first use. */
     BaseType_t ret = xTaskCreate(uart_slave_rx_task, "uart_slave_rx",
-                                 12288, NULL, 3, NULL);
+                                 20480, NULL, 3, NULL);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create UART slave RX task");
         uart_driver_delete(UART_PORT);

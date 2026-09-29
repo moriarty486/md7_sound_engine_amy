@@ -47,6 +47,9 @@
 #define CMD_SET_MIC_VOL         0x76  /* Board A→C: + gain_pct(1): USB mic input gain 0-100 */
 #define CMD_SLOT_PITCH_SET      0x77  /* Board A→C: +slot(2)+semi(1)+cents(1) — base pitch tune (JSON) */
 #define CMD_SLOT_PITCH_SET_RESP 0x78  /* Board C→A: +slot(2)+ok(1) */
+#define CMD_SLOT_PATCH_ARM      0x79  /* Board A→C: +slot(2) — decode the slot's WAV into a RAM PCM
+                                       * preset and arm the patch sampler (user patch 1024, synth 3) */
+#define CMD_SLOT_PATCH_ARM_RESP 0x7A  /* Board C→A: +slot(2)+ok(1) */
 #define CMD_PITCH_BEND          0x4D  /* Board A→C: + bend_lo(1) + bend_hi(1) — 14-bit pitch bend, centre=8192 */
 #define CMD_SET_PATTERN_LEN     0x4E  /* Board A→C: + len(1) — beat hook pattern length */
 
