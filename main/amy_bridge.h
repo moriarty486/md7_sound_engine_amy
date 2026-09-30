@@ -126,6 +126,21 @@ void amy_bridge_schedule_drum(uint8_t step, uint8_t pattern_len,
                                uint8_t drum_note, uint8_t velocity,
                                uint8_t tag);
 
+/** Schedule a Sequencer-page note/drum event on AMY's internal sequencer.
+ *  @param step        16th-note step index within the pattern
+ *  @param pattern_len pattern length in steps (period = len*12 ticks)
+ *  @param note        MIDI note (melodic) or GM drum note (target 0)
+ *  @param velocity    1-127
+ *  @param dur_steps   note length in steps; 0 = no note-off (drums/one-shots)
+ *  @param target      0 = GM drums (synth 10), 1 = current melodic synth,
+ *                     2 = WAV patch sampler (synth 3)
+ *  @param tag         tag for the note-on (must be UNIQUE per event)
+ *  @param tag_off     separate tag for the note-off — AMY replaces an
+ *                     existing tag's events, so it can never equal tag   */
+void amy_bridge_seq_note(uint8_t step, uint8_t pattern_len, uint8_t note,
+                         uint8_t velocity, uint8_t dur_steps,
+                         uint8_t target, uint8_t tag, uint8_t tag_off);
+
 /* ── Beat sync (500µs hardware timer hook → Board A pulse) ── */
 void amy_bridge_beat_hook(uint32_t tick_count);
 bool amy_bridge_beat_poll(uint8_t *step, uint8_t *total_steps);

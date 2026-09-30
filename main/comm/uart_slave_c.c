@@ -1023,6 +1023,15 @@ static void handle_command(const uint8_t *buf, int len)
         }
         break;
 
+    case CMD_SEQ_NOTE:
+        /* [CMD, step, pattern_len, note, velocity, dur_steps, target, tag, tag_off] */
+        if (len >= 9) {
+            amy_bridge_set_pattern_len(buf[2]);  /* sync beat hook to pattern */
+            amy_bridge_seq_note(buf[1], buf[2], buf[3], buf[4],
+                                buf[5], buf[6], buf[7], buf[8]);
+        }
+        break;
+
     case CMD_DRUM_NOTE:
         if (len >= 3) {
             if (buf[1] == 0 && buf[2] == 0) {

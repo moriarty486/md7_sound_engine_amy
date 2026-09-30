@@ -65,6 +65,10 @@
 #define CMD_SLOT_PATCH_ARM      0x79 /* Board A→C: +slot(2) — decode the slot's WAV into a RAM PCM
                                       * preset and arm the patch sampler (user patch 1024) */
 #define CMD_SLOT_PATCH_ARM_RESP 0x7A /* Board C→A: +slot(2)+ok(1) */
+#define CMD_SEQ_NOTE            0x7B /* Board A→C: +step(1)+pattern_len(1)+note(1)+vel(1)
+                                      * +dur_steps(1)+target(1)+tag(1)+tag_off(1) — schedule a
+                                      * sequencer-page note (target: 0=GM drums, 1=current melodic,
+                                      * 2=WAV patch sampler). dur_steps=0 → no note-off (drums). */
 #define CMD_DJ_LOAD            0x55  /* Board A→C: + deck(1)+fname_len(1)+fname(N) */
 #define CMD_DJ_TRANSPORT       0x56  /* Board A→C: + deck(1)+playing(1) */
 #define CMD_DJ_MIX             0x57  /* Board A→C: + param(1)+value(1), value 0-100 */

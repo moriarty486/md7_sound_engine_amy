@@ -420,9 +420,14 @@ void amy_bridge_init(void)
                (double)AMY_BUS0_FULL_SCALE);
     }
 
-    /* ── Initialise sequencer for drum patterns (64 tags max) ── */
-    sequencer_init(64);
-    printf("[AMY_BRIDGE] Sequencer initialised (64 tags)\n");
+    /* ── Initialise sequencer event table ──
+     * 256 tags: the Sequencer page schedules up to ~240 events (7 drums +
+     * 4 notes × 2 [on+off] per step, 16 steps), and each event needs its
+     * OWN tag — AMY replaces all events of an existing tag.  The old 64
+     * was fine for the looper's (unused) drum schedule but silently
+     * REFUSED most sequencer-page notes. */
+    sequencer_init(256);
+    printf("[AMY_BRIDGE] Sequencer initialised (256 tags)\n");
 
     /* ── Register beat sync hook (fires every PPQ tick from 500µs timer) ── */
     amy_global.config.amy_external_sequencer_hook = amy_bridge_beat_hook;
@@ -1602,7 +1607,11 @@ void amy_bridge_sequencer_run(bool on)
 
 void amy_bridge_sequencer_clear(void)
 {
-    amy_add_message((char *)"R4096");     /* RESET_SEQUENCER */
+    /* AMY wire protocol: 'S<mask>' = reset bitmask.  RESET_SEQUENCER = 4096.
+     * ('R' is resonance, NOT reset — using R here silently did nothing and
+     * left scheduled events running after PAUSE.)  The reset is processed
+     * as a delta in the AMY task, so it is safe from any caller thread. */
+    amy_add_message((char *)"S4096");
     printf("[AMY_BRIDGE] Sequencer cleared\n");
 }
 
@@ -1678,6 +1687,57 @@ void amy_bridge_schedule_drum(uint8_t step, uint8_t pattern_len,
     e.sequence[1]  = (int32_t)period;
     e.sequence[2]  = (int32_t)tag;
     amy_add_event(&e);
+}
+
+void amy_bridge_seq_note(uint8_t step, uint8_t pattern_len, uint8_t note,
+                         uint8_t velocity, uint8_t dur_steps,
+                         uint8_t target, uint8_t tag, uint8_t tag_off)
+{
+    /* Sequencer page: melodic note or drum hit on AMY's internal sequencer.
+     * PPQ = 48 → 1 step (16th) = 12 ticks; period = pattern_len * 12.
+     *
+     * IMPORTANT: AMY stores ONE event list per tag — adding an event with
+     * an existing tag REPLACES it (sequencer_add_event releases the old
+     * deltas).  The note-off therefore MUST use its own tag (tag_off),
+     * or it would overwrite the note-on and the note never sounds. */
+    uint32_t tick   = (uint32_t)step * 12u;
+    uint32_t period = (uint32_t)pattern_len * 12u;
+
+    uint8_t synth;
+    if (target == 0)      synth = 10;                        /* GM drums */
+    else if (target == 2) synth = PATCH_SAMPLER_SYNTH;       /* WAV patch sampler */
+    else                  synth = s_patch_sampler_on ? PATCH_SAMPLER_SYNTH
+                                                     : s_active_synth;
+
+    amy_event e = amy_default_event();
+    e.synth        = synth;
+    e.midi_note    = note;
+    e.velocity     = (float)velocity / 127.0f;
+    e.sequence[0]  = (int32_t)tick;
+    e.sequence[1]  = (int32_t)period;
+    e.sequence[2]  = (int32_t)tag;
+    amy_add_event(&e);
+
+    /* Receipt log: one line per rebuild (tag 0 = first event scheduled) */
+    if (tag == 0) {
+        printf("[SEQ_NOTE] rebuild: step=%u note=%u dur=%u target=%u synth=%u len=%u\n",
+               step, note, dur_steps, target, synth, (unsigned)pattern_len);
+    }
+
+    if (dur_steps > 0) {
+        /* Note-off at (step+dur) — may wrap past the bar end; that is
+         * correct: within each cycle ticks fire in order, so an on at
+         * the end of the bar is held through the wrap until the off.
+         * DEDICATED TAG — never share the note-on's tag. */
+        amy_event off = amy_default_event();
+        off.synth       = synth;
+        off.midi_note   = note;
+        off.velocity    = 0.0f;
+        off.sequence[0] = (int32_t)(((uint32_t)(step + dur_steps) % pattern_len) * 12u);
+        off.sequence[1] = (int32_t)period;
+        off.sequence[2] = (int32_t)tag_off;
+        amy_add_event(&off);
+    }
 }
 
 /* ═══════════════════════════════════════════════
