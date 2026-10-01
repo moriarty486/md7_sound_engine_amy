@@ -209,6 +209,7 @@ static const char *s_patch_name(uint16_t fx_id) {
 }
 
 static uint8_t s_active_synth = 1;  /* AMY synth number (MIDI ch 1) */
+static uint16_t s_last_fx = 1;      /* last set_sound_fx id (for ALL_NOTES_OFF reload) */
 
 /* Filter-modulation LFO rate — the 200 Hz sweep lives in flt_service(). */
 #define FILTER_LFO_HZ   5.5f
@@ -1026,7 +1027,10 @@ void amy_bridge_sample_patch_off(void)
 
 int amy_bridge_sample_patch_arm(uint16_t slot)
 {
-    if (!load_info_ready()) return 0;
+    if (!load_info_ready()) {
+        printf("[SAMPLE_PATCH] load info not ready \u2014 arm refused\n");
+        return 0;
+    }
     char filename[SD_MAX_FILENAME];
     if (!load_info_get_file(slot, filename, sizeof(filename))) {
         printf("[SAMPLE_PATCH] slot %u has no file record\n", (unsigned)slot);
@@ -1228,6 +1232,7 @@ void amy_bridge_note_off(uint8_t note)
 void amy_bridge_set_sound_fx(uint16_t fx_id)
 {
     if (fx_id >= NUM_PATCHES) fx_id = 0;
+    s_last_fx = fx_id;   /* remembered so ALL_NOTES_OFF can re-apply it */
 
     uint8_t  amy_synth;
     uint8_t  num_voices;
@@ -1277,21 +1282,52 @@ void amy_bridge_set_sound_fx(uint16_t fx_id)
 
 void amy_bridge_all_notes_off(void)
 {
+    printf("[ALL_OFF] patch_smp=%d smp=%d active=%u fx=%u\n",
+           (int)s_patch_sampler_on, (int)s_sampler_on,
+           (unsigned)s_active_synth, (unsigned)s_last_fx);
     sampler_stop_all();
-    if (s_patch_sampler_on) {
-        /* Synth-wide note-off (velocity 0, no note) for the patch sampler */
-        amy_event spo = amy_default_event();
-        spo.synth    = PATCH_SAMPLER_SYNTH;
-        spo.velocity = 0.0f;
-        amy_add_event(&spo);
-    }
-    /* Stop all voices by sending velocity=0 to all notes */
-    for (int n = 0; n < 128; n++) {
+
+    /* 1) Synth-wide all-notes-off to every existing synth.  This releases
+     * every voice the instrument layer still tracks AND resets its
+     * forgotten-note pool.  (Per-note sweeps are NOT equivalent — the
+     * re-onset/steal bookkeeping can absorb them without releasing.) */
+    static const uint8_t s_all_synths[4] = { 0, 1, 2, PATCH_SAMPLER_SYNTH };
+    for (int i = 0; i < 4; i++) {
+        if (!instrument_number_exists(s_all_synths[i], NULL)) continue;
         amy_event e = amy_default_event();
-        e.synth    = s_active_synth;
-        e.midi_note = n;
-        e.velocity  = 0.0f;
+        e.synth    = s_all_synths[i];
+        e.velocity = 0.0f;            /* no midi_note -> all-notes-off */
         amy_add_event(&e);
+    }
+
+    /* 2) Hard kill: release + re-instantiate the melodic synths.  This is
+     * the only thing that stops a "lost voice" (audio still sounding but
+     * no longer tracked — a per-note or even synth-wide note-off can then
+     * never match it).  Observed as a constant VU tone after STOP. */
+    if (s_patch_sampler_on) {
+        /* Re-load patch 1024 onto synth 3 — the decoded PCM preset is
+         * still in RAM, so the sampler is immediately playable again. */
+        amy_event r = amy_default_event();
+        r.synth      = PATCH_SAMPLER_SYNTH;
+        r.num_voices = 0;
+        amy_add_event(&r);
+        amy_event ld = amy_default_event();
+        ld.synth        = PATCH_SAMPLER_SYNTH;
+        ld.num_voices   = PATCH_SAMPLER_VOICES;
+        ld.patch_number = PATCH_SAMPLER_PATCH;
+        amy_add_event(&ld);
+    } else {
+        /* Factory patch: release then re-apply the active FX. */
+        for (uint8_t s = 0; s < 3; s++) {
+            if (!instrument_number_exists(s, NULL)) continue;
+            amy_event r = amy_default_event();
+            r.synth      = s;
+            r.num_voices = 0;
+            amy_add_event(&r);
+        }
+        if (s_last_fx <= 257) {
+            amy_bridge_set_sound_fx(s_last_fx);
+        }
     }
 }
 
