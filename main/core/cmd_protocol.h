@@ -54,6 +54,36 @@
                                        * +dur_steps(1)+target(1)+tag(1)+tag_off(1) — schedule a
                                        * sequencer-page note (target: 0=GM drums, 1=current melodic,
                                        * 2=WAV patch sampler). dur_steps=0 → no note-off (drums). */
+/* ── Sequencer track channels (4-track sequencer) ── */
+#define CMD_SEQ_TRK_SETUP       0x80
+#define CMD_SEQ_TRK_KIT         0x81
+#define CMD_SEQ_TRK_NOTE        0x82
+#define CMD_SEQ_TRK_PARAM       0x83
+
+/* ── Sequencer track channel enums ─────────────── */
+#define SEQ_TRK_COUNT     4
+#define SEQ_TRK_KEYS      13
+
+typedef enum {
+    SEQ_TRACK_NOTES = 0,
+    SEQ_TRACK_SAMPLER = 1,
+    SEQ_TRACK_OFF = 0xFF
+} seq_track_type_t;
+
+typedef enum {
+    SEQ_KIT_NONE = 0,
+    SEQ_KIT_WAV  = 1,
+    SEQ_KIT_DRUM = 2
+} seq_kit_kind_t;
+
+typedef enum {
+    SEQ_TRK_PARAM_ATK = 0,
+    SEQ_TRK_PARAM_LPF = 1,
+    SEQ_TRK_PARAM_HPF = 2,
+    SEQ_TRK_PARAM_PITCH = 3,
+    SEQ_TRK_PARAM_REL = 4,
+    SEQ_TRK_PARAM_PAN = 5
+} seq_trk_param_t;
 #define CMD_PITCH_BEND          0x4D  /* Board A→C: + bend_lo(1) + bend_hi(1) — 14-bit pitch bend, centre=8192 */
 #define CMD_SET_PATTERN_LEN     0x4E  /* Board A→C: + len(1) — beat hook pattern length */
 

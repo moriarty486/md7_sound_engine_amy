@@ -1032,6 +1032,35 @@ static void handle_command(const uint8_t *buf, int len)
         }
         break;
 
+    case CMD_SEQ_TRK_SETUP:
+        /* [CMD, track, type, patch_lo, patch_hi] */
+        if (len >= 5) {
+            amy_bridge_seq_track_setup(buf[1], buf[2],
+                                       (uint16_t)(buf[3] | (buf[4] << 8)));
+        }
+        break;
+
+    case CMD_SEQ_TRK_KIT:
+        /* [CMD, track, 13 × {kind, val_lo, val_hi, bank}] */
+        if (len >= 54) {
+            amy_bridge_seq_track_kit(buf[1], &buf[2]);
+        }
+        break;
+
+    case CMD_SEQ_TRK_NOTE:
+        /* [CMD, track, on, note, velocity] */
+        if (len >= 5) {
+            amy_bridge_seq_track_note(buf[1], buf[2], buf[3], buf[4]);
+        }
+        break;
+
+    case CMD_SEQ_TRK_PARAM:
+        /* [CMD, track, param, value] */
+        if (len >= 4) {
+            amy_bridge_seq_track_param(buf[1], buf[2], buf[3]);
+        }
+        break;
+
     case CMD_DRUM_NOTE:
         if (len >= 3) {
             if (buf[1] == 0 && buf[2] == 0) {

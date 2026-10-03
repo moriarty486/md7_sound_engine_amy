@@ -65,6 +65,10 @@
 #define CMD_SLOT_PATCH_ARM      0x79 /* Board A→C: +slot(2) — decode the slot's WAV into a RAM PCM
                                       * preset and arm the patch sampler (user patch 1024) */
 #define CMD_SLOT_PATCH_ARM_RESP 0x7A /* Board C→A: +slot(2)+ok(1) */
+#define CMD_SEQ_TRK_SETUP       0x80 /* Board A→C: + track(1) + type(1) + patch_lo(1) + patch_hi(1) */
+#define CMD_SEQ_TRK_KIT         0x81 /* Board A→C: + track(1) + 13×{kind(1),val_lo(1),val_hi(1),bank(1)} */
+#define CMD_SEQ_TRK_NOTE        0x82 /* Board A→C: + track(1) + on(1) + note(1) + vel(1) */
+#define CMD_SEQ_TRK_PARAM       0x83 /* Board A→C: + track(1) + param(1) + value(1) */
 #define CMD_SEQ_NOTE            0x7B /* Board A→C: +step(1)+pattern_len(1)+note(1)+vel(1)
                                       * +dur_steps(1)+target(1)+tag(1)+tag_off(1) — schedule a
                                       * sequencer-page note (target: 0=GM drums, 1=current melodic,
@@ -125,6 +129,25 @@
 #define CMD_ACK_KEYPRESS       0xFD  /* Board C → A: ack for note on/off, + note(1) (legacy, deprecated) */
 #define CMD_PING               0xFF  /* connection check → PONG */
 #define CMD_PONG               0xFE  /* response to PING */
+
+/* ── Sequencer track channel enums (keep in sync with Board A) ── */
+#define SEQ_TRK_COUNT     4
+#define SEQ_TRK_KEYS      13
+
+#define SEQ_TRACK_NOTES   0        /* one factory patch per track */
+#define SEQ_TRACK_SAMPLER 1        /* per-key WAV slot / drum sample */
+#define SEQ_TRACK_OFF     0xFF     /* release the track's synth */
+
+#define SEQ_KIT_NONE      0
+#define SEQ_KIT_WAV       1
+#define SEQ_KIT_DRUM      2
+
+#define SEQ_TRK_PARAM_ATK   0
+#define SEQ_TRK_PARAM_LPF   1
+#define SEQ_TRK_PARAM_HPF   2
+#define SEQ_TRK_PARAM_PITCH 3
+#define SEQ_TRK_PARAM_REL   4
+#define SEQ_TRK_PARAM_PAN   5
 
 /* ── Parameter IDs (subset used by Board C) ────── */
 #define PARAM_VOLUME         0x00

@@ -141,6 +141,26 @@ void amy_bridge_seq_note(uint8_t step, uint8_t pattern_len, uint8_t note,
                          uint8_t velocity, uint8_t dur_steps,
                          uint8_t target, uint8_t tag, uint8_t tag_off);
 
+/* ── Sequencer track channels (4-track sequencer, CMD_SEQ_TRK_*) ──
+ * Track k is independent:
+ *   NOTES   — dedicated AMY synth (4..7), one factory patch per track,
+ *             per-track ADSR / filter / pan.
+ *   SAMPLER — per-key sources: user WAV slot (streamed, shared voice
+ *             pool) or built-in GM drum sample (synth 10). */
+/** Configure a track: type (SEQ_TRACK_*_/SEQ_TRACK_SAMPLER) and — for
+ *  NOTES — the factory patch number (0..257). */
+void amy_bridge_seq_track_setup(uint8_t track, uint8_t type, uint16_t patch);
+/** Per-key sampler map: 13 × {kind, val_lo, val_hi, bank} =
+ *  CMD_SEQ_TRK_KIT payload (kind: SEQ_KIT_NONE/WAV/DRUM). */
+void amy_bridge_seq_track_kit(uint8_t track, const uint8_t *entries);
+/** Note on/off on a track channel.  NOTE number 60+k selects key k of a
+ *  SAMPLER track; NOTES tracks play it directly. */
+void amy_bridge_seq_track_note(uint8_t track, uint8_t on, uint8_t note,
+                               uint8_t velocity);
+/** Per-track FX: SEQ_TRK_PARAM_ATK/LPF/HPF/REL/PAN, value 0..127.
+ *  (PITCH is applied by Board A when computing note numbers.) */
+void amy_bridge_seq_track_param(uint8_t track, uint8_t param, uint8_t value);
+
 /* ── Beat sync (500µs hardware timer hook → Board A pulse) ── */
 void amy_bridge_beat_hook(uint32_t tick_count);
 bool amy_bridge_beat_poll(uint8_t *step, uint8_t *total_steps);

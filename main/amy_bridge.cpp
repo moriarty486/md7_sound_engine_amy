@@ -238,6 +238,30 @@ static uint16_t s_sampler_key_slot[SAMPLER_KEYS];     /* FX slot per key (trim),
  * and only the last one sounded. */
 static int64_t s_sampler_start_us[SAMPLER_VOICES] = {0};
 #define SAMPLER_TRIGGER_GRACE_US 100000   /* 100 ms */
+/* Sequencer-track ownership of each sampler voice (0xFF = legacy kit). */
+static uint8_t s_sampler_trk[SAMPLER_VOICES];
+static uint8_t s_sampler_key[SAMPLER_VOICES];
+
+/* ── Sequencer track channels (4-track sequencer) ──
+ * NOTES tracks own synths 4..7 (above the melodic trio + patch sampler,
+ * clear of the sampler voices at 112).  Voices stay at 3 per track so
+ * four Juno/DX7 tracks fit the 120-osc budget with drums + kit. */
+#define SEQ_TRK_VOICES 3
+static const uint8_t s_seq_trk_synth[SEQ_TRK_COUNT] = { 4, 5, 6, 7 };
+
+typedef struct {
+    uint8_t  kind;   /* SEQ_KIT_*                                */
+    uint16_t val;    /* user WAV slot (258..359) or GM drum note */
+    uint8_t  bank;   /* loaded WAV bank (SEQ_KIT_WAV)            */
+} seq_trk_kit_t;
+
+static uint8_t  s_seq_trk_type[SEQ_TRK_COUNT];    /* SEQ_TRACK_*      */
+static uint8_t  s_seq_trk_adsr[SEQ_TRK_COUNT][4]; /* A, D, S, R       */
+static bool     s_seq_trk_adsr_on[SEQ_TRK_COUNT];
+static int16_t  s_seq_trk_flt_val[SEQ_TRK_COUNT]; /* 0..127, -1 = unset */
+static int8_t   s_seq_trk_flt_hp[SEQ_TRK_COUNT];  /* 1 = HPF, 0 = LPF24 */
+static int16_t  s_seq_trk_pan[SEQ_TRK_COUNT];     /* 0..127, -1 = unset */
+static seq_trk_kit_t s_seq_trk_kit[SEQ_TRK_COUNT][SEQ_TRK_KEYS];
 
 /* Is voice i busy?  note==0 = free; AUDIBLE = busy; a very recent
  * trigger (status still stale) also counts as busy. */
@@ -488,6 +512,14 @@ void amy_bridge_init(void)
     for (int i = 0; i < SAMPLER_KEYS; i++) {
         s_sampler_key_bank[i] = 0xFF;
         s_sampler_key_slot[i] = 0xFFFF;
+    }
+
+    /* Sequencer tracks: unconfigured until Board A allocates them; FX
+     * values default to "untouched" so the patch's own tone survives. */
+    for (int t = 0; t < SEQ_TRK_COUNT; t++) {
+        s_seq_trk_type[t]    = 0xFF;
+        s_seq_trk_flt_val[t] = -1;
+        s_seq_trk_pan[t]     = -1;
     }
 
     printf("[AMY_BRIDGE] AMY ready (synth 1 = Juno-6, synth 0 = bleeper)\n");
@@ -808,6 +840,8 @@ static void sampler_stop_all(void)
         amy_add_event(&e);
         s_sampler_note[v]     = 0;
         s_sampler_start_us[v] = 0;
+        s_sampler_trk[v]      = 0xFF;
+        s_sampler_key[v]      = 0xFF;
     }
 }
 
@@ -855,34 +889,52 @@ void amy_bridge_set_sampler_kit(const uint16_t *slots, const uint8_t *banks)
 /* Key released in sampler mode: stop the voice playing this note NOW
  * (hard stop, same reset_osc idiom as sampler_stop_all).  Matches by
  * note only — a fast tap can release before AMY has run the note-on, so
- * the osc status is not a reliable gate here. */
+ * the osc status is not a reliable gate here.  Only legacy-kit voices
+ * (tag 0xFF) are matched, so a sequencer-track key can never cut a
+ * beat-sampler voice that happens to share the note. */
 static void sampler_note_off(uint8_t note)
 {
     for (uint8_t i = 0; i < SAMPLER_VOICES; i++) {
-        if (s_sampler_note[i] == note) {
+        if (s_sampler_note[i] == note && s_sampler_trk[i] == 0xFF) {
             amy_event e = amy_default_event();
             e.reset_osc = SAMPLER_OSC_BASE + i;
             amy_add_event(&e);
             s_sampler_note[i]     = 0;
             s_sampler_start_us[i] = 0;
+            s_sampler_trk[i]      = 0xFF;
+            s_sampler_key[i]      = 0xFF;
             return;
         }
     }
 }
 
-static void sampler_note_on(uint8_t note, uint8_t velocity)
+/* Release the sampler voice owned by a sequencer track/key. */
+static void sampler_stop_tag(uint8_t trk, uint8_t key)
 {
-    /* Per-key WAV bank from the kit map (0xFF = default/last loaded). */
-    uint8_t bank = s_sampler_bank;
-    int idx = (int)note - 60;
-    if (idx >= 0 && idx < SAMPLER_KEYS && s_sampler_key_bank[idx] != 0xFF) {
-        bank = s_sampler_key_bank[idx];
+    for (uint8_t i = 0; i < SAMPLER_VOICES; i++) {
+        if (s_sampler_trk[i] == trk && s_sampler_key[i] == key) {
+            amy_event e = amy_default_event();
+            e.reset_osc = SAMPLER_OSC_BASE + i;
+            amy_add_event(&e);
+            s_sampler_note[i]     = 0;
+            s_sampler_start_us[i] = 0;
+            s_sampler_trk[i]      = 0xFF;
+            s_sampler_key[i]      = 0xFF;
+            return;
+        }
     }
+}
+
+/* Play one WAV bank/slot on the shared streamed-sampler voice pool.
+ * tag_trk/tag_key identify the owner (0xFF = legacy kit). */
+static void sampler_play_wav(uint8_t bank, uint16_t slot, uint8_t note,
+                             uint8_t velocity, uint8_t tag_trk, uint8_t tag_key)
+{
     if (bank >= SD_WAV_BANKS) bank = 0;
     /* Assigned but nothing loaded in that bank → stay silent. */
     if (sd_card_get_loaded_name(bank)[0] == '\0') return;
 
-    /* Reuse the voice already playing this note, else the first free
+    /* Reuse the voice already playing this tag/key, else the first free
      * voice, else steal round-robin.  "Free" must not trust AMY's osc
      * status alone: it is updated a block later by the audio task, so
      * back-to-back note-ons would all see stale-OFF and pile onto the
@@ -890,7 +942,8 @@ static void sampler_note_on(uint8_t note, uint8_t velocity)
     int64_t now_us = esp_timer_get_time();
     uint8_t v = SAMPLER_VOICES;
     for (uint8_t i = 0; i < SAMPLER_VOICES; i++) {
-        if (s_sampler_note[i] == note && sampler_voice_busy(i, now_us)) {
+        if (s_sampler_note[i] == note && s_sampler_trk[i] == tag_trk &&
+            s_sampler_key[i] == tag_key && sampler_voice_busy(i, now_us)) {
             v = i;
             break;
         }
@@ -922,8 +975,7 @@ static void sampler_note_on(uint8_t note, uint8_t velocity)
      * and slots are independent — the bank holds the open file, the
      * slot the range/tuning).  Pitch = 2^((base-60 + fine/100)/12),
      * persisted per slot in load_info.json's pitch section. */
-    if (idx >= 0 && idx < SAMPLER_KEYS && s_sampler_key_slot[idx] != 0xFFFF) {
-        uint16_t slot = s_sampler_key_slot[idx];
+    if (slot != 0xFFFF) {
         load_info_get_trim(slot, &trim_start, &trim_end);
         uint8_t pmode = 0;
         int16_t pbase = 60, pfine = 0;
@@ -964,6 +1016,180 @@ static void sampler_note_on(uint8_t note, uint8_t velocity)
 
     s_sampler_note[v]     = note;
     s_sampler_start_us[v] = esp_timer_get_time();
+    s_sampler_trk[v]      = tag_trk;
+    s_sampler_key[v]      = tag_key;
+}
+
+/* Legacy keyboard path: key -> kit bank/slot, then the shared player. */
+static void sampler_note_on(uint8_t note, uint8_t velocity)
+{
+    uint8_t bank = s_sampler_bank;
+    int idx = (int)note - 60;
+    if (idx >= 0 && idx < SAMPLER_KEYS && s_sampler_key_bank[idx] != 0xFF) {
+        bank = s_sampler_key_bank[idx];
+    }
+    uint16_t slot = (idx >= 0 && idx < SAMPLER_KEYS) ? s_sampler_key_slot[idx]
+                                                     : 0xFFFF;
+    sampler_play_wav(bank, slot, note, velocity, 0xFF, (uint8_t)idx);
+}
+
+/* ══════════ Sequencer track channels (4-track sequencer) ══════════ */
+
+static void seq_track_queue_tone(uint8_t track)
+{
+    if (track >= SEQ_TRK_COUNT || s_seq_trk_type[track] != SEQ_TRACK_NOTES)
+        return;
+    amy_event e = amy_default_event();
+    e.synth = s_seq_trk_synth[track];
+    bool any = false;
+    if (s_seq_trk_flt_val[track] >= 0) {
+        e.filter_freq_coefs[COEF_CONST] = flt_cutoff_hz(s_seq_trk_flt_val[track]);
+        e.filter_type = s_seq_trk_flt_hp[track] ? FILTER_HPF : FILTER_LPF24;
+        any = true;
+    }
+    if (s_seq_trk_pan[track] >= 0) {
+        e.pan_coefs[COEF_CONST] = (float)s_seq_trk_pan[track] / 127.0f;
+        any = true;
+    }
+    if (any) amy_add_event(&e);
+}
+
+void amy_bridge_seq_track_setup(uint8_t track, uint8_t type, uint16_t patch)
+{
+    if (track >= SEQ_TRK_COUNT) return;
+    uint8_t synth = s_seq_trk_synth[track];
+    s_seq_trk_type[track] = type;
+
+    if (type == SEQ_TRACK_NOTES) {
+        if (patch >= NUM_PATCHES) patch = 0;
+        amy_event e = amy_default_event();
+        e.synth        = synth;
+        e.patch_number = patch;
+        e.num_voices   = SEQ_TRK_VOICES;
+        amy_add_event(&e);
+        /* FIFO lands the sticky filter/pan right after the patch deltas. */
+        seq_track_queue_tone(track);
+        printf("[SEQ_TRK] T%u NOTES patch=%u synth=%u voices=%u\n",
+               (unsigned)track, (unsigned)patch, (unsigned)synth,
+               (unsigned)SEQ_TRK_VOICES);
+    } else {
+        amy_event e = amy_default_event();
+        e.synth    = synth;
+        e.velocity = 0.0f;      /* all notes off */
+        amy_add_event(&e);
+        e = amy_default_event();
+        e.synth      = synth;
+        e.num_voices = 0;       /* release voices — osc-budget friendly */
+        amy_add_event(&e);
+        printf("[SEQ_TRK] T%u SAMPLER\n", (unsigned)track);
+    }
+}
+
+void amy_bridge_seq_track_kit(uint8_t track, const uint8_t *entries)
+{
+    if (track >= SEQ_TRK_COUNT || !entries) return;
+    for (int i = 0; i < SEQ_TRK_KEYS; i++) {
+        const uint8_t *p = &entries[i * 4];
+        seq_trk_kit_t *k = &s_seq_trk_kit[track][i];
+        k->kind = p[0];
+        k->val  = (uint16_t)(p[1] | ((uint16_t)p[2] << 8));
+        k->bank = p[3];
+        if (k->kind == SEQ_KIT_WAV) {
+            /* No loaded bank (0xFF) = assignment not playable yet; never
+             * fall back to another bank (that would play the wrong file). */
+            if (k->bank == 0xFF || k->bank >= SD_WAV_BANKS)
+                k->kind = SEQ_KIT_NONE;
+            if (k->val < 258 || k->val > 359) k->kind = SEQ_KIT_NONE;
+        } else if (k->kind == SEQ_KIT_DRUM) {
+            if (k->val > 127) k->kind = SEQ_KIT_NONE;
+        } else {
+            k->kind = SEQ_KIT_NONE;
+        }
+    }
+    printf("[SEQ_TRK] T%u kit", (unsigned)track);
+    for (int i = 0; i < SEQ_TRK_KEYS; i++)
+        printf(" %u:%u/%02X", s_seq_trk_kit[track][i].kind,
+               (unsigned)s_seq_trk_kit[track][i].val,
+               s_seq_trk_kit[track][i].bank);
+    printf("\n");
+}
+
+void amy_bridge_seq_track_note(uint8_t track, uint8_t on, uint8_t note,
+                               uint8_t velocity)
+{
+    if (track >= SEQ_TRK_COUNT) return;
+
+    if (s_seq_trk_type[track] == SEQ_TRACK_SAMPLER) {
+        int key = (int)note - 60;
+        if (key < 0 || key >= SEQ_TRK_KEYS) return;
+        const seq_trk_kit_t *k = &s_seq_trk_kit[track][(uint8_t)key];
+        if (k->kind == SEQ_KIT_WAV) {
+            if (on) sampler_play_wav(k->bank, k->val, note, velocity,
+                                     track, (uint8_t)key);
+            else    sampler_stop_tag(track, (uint8_t)key);
+        } else if (k->kind == SEQ_KIT_DRUM) {
+            if (on) amy_bridge_drum_note_on((uint8_t)k->val, velocity);
+        }
+        return;
+    }
+    if (s_seq_trk_type[track] != SEQ_TRACK_NOTES) return;
+
+    amy_event e = amy_default_event();
+    e.synth     = s_seq_trk_synth[track];
+    e.midi_note = note;
+    if (on) {
+        e.velocity = (float)velocity / 127.0f;
+        if (s_seq_trk_adsr_on[track]) {
+            e.eg0_times[0]  = (uint32_t)(s_seq_trk_adsr[track][0] * 2000u / 127u);
+            e.eg0_values[0] = 1.0f;
+            e.eg0_times[1]  = (uint32_t)(s_seq_trk_adsr[track][1] * 3000u / 127u);
+            e.eg0_values[1] = (float)s_seq_trk_adsr[track][2] / 127.0f;
+            e.eg0_times[2]  = (uint32_t)(s_seq_trk_adsr[track][3] * 3000u / 127u);
+            e.eg0_values[2] = 0.0f;
+            e.bp_is_set[0]  = 1;
+        }
+    } else {
+        e.velocity = 0.0f;
+    }
+    amy_add_event(&e);
+}
+
+void amy_bridge_seq_track_param(uint8_t track, uint8_t param, uint8_t value)
+{
+    if (track >= SEQ_TRK_COUNT) return;
+    if (s_seq_trk_type[track] != SEQ_TRACK_NOTES) {
+        printf("[SEQ_TRK] T%u param %u ignored (sampler track)\n",
+               (unsigned)track, (unsigned)param);
+        return;
+    }
+    switch (param) {
+    case SEQ_TRK_PARAM_ATK:
+        s_seq_trk_adsr[track][0] = value;
+        s_seq_trk_adsr_on[track] = true;
+        break;
+    case SEQ_TRK_PARAM_REL:
+        s_seq_trk_adsr[track][3] = value;
+        s_seq_trk_adsr_on[track] = true;
+        break;
+    case SEQ_TRK_PARAM_LPF:
+        s_seq_trk_flt_val[track] = value;
+        s_seq_trk_flt_hp[track]  = 0;
+        seq_track_queue_tone(track);
+        break;
+    case SEQ_TRK_PARAM_HPF:
+        s_seq_trk_flt_val[track] = value;
+        s_seq_trk_flt_hp[track]  = 1;
+        seq_track_queue_tone(track);
+        break;
+    case SEQ_TRK_PARAM_PAN:
+        s_seq_trk_pan[track] = value;
+        seq_track_queue_tone(track);
+        break;
+    default:
+        break;   /* SEQ_TRK_PARAM_PITCH is applied by Board A */
+    }
+    printf("[SEQ_TRK] T%u param %u = %u\n", (unsigned)track,
+           (unsigned)param, (unsigned)value);
 }
 
 /* ══════════ Slot patch sampler — WAV-as-patch (user patch 1024) ══════════
@@ -1287,12 +1513,15 @@ void amy_bridge_all_notes_off(void)
            (unsigned)s_active_synth, (unsigned)s_last_fx);
     sampler_stop_all();
 
-    /* 1) Synth-wide all-notes-off to every existing synth.  This releases
-     * every voice the instrument layer still tracks AND resets its
-     * forgotten-note pool.  (Per-note sweeps are NOT equivalent — the
-     * re-onset/steal bookkeeping can absorb them without releasing.) */
-    static const uint8_t s_all_synths[4] = { 0, 1, 2, PATCH_SAMPLER_SYNTH };
-    for (int i = 0; i < 4; i++) {
+    /* 1) Synth-wide all-notes-off to every existing synth (the four
+     * sequencer track synths included).  This releases every voice the
+     * instrument layer still tracks AND resets its forgotten-note pool.
+     * (Per-note sweeps are NOT equivalent — the re-onset/steal
+     * bookkeeping can absorb them without releasing.) */
+    static const uint8_t s_all_synths[8] = {
+        0, 1, 2, PATCH_SAMPLER_SYNTH, 4, 5, 6, 7
+    };
+    for (int i = 0; i < 8; i++) {
         if (!instrument_number_exists(s_all_synths[i], NULL)) continue;
         amy_event e = amy_default_event();
         e.synth    = s_all_synths[i];
