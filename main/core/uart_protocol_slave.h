@@ -148,6 +148,7 @@
 #define SEQ_TRK_PARAM_PITCH 3
 #define SEQ_TRK_PARAM_REL   4
 #define SEQ_TRK_PARAM_PAN   5
+#define SEQ_TRK_PARAM_VOL   6
 
 /* ── Parameter IDs (subset used by Board C) ────── */
 #define PARAM_VOLUME         0x00

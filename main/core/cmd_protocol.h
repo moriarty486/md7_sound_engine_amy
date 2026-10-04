@@ -82,7 +82,8 @@ typedef enum {
     SEQ_TRK_PARAM_HPF = 2,
     SEQ_TRK_PARAM_PITCH = 3,
     SEQ_TRK_PARAM_REL = 4,
-    SEQ_TRK_PARAM_PAN = 5
+    SEQ_TRK_PARAM_PAN = 5,
+    SEQ_TRK_PARAM_VOL = 6
 } seq_trk_param_t;
 #define CMD_PITCH_BEND          0x4D  /* Board A→C: + bend_lo(1) + bend_hi(1) — 14-bit pitch bend, centre=8192 */
 #define CMD_SET_PATTERN_LEN     0x4E  /* Board A→C: + len(1) — beat hook pattern length */

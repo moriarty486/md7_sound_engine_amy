@@ -261,6 +261,7 @@ static bool     s_seq_trk_adsr_on[SEQ_TRK_COUNT];
 static int16_t  s_seq_trk_flt_val[SEQ_TRK_COUNT]; /* 0..127, -1 = unset */
 static int8_t   s_seq_trk_flt_hp[SEQ_TRK_COUNT];  /* 1 = HPF, 0 = LPF24 */
 static int16_t  s_seq_trk_pan[SEQ_TRK_COUNT];     /* 0..127, -1 = unset */
+static uint8_t  s_seq_trk_vol[SEQ_TRK_COUNT] = { 127, 127, 127, 127 };
 static seq_trk_kit_t s_seq_trk_kit[SEQ_TRK_COUNT][SEQ_TRK_KEYS];
 
 /* Is voice i busy?  note==0 = free; AUDIBLE = busy; a very recent
@@ -520,6 +521,7 @@ void amy_bridge_init(void)
         s_seq_trk_type[t]    = 0xFF;
         s_seq_trk_flt_val[t] = -1;
         s_seq_trk_pan[t]     = -1;
+        s_seq_trk_vol[t]     = 127;
     }
 
     printf("[AMY_BRIDGE] AMY ready (synth 1 = Juno-6, synth 0 = bleeper)\n");
@@ -1066,6 +1068,7 @@ void amy_bridge_seq_track_setup(uint8_t track, uint8_t type, uint16_t patch)
         e.synth        = synth;
         e.patch_number = patch;
         e.num_voices   = SEQ_TRK_VOICES;
+        e.volume[0]    = (float)s_seq_trk_vol[track] / 127.0f;
         amy_add_event(&e);
         /* FIFO lands the sticky filter/pan right after the patch deltas. */
         seq_track_queue_tone(track);
@@ -1123,12 +1126,15 @@ void amy_bridge_seq_track_note(uint8_t track, uint8_t on, uint8_t note,
         int key = (int)note - 60;
         if (key < 0 || key >= SEQ_TRK_KEYS) return;
         const seq_trk_kit_t *k = &s_seq_trk_kit[track][(uint8_t)key];
+        /* A sampler key's level follows its track volume. */
+        uint16_t vel = (uint16_t)velocity * s_seq_trk_vol[track] / 127u;
         if (k->kind == SEQ_KIT_WAV) {
-            if (on) sampler_play_wav(k->bank, k->val, note, velocity,
+            if (on) sampler_play_wav(k->bank, k->val, note, (uint8_t)vel,
                                      track, (uint8_t)key);
             else    sampler_stop_tag(track, (uint8_t)key);
         } else if (k->kind == SEQ_KIT_DRUM) {
-            if (on) amy_bridge_drum_note_on((uint8_t)k->val, velocity);
+            if (on && vel > 0) amy_bridge_drum_note_on((uint8_t)k->val,
+                                                       (uint8_t)vel);
         }
         return;
     }
@@ -1154,9 +1160,29 @@ void amy_bridge_seq_track_note(uint8_t track, uint8_t on, uint8_t note,
     amy_add_event(&e);
 }
 
+/** Apply a track's volume to its NOTES synth (gain), or hand it back for
+ *  the sampler path where it scales the note velocity instead. */
+static void seq_track_apply_volume(uint8_t track)
+{
+    if (track >= SEQ_TRK_COUNT) return;
+    if (s_seq_trk_type[track] != SEQ_TRACK_NOTES) return;
+    amy_event e = amy_default_event();
+    e.synth     = s_seq_trk_synth[track];
+    e.volume[0] = (float)s_seq_trk_vol[track] / 127.0f;
+    amy_add_event(&e);
+}
+
 void amy_bridge_seq_track_param(uint8_t track, uint8_t param, uint8_t value)
 {
     if (track >= SEQ_TRK_COUNT) return;
+    /* Volume is the one parameter that also applies to SAMPLER tracks (their
+     * drums and WAV stabs share synths with the other tracks). */
+    if (param == SEQ_TRK_PARAM_VOL) {
+        s_seq_trk_vol[track] = value;
+        seq_track_apply_volume(track);
+        printf("[SEQ_TRK] T%u volume = %u\n", (unsigned)track, (unsigned)value);
+        return;
+    }
     if (s_seq_trk_type[track] != SEQ_TRACK_NOTES) {
         printf("[SEQ_TRK] T%u param %u ignored (sampler track)\n",
                (unsigned)track, (unsigned)param);
