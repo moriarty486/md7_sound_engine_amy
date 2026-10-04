@@ -377,8 +377,14 @@ static bool s_usb_output_active = false;
  * this is the deck-wide full-scale gain (7.0 = 0.7 linear ≈ −3 dB vs
  * AMY's documented max of 10.0).  Calibration constant, NOT a user
  * volume — the per-mode nav volumes (codec DAC/OUT1, UAC) remain the
- * user-facing control. */
-#define AMY_BUS0_FULL_SCALE 7.0f
+ * user-facing control.
+ *
+ * Every sequencer track owns one of the four buses (its instrument is
+ * loaded with e.bus = track; WAV voices are routed on trigger), because AMY
+ * has no per-synth volume: an event's volume[] only ever means a bus, which
+ * is why one track's fader used to move all four.  The track fader is that
+ * bus's mixer gain. */
+#define AMY_BUS_FULL_SCALE 7.0f
 
 static void set_usb_output_active(bool active)
 {
@@ -440,10 +446,10 @@ void amy_bridge_init(void)
      * only bus used here.  This is calibration, not a user volume. */
     {
         amy_event e = amy_default_event();
-        e.volume[0] = AMY_BUS0_FULL_SCALE;
+        e.volume[0] = AMY_BUS_FULL_SCALE;
         amy_add_event(&e);
         printf("[AMY_BRIDGE] Bus 0 output volume = %.1f (headroom-calibrated)\n",
-               (double)AMY_BUS0_FULL_SCALE);
+               (double)AMY_BUS_FULL_SCALE);
     }
 
     /* ── Initialise sequencer event table ──
@@ -1016,6 +1022,18 @@ static void sampler_play_wav(uint8_t bank, uint16_t slot, uint8_t note,
     e.pan_coefs[COEF_CONST]  = 0.5f;
     amy_add_event(&e);
 
+    /* Sequencer triggers render into the triggering track's bus, so the track
+     * fader owns this voice's level.  It has to be a separate event *after*
+     * the trigger: loading the PCM preset resets the osc, which drops any bus
+     * set in the same event (this is why a track fader used to do nothing to
+     * its WAV keys). */
+    if (tag_trk < SEQ_TRK_COUNT) {
+        amy_event b = amy_default_event();
+        b.osc = SAMPLER_OSC_BASE + v;
+        b.bus = tag_trk;
+        amy_add_event(&b);
+    }
+
     s_sampler_note[v]     = note;
     s_sampler_start_us[v] = esp_timer_get_time();
     s_sampler_trk[v]      = tag_trk;
@@ -1037,6 +1055,47 @@ static void sampler_note_on(uint8_t note, uint8_t velocity)
 
 /* ══════════ Sequencer track channels (4-track sequencer) ══════════ */
 
+/* Tracks 2-4 get their own GM drum instrument so their fader (their bus) owns
+ * their drums.  Instrument 10 stays the shared kit on bus 0 — which is also
+ * track 1's bus, so track 1 needs no copy. */
+#define SEQ_DRUM_SYNTH_BASE 10
+#define SEQ_DRUM_VOICES     4
+
+static void seq_drum_ensure(uint8_t track)
+{
+    if (track == 0 || track >= SEQ_TRK_COUNT) return;
+    uint8_t synth = (uint8_t)(SEQ_DRUM_SYNTH_BASE + track);
+    if (instrument_number_exists(synth, NULL)) return;
+    amy_event e = amy_default_event();
+    e.synth          = synth;
+    e.num_voices     = SEQ_DRUM_VOICES;
+    e.oscs_per_voice = 1;
+    e.wave           = PCM;
+    e.amp_coefs[COEF_CONST] = 5.0f;   /* MIDI drums need to be louder */
+    e.synth_flags = _SYNTH_FLAGS_MIDI_DRUMS | _SYNTH_FLAGS_IGNORE_NOTE_OFFS;
+    e.bus         = track;            /* this track's own mixer bus */
+    amy_add_event(&e);
+    /* Drums must never track the global pitch bend (see drums_restore). */
+    e = amy_default_event();
+    e.synth = synth;
+    e.freq_coefs[COEF_BEND] = 0.0f;
+    amy_add_event(&e);
+}
+
+/** Drum one-shot for a sequencer track, on the track's own bus. */
+void amy_bridge_seq_drum_note_on(uint8_t track, uint8_t drum_note,
+                                uint8_t velocity)
+{
+    if (track >= SEQ_TRK_COUNT) return;
+    seq_drum_ensure(track);
+    amy_event e = amy_default_event();
+    e.synth       = (uint8_t)(SEQ_DRUM_SYNTH_BASE + track);
+    e.midi_note   = drum_note;
+    e.velocity    = (float)velocity / 127.0f;
+    e.sequence[0] = -1;   /* immediate one-shot — plays even when stopped */
+    amy_add_event(&e);
+}
+
 static void seq_track_queue_tone(uint8_t track)
 {
     if (track >= SEQ_TRK_COUNT || s_seq_trk_type[track] != SEQ_TRACK_NOTES)
@@ -1056,6 +1115,34 @@ static void seq_track_queue_tone(uint8_t track)
     if (any) amy_add_event(&e);
 }
 
+/* ══════════ Sequencer track faders (one AMY mixer bus per track) ══════════
+ * AMY has no per-synth volume: an event's volume[] only ever means a bus, so
+ * a single track's fader used to move the whole mix.  Each track's instrument
+ * is loaded onto its own bus (e.bus = track) and WAV voices are routed on
+ * trigger, so a track's gain is that bus's mixer level.  The master fraction
+ * from amy_bridge_set_volume() multiplies in, keeping every bus bounded by
+ * the same calibration. */
+static float s_master_frac = 1.0f;
+
+static float seq_trk_frac(uint8_t track)
+{
+    return (float)s_seq_trk_vol[track] / 127.0f;
+}
+
+/** Write one bus's mixer gain: calibration × master × track fader. */
+static void bus_apply_volume(uint8_t bus, float track_frac)
+{
+    amy_event e = amy_default_event();
+    e.volume[bus] = AMY_BUS_FULL_SCALE * s_master_frac * track_frac;
+    amy_add_event(&e);
+}
+
+static void seq_track_apply_volume(uint8_t track)
+{
+    if (track >= SEQ_TRK_COUNT) return;
+    bus_apply_volume(track, seq_trk_frac(track));
+}
+
 void amy_bridge_seq_track_setup(uint8_t track, uint8_t type, uint16_t patch)
 {
     if (track >= SEQ_TRK_COUNT) return;
@@ -1068,8 +1155,9 @@ void amy_bridge_seq_track_setup(uint8_t track, uint8_t type, uint16_t patch)
         e.synth        = synth;
         e.patch_number = patch;
         e.num_voices   = SEQ_TRK_VOICES;
-        e.volume[0]    = (float)s_seq_trk_vol[track] / 127.0f;
+        e.bus          = track;    /* this track's own mixer bus */
         amy_add_event(&e);
+        seq_track_apply_volume(track);   /* bus gain follows the track fader */
         /* FIFO lands the sticky filter/pan right after the patch deltas. */
         seq_track_queue_tone(track);
         printf("[SEQ_TRK] T%u NOTES patch=%u synth=%u voices=%u\n",
@@ -1084,7 +1172,31 @@ void amy_bridge_seq_track_setup(uint8_t track, uint8_t type, uint16_t patch)
         e.synth      = synth;
         e.num_voices = 0;       /* release voices — osc-budget friendly */
         amy_add_event(&e);
-        printf("[SEQ_TRK] T%u SAMPLER\n", (unsigned)track);
+        if (type == SEQ_TRACK_OFF) {
+            /* Mode exit: hand the bus back at calibration (the track fader
+             * must not colour the other modes), send the shared sampler
+             * voices back to bus 0, which is where those modes expect to
+             * find them, and give the per-track drum voices back. */
+            bus_apply_volume(track, 1.0f);
+            for (uint8_t v = 0; v < SAMPLER_VOICES; v++) {
+                amy_event b = amy_default_event();
+                b.osc = SAMPLER_OSC_BASE + v;
+                b.bus = 0;
+                amy_add_event(&b);
+            }
+            if (track > 0) {
+                amy_event d = amy_default_event();
+                d.synth    = (uint8_t)(SEQ_DRUM_SYNTH_BASE + track);
+                d.velocity = 0.0f;       /* all notes off */
+                amy_add_event(&d);
+                d = amy_default_event();
+                d.synth      = (uint8_t)(SEQ_DRUM_SYNTH_BASE + track);
+                d.num_voices = 0;        /* release the voices */
+                amy_add_event(&d);
+            }
+        }
+        printf("[SEQ_TRK] T%u %s\n", (unsigned)track,
+               type == SEQ_TRACK_OFF ? "OFF" : "SAMPLER");
     }
 }
 
@@ -1126,15 +1238,18 @@ void amy_bridge_seq_track_note(uint8_t track, uint8_t on, uint8_t note,
         int key = (int)note - 60;
         if (key < 0 || key >= SEQ_TRK_KEYS) return;
         const seq_trk_kit_t *k = &s_seq_trk_kit[track][(uint8_t)key];
-        /* A sampler key's level follows its track volume. */
-        uint16_t vel = (uint16_t)velocity * s_seq_trk_vol[track] / 127u;
         if (k->kind == SEQ_KIT_WAV) {
-            if (on) sampler_play_wav(k->bank, k->val, note, (uint8_t)vel,
+            /* The voice renders into this track's bus, so its fader owns the
+             * level — the raw captured velocity is passed through unchanged. */
+            if (on) sampler_play_wav(k->bank, k->val, note, velocity,
                                      track, (uint8_t)key);
             else    sampler_stop_tag(track, (uint8_t)key);
         } else if (k->kind == SEQ_KIT_DRUM) {
-            if (on && vel > 0) amy_bridge_drum_note_on((uint8_t)k->val,
-                                                       (uint8_t)vel);
+            /* Each track has its own GM drum instrument on its own bus, so
+             * the fader owns the level — the captured velocity is passed
+             * through unchanged. */
+            if (on) amy_bridge_seq_drum_note_on(track, (uint8_t)k->val,
+                                               velocity);
         }
         return;
     }
@@ -1160,18 +1275,7 @@ void amy_bridge_seq_track_note(uint8_t track, uint8_t on, uint8_t note,
     amy_add_event(&e);
 }
 
-/** Apply a track's volume to its NOTES synth (gain), or hand it back for
- *  the sampler path where it scales the note velocity instead. */
-static void seq_track_apply_volume(uint8_t track)
-{
-    if (track >= SEQ_TRK_COUNT) return;
-    if (s_seq_trk_type[track] != SEQ_TRACK_NOTES) return;
-    amy_event e = amy_default_event();
-    e.synth     = s_seq_trk_synth[track];
-    e.volume[0] = (float)s_seq_trk_vol[track] / 127.0f;
-    amy_add_event(&e);
-}
-
+/** Track parameter write (USB/UART from Board A). */
 void amy_bridge_seq_track_param(uint8_t track, uint8_t param, uint8_t value)
 {
     if (track >= SEQ_TRK_COUNT) return;
@@ -1590,12 +1694,12 @@ void amy_bridge_set_volume(uint8_t volume)
 {
     /* Diagnostic/service hook (PARAM_VOLUME).  Maps the 0–127 wire value
      * onto the engine's calibrated range (AMY multiplies by 0.1 internally)
-     * so a "max" command lands exactly on AMY_BUS0_FULL_SCALE and can never
-     * push the bus past the chosen headroom. */
-    float vol = (float)volume * (AMY_BUS0_FULL_SCALE / 127.0f);
-    amy_event e = amy_default_event();
-    e.volume[0] = vol;  /* bus 0 volume */
-    amy_add_event(&e);
+     * so a "max" command lands exactly on AMY_BUS_FULL_SCALE and can never
+     * push a bus past the chosen headroom.  All four buses are written, so
+     * the sequencer's per-track faders stay relative to this master. */
+    s_master_frac = (float)volume / 127.0f;
+    for (uint8_t bus = 0; bus < SEQ_TRK_COUNT; bus++)
+        bus_apply_volume(bus, seq_trk_frac(bus));
 }
 
 void amy_bridge_set_sustain(bool on)
