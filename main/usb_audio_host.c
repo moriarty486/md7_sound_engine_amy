@@ -39,7 +39,7 @@ static const char *TAG = "USB_AUDIO";
  * never opened: the AB13X runs capture-only, isolating whether simultaneous
  * playback+capture on this chip is what corrupts the mic stream to noise.
  * Set back to 0 after the experiment. */
-#define USB_AUDIO_MIC_ONLY_TEST 1
+#define USB_AUDIO_MIC_ONLY_TEST 0
 #define USB_AUDIO_UAC_PRIO      (configMAX_PRIORITIES - 1)
 #define USB_AUDIO_MANAGER_PRIO  (configMAX_PRIORITIES - 2)
 #define USB_AUDIO_HOST_PRIO     (configMAX_PRIORITIES - 3)

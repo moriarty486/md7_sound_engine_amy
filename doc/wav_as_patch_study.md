@@ -123,4 +123,4 @@ Notes / caveats:
 - `amy_bridge`: `amy_bridge_slot_patch_arm(slot)` does steps 1–3; note
   routing gains a third mode (`s_patch_sampler_on`) alongside the current
   sampler / melodic synth paths.
-- Keep `USB_AUDIO_MIC_ONLY_TEST` and other unrelated flags untouched.
+- Keep other unrelated flags untouched.
