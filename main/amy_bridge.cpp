@@ -248,6 +248,115 @@ static uint8_t s_sampler_key[SAMPLER_VOICES];
  * four Juno/DX7 tracks fit the 120-osc budget with drums + kit. */
 #define SEQ_TRK_VOICES 3
 static const uint8_t s_seq_trk_synth[SEQ_TRK_COUNT] = { 4, 5, 6, 7 };
+/* Bend guard — every sequencer note -----------------------------------------
+ * amy_global.pitch_bend (parked by another page's CMD_SET_OCTAVE, or the
+ * vibrato timer) is multiplied into every osc whose logfreq_coefs[COEF_BEND]
+ * is non-zero, and reset_osc_params() hands each newly built voice a
+ * coefficient of 1.0.  The tracks have no bend of their own (their pitch
+ * lives in the pattern, applied on Board A), so a parked bend would only
+ * transpose them away from the patch the row shows.
+ *
+ * Only an osc-targeted event can write a voice's coefficient (a synth-level
+ * coef event reaches just the synth's root osc) and voice oscs are allocated
+ * while the note is rendered, so the coefficient is zeroed a few ms after the
+ * note is queued.  The same pass prints the armed one-shot readout used to
+ * verify the guard: voices found, voices still following the bend (must be
+ * 0 once the zeroing deltas have landed) and the bend that is armed. */
+#define SEQ_TRK_GUARD_TICKS 25          /* ~100 ms budget per note */
+static uint8_t s_seq_trk_probe[SEQ_TRK_COUNT];       /* 1 = armed, 2 = measuring */
+static uint8_t s_seq_trk_probe_note[SEQ_TRK_COUNT];
+static uint8_t s_seq_trk_guard[SEQ_TRK_COUNT];       /* ticks left to watch */
+static uint8_t s_seq_trk_guard_note[SEQ_TRK_COUNT];
+static bool    s_seq_trk_guard_said[SEQ_TRK_COUNT];  /* "zeroed N oscs" printed */
+static esp_timer_handle_t s_seq_trk_guard_timer;
+
+static void seq_trk_guard_cb(void *arg)
+{
+    (void)arg;
+    bool pending = false;
+    for (uint8_t track = 0; track < SEQ_TRK_COUNT; track++) {
+        bool measuring = (s_seq_trk_probe[track] == 2);
+        if (!measuring && s_seq_trk_guard[track] == 0) continue;
+
+        float note = (float)(measuring ? s_seq_trk_probe_note[track]
+                                       : s_seq_trk_guard_note[track]);
+        int following = 0, voices = 0, zeroed = 0, shown = 0;
+        for (int i = 0; i < AMY_OSCS; i++) {
+            if (!synth[i] || synth[i]->bus != track) continue;
+            /* Written so idle oscs (midi_note = NaN) are skipped: a NaN
+             * would otherwise pass a "> tolerance" test.  Voices of other
+             * pages share the bus, hence the note match. */
+            if (!(fabsf(synth[i]->midi_note - note) <= 0.01f)) continue;
+            voices++;
+            if (synth[i]->logfreq_coefs[COEF_BEND] != 0.0f) {
+                following++;
+                /* Same vehicle the sampler uses for its own immunity. */
+                amy_event z = amy_default_event();
+                z.osc = (uint16_t)i;
+                z.freq_coefs[COEF_BEND] = 0.0f;
+                amy_add_event(&z);
+                zeroed++;
+            }
+            if (measuring && shown < 2) {
+                printf("[SEQ_TRK] T%u osc%u midi=%.0f bend_coef=%.2f\n",
+                       (unsigned)track, (unsigned)i,
+                       (double)synth[i]->midi_note,
+                       (double)synth[i]->logfreq_coefs[COEF_BEND]);
+                shown++;
+            }
+        }
+
+        /* Only reported for the armed readout: the guard acts on every note,
+         * so logging it unconditionally would flood the console during
+         * playback. */
+        if (zeroed > 0 && measuring && !s_seq_trk_guard_said[track]) {
+            s_seq_trk_guard_said[track] = true;
+            printf("[SEQ_TRK] T%u bend guard: zeroed %d osc(s) of note %u\n",
+                   (unsigned)track, zeroed, (unsigned)note);
+        }
+
+        if (voices > 0 && following == 0) {     /* clean: nothing exposed */
+            if (measuring) {
+                printf("[SEQ_TRK] T%u note=%u synth=%u patch=%d bus=%u "
+                       "voices=%d oscs_on_global_bend=0 global_bend=%+.1f\n",
+                       (unsigned)track, (unsigned)s_seq_trk_probe_note[track],
+                       (unsigned)s_seq_trk_synth[track],
+                       instrument_get_patch_number(s_seq_trk_synth[track]),
+                       (unsigned)track, voices, (double)amy_global.pitch_bend);
+                s_seq_trk_probe[track] = 0;
+            }
+            s_seq_trk_guard[track] = 0;
+            s_seq_trk_guard_said[track] = false;
+            continue;
+        }
+        if (s_seq_trk_guard[track]) s_seq_trk_guard[track]--;
+        if (s_seq_trk_guard[track] == 0 && measuring) s_seq_trk_probe[track] = 0;
+        pending = true;
+    }
+    if (!pending && s_seq_trk_guard_timer) esp_timer_stop(s_seq_trk_guard_timer);
+}
+
+/* Arm the guard (and optionally the readout) for a track's next note. */
+static void seq_trk_guard_arm(uint8_t track, uint8_t note, bool measure)
+{
+    if (track >= SEQ_TRK_COUNT) return;
+    s_seq_trk_guard[track]      = SEQ_TRK_GUARD_TICKS;
+    s_seq_trk_guard_note[track] = note;
+    s_seq_trk_guard_said[track] = false;
+    if (measure) {
+        s_seq_trk_probe[track]      = 2;
+        s_seq_trk_probe_note[track] = note;
+    }
+    if (s_seq_trk_guard_timer == NULL) {
+        esp_timer_create_args_t args = { 0 };
+        args.callback = seq_trk_guard_cb;
+        args.name = "trkguard";
+        esp_timer_create(&args, &s_seq_trk_guard_timer);
+    }
+    esp_timer_stop(s_seq_trk_guard_timer);
+    esp_timer_start_periodic(s_seq_trk_guard_timer, 4 * 1000);
+}
+
 
 typedef struct {
     uint8_t  kind;   /* SEQ_KIT_*                                */
@@ -1119,6 +1228,12 @@ static void seq_track_queue_tone(uint8_t track)
         e.pan_coefs[COEF_CONST] = (float)s_seq_trk_pan[track] / 127.0f;
         any = true;
     }
+    /* A track never follows the GLOBAL pitch bend — see the bend guard
+     * above, which zeroes the coefficient on the freshly built voices.
+     * This covers the synth's own root osc, the only osc a synth-level
+     * coef event can reach. */
+    e.freq_coefs[COEF_BEND] = 0.0f;
+    any = true;
     if (any) amy_add_event(&e);
 }
 
@@ -1191,6 +1306,7 @@ void amy_bridge_seq_track_setup(uint8_t track, uint8_t type, uint16_t patch)
     uint8_t synth = s_seq_trk_synth[track];
     s_seq_trk_type[track]  = type;
     s_seq_trk_owned[track] = (type != SEQ_TRACK_OFF);   /* take the bus share */
+    s_seq_trk_probe[track] = 1;                         /* re-arm the readout */
 
     if (type == SEQ_TRACK_NOTES) {
         if (patch >= NUM_PATCHES) patch = 0;
@@ -1297,6 +1413,8 @@ void amy_bridge_seq_track_note(uint8_t track, uint8_t on, uint8_t note,
         return;
     }
     if (s_seq_trk_type[track] != SEQ_TRACK_NOTES) return;
+
+    seq_trk_guard_arm(track, note, on && s_seq_trk_probe[track] == 1);
 
     amy_event e = amy_default_event();
     e.synth     = s_seq_trk_synth[track];
@@ -1780,8 +1898,10 @@ void amy_bridge_set_octave(int8_t octave)
     s_vib_base_semi = s_vib_oct_semi + s_vib_man_semi;
     amy_event e = amy_default_event();
     e.synth      = s_active_synth;
-    e.pitch_bend = bend;  /* in semitones */
+    e.pitch_bend = bend;  /* in semitones — sets the GLOBAL bend */
     amy_add_event(&e);
+    printf("[AMY_BRIDGE] global pitch bend → %+.0f st (%d oct)\n",
+           (double)bend, (int)octave);
 }
 
 void amy_bridge_pitch_bend(uint8_t lo, uint8_t hi)
