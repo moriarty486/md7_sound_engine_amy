@@ -853,12 +853,19 @@ static void sampler_stop_all(void)
     }
 }
 
+/** Hand every bus a sequencer track holds back at calibration.  Called where
+ *  another page (or its engine) takes the mixer over: the tracks' faders —
+ *  a muted track sits at zero — must not linger on bus 0, which is the bus
+ *  every other page plays its instrument through. */
+static void seq_track_buses_release(void);
+
 void amy_bridge_set_sampler_mode(bool on, uint8_t bank, bool keytrack)
 {
     /* The two sample engines are mutually exclusive — a running patch
      * sampler steps aside for either the kit's streamed sampler or an
      * explicit off (freeplay returning to a factory patch). */
     amy_bridge_sample_patch_off();
+    if (on) seq_track_buses_release();   /* another page drives the mixer now */
     if (!on) {
         if (s_sampler_on) {
             sampler_stop_all();
@@ -1124,9 +1131,24 @@ static void seq_track_queue_tone(uint8_t track)
  * the same calibration. */
 static float s_master_frac = 1.0f;
 
+/* AMY_BUS_FULL_SCALE is the calibration for ONE bus — the level the other
+ * pages run their single bus 0 at.  The sequencer drives four buses at once
+ * (one per track), so handing each of them that same number made four tracks
+ * sum to 4x the calibrated point: 12 dB over every other page, with the soft
+ * limiter riding the whole time.  Each track instead takes an equal share of
+ * that one bus' headroom, so all four at full fader add up to exactly what
+ * another page gets from its single bus — and the mode volume, one knob,
+ * scales the whole ensemble.  The share applies only while a sequencer track
+ * owns the bus: leaving the page hands bus 0 back at calibration. */
+#define SEQ_TRK_BUS_SHARE (1.0f / (float)SEQ_TRK_COUNT)
+
+static bool s_seq_trk_owned[SEQ_TRK_COUNT];   /* bus is driven by a track */
+
 static float seq_trk_frac(uint8_t track)
 {
-    return (float)s_seq_trk_vol[track] / 127.0f;
+    float frac = (float)s_seq_trk_vol[track] / 127.0f;
+    if (s_seq_trk_owned[track]) frac *= SEQ_TRK_BUS_SHARE;
+    return frac;
 }
 
 /** Write one bus's mixer gain: calibration × master × track fader. */
@@ -1143,11 +1165,32 @@ static void seq_track_apply_volume(uint8_t track)
     bus_apply_volume(track, seq_trk_frac(track));
 }
 
+/** The gain actually written to a track's bus (AMY scales it by 0.1). */
+static float seq_track_bus_gain(uint8_t track)
+{
+    return AMY_BUS_FULL_SCALE * s_master_frac * seq_trk_frac(track);
+}
+
+static void seq_track_buses_release(void)
+{
+    bool any = false;
+    for (uint8_t bus = 0; bus < SEQ_TRK_COUNT; bus++) {
+        if (!s_seq_trk_owned[bus]) continue;
+        s_seq_trk_owned[bus] = false;
+        bus_apply_volume(bus, 1.0f);
+        any = true;
+    }
+    if (any)
+        printf("[SEQ_TRK] buses released → calibration %.2f each\n",
+               (double)(AMY_BUS_FULL_SCALE * s_master_frac));
+}
+
 void amy_bridge_seq_track_setup(uint8_t track, uint8_t type, uint16_t patch)
 {
     if (track >= SEQ_TRK_COUNT) return;
     uint8_t synth = s_seq_trk_synth[track];
-    s_seq_trk_type[track] = type;
+    s_seq_trk_type[track]  = type;
+    s_seq_trk_owned[track] = (type != SEQ_TRACK_OFF);   /* take the bus share */
 
     if (type == SEQ_TRACK_NOTES) {
         if (patch >= NUM_PATCHES) patch = 0;
@@ -1160,9 +1203,9 @@ void amy_bridge_seq_track_setup(uint8_t track, uint8_t type, uint16_t patch)
         seq_track_apply_volume(track);   /* bus gain follows the track fader */
         /* FIFO lands the sticky filter/pan right after the patch deltas. */
         seq_track_queue_tone(track);
-        printf("[SEQ_TRK] T%u NOTES patch=%u synth=%u voices=%u\n",
+        printf("[SEQ_TRK] T%u NOTES patch=%u synth=%u voices=%u bus=%.2f\n",
                (unsigned)track, (unsigned)patch, (unsigned)synth,
-               (unsigned)SEQ_TRK_VOICES);
+               (unsigned)SEQ_TRK_VOICES, (double)seq_track_bus_gain(track));
     } else {
         amy_event e = amy_default_event();
         e.synth    = synth;
@@ -1284,7 +1327,9 @@ void amy_bridge_seq_track_param(uint8_t track, uint8_t param, uint8_t value)
     if (param == SEQ_TRK_PARAM_VOL) {
         s_seq_trk_vol[track] = value;
         seq_track_apply_volume(track);
-        printf("[SEQ_TRK] T%u volume = %u\n", (unsigned)track, (unsigned)value);
+        printf("[SEQ_TRK] T%u volume = %u (bus gain %.2f)\n",
+               (unsigned)track, (unsigned)value,
+               (double)seq_track_bus_gain(track));
         return;
     }
     if (s_seq_trk_type[track] != SEQ_TRACK_NOTES) {
@@ -1585,7 +1630,18 @@ void amy_bridge_note_off(uint8_t note)
     amy_add_event(&e);
 }
 
+static void sound_fx_apply(uint16_t fx_id);
+
+/** Load a factory patch onto the melodic synth (Free Play, SFX browser,
+ *  Settings previews).  Another page's instrument, so the sequencer's bus
+ *  faders step aside first. */
 void amy_bridge_set_sound_fx(uint16_t fx_id)
+{
+    seq_track_buses_release();
+    sound_fx_apply(fx_id);
+}
+
+static void sound_fx_apply(uint16_t fx_id)
 {
     if (fx_id >= NUM_PATCHES) fx_id = 0;
     s_last_fx = fx_id;   /* remembered so ALL_NOTES_OFF can re-apply it */
@@ -1685,7 +1741,7 @@ void amy_bridge_all_notes_off(void)
             amy_add_event(&r);
         }
         if (s_last_fx <= 257) {
-            amy_bridge_set_sound_fx(s_last_fx);
+            sound_fx_apply(s_last_fx);   /* replay, not a page takeover */
         }
     }
 }
@@ -1698,8 +1754,14 @@ void amy_bridge_set_volume(uint8_t volume)
      * push a bus past the chosen headroom.  All four buses are written, so
      * the sequencer's per-track faders stay relative to this master. */
     s_master_frac = (float)volume / 127.0f;
-    for (uint8_t bus = 0; bus < SEQ_TRK_COUNT; bus++)
-        bus_apply_volume(bus, seq_trk_frac(bus));
+    for (uint8_t bus = 0; bus < SEQ_TRK_COUNT; bus++) {
+        /* A bus a sequencer track drives keeps that track's fader (and the
+         * ensemble share).  A bus the sequencer has handed back — or never
+         * took — runs at calibration: a leftover track fader (a muted track
+         * sits at zero) must never colour the other pages, which put their
+         * single instrument on bus 0. */
+        bus_apply_volume(bus, s_seq_trk_owned[bus] ? seq_trk_frac(bus) : 1.0f);
+    }
 }
 
 void amy_bridge_set_sustain(bool on)
