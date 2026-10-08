@@ -34,6 +34,11 @@ void es8388_set_hp_vol(uint8_t pct);
 /** Select and apply the cached speaker or headphone volume path. */
 void es8388_set_headphone_active(bool active);
 
+/** Last volumes pushed by Board A (0–100) — saved/restored by the factory
+ *  speaker test so the tone plays at a known level. */
+uint8_t es8388_get_speaker_vol(void);
+uint8_t es8388_get_hp_vol(void);
+
 /** Unmute the DAC after I2S/MCLK are stable and silence is preloaded. */
 void es8388_start_playback(void);
 

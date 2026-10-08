@@ -30,6 +30,24 @@ void amy_bridge_update(void);
  *  Read + reset by the UART slave to feed Board A's real VU meter. */
 uint16_t amy_bridge_fetch_output_peak(void);
 
+/** Independent peak accumulator for the factory speaker test: survives
+ *  concurrent consumers of amy_bridge_fetch_output_peak(). */
+void amy_bridge_diag_peak_reset(void);
+uint16_t amy_bridge_diag_peak_fetch(void);
+
+/** Current diag peak without resetting it (tone-test diagnostics). */
+uint16_t amy_bridge_diag_peak_peek(void);
+
+/** Factory self-test: schedule a steady sine `freq_hz`(40..12000) tone for
+ *  `duration_ms`, output on the local I2S path even while USB audio is
+ *  streaming.  Non-blocking — the caller waits out the duration and then
+ *  clears the override. */
+void amy_bridge_diag_tone(uint16_t freq_hz, uint16_t duration_ms);
+
+/** While true, render to the local I2S DAC instead of USB audio.  Used by
+ *  the factory speaker test so the tone always reaches the on-board amp. */
+void amy_bridge_diag_set_local_output(bool on);
+
 /** Snapshot `points` (≤ 128) trigger-aligned samples of the left output
  *  channel as signed 8-bit values for Board A's waveform scope. */
 void amy_bridge_capture_waveform(uint8_t *out, int points);

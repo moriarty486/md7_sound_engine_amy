@@ -69,6 +69,15 @@
 #define CMD_SEQ_TRK_KIT         0x81 /* Board A→C: + track(1) + 13×{kind(1),val_lo(1),val_hi(1),bank(1)} */
 #define CMD_SEQ_TRK_NOTE        0x82 /* Board A→C: + track(1) + on(1) + note(1) + vel(1) */
 #define CMD_SEQ_TRK_PARAM       0x83 /* Board A→C: + track(1) + param(1) + value(1) */
+#define CMD_DIAG_CODEC          0x84 /* Board A→C: no payload — factory codec check →
+                                      * Board C→A: + ok(1) + 4×{reg(1),val(1)} */
+#define CMD_DIAG_TONE           0x85 /* Board A→C: + freq_lo(1)+freq_hi(1)+dur_10ms(1)
+                                      * — factory speaker test tone →
+                                      * Board C→A: + ok(1)+peak_hi(1)+peak_lo(1)+usb(1) */
+#define CMD_DIAG_SD             0x86 /* Board A→C: + size_kb(1, 0 = default) — factory
+                                      * SD read/write speed test → Board C→A:
+                                      * + mounted(1)+ok(1)+wr_kbps(2)+rd_kbps(2)
+                                      * + size_kb(2)+verified(1)+free_mb(2) */
 #define CMD_SEQ_NOTE            0x7B /* Board A→C: +step(1)+pattern_len(1)+note(1)+vel(1)
                                       * +dur_steps(1)+target(1)+tag(1)+tag_off(1) — schedule a
                                       * sequencer-page note (target: 0=GM drums, 1=current melodic,

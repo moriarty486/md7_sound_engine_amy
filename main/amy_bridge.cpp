@@ -480,6 +480,9 @@ static void dj_reset_deck(uint8_t deck)
 static i2s_chan_handle_t s_tx_handle = NULL;
 static bool s_usb_output_active = false;
 
+/* Factory speaker test: render to the local DAC even while USB streams. */
+static bool s_diag_force_local = false;
+
 #define LOCAL_I2S_DMA_DESC_NUM 6
 
 /* Engine output calibration: AMY scales each bus by 0.1 × volume[bus], so
@@ -645,11 +648,75 @@ void amy_bridge_init(void)
 /* ── VU meter: peak of the rendered audio, read + reset by the UART task ── */
 static volatile uint32_t s_out_peak;
 
+/* Independent peak accumulator for the factory speaker test — the VU stream
+ * (or anything else) may consume s_out_peak while a tone is playing. */
+static volatile uint32_t s_out_peak_diag;
+
+/* Factory tone synth: kept away from the app's channels (0/1/2/3/10) so the
+ * test never depends on the loaded patch. */
+#define AMY_DIAG_TONE_SYNTH 30
+
 uint16_t amy_bridge_fetch_output_peak(void)
 {
     uint32_t p = s_out_peak;
     s_out_peak = 0;
     return (p > 32767u) ? 32767u : (uint16_t)p;
+}
+
+void amy_bridge_diag_peak_reset(void)
+{
+    s_out_peak_diag = 0;
+}
+
+uint16_t amy_bridge_diag_peak_fetch(void)
+{
+    uint32_t p = s_out_peak_diag;
+    s_out_peak_diag = 0;
+    return (p > 32767u) ? 32767u : (uint16_t)p;
+}
+
+uint16_t amy_bridge_diag_peak_peek(void)
+{
+    uint32_t p = s_out_peak_diag;
+    return (p > 32767u) ? 32767u : (uint16_t)p;
+}
+
+void amy_bridge_diag_tone(uint16_t freq_hz, uint16_t duration_ms)
+{
+    if (freq_hz < 40) freq_hz = 40;
+    if (freq_hz > 12000) freq_hz = 12000;
+    if (duration_ms < 50) duration_ms = 50;
+
+    /* Dedicated 1-voice sine synth (30 is unused by the app: channels
+     * 0/1/2/3/10 own synths 0-3 and 10).  Configured on every call so the
+     * tone can never inherit a silent state from the loaded patch — a PCM
+     * patch loaded onto synth 0 renders nothing for raw note events. */
+    amy_event c = amy_default_event();
+    c.synth = AMY_DIAG_TONE_SYNTH;
+    c.num_voices = 1;
+    c.oscs_per_voice = 1;
+    c.wave = SINE;
+    amy_add_event(&c);
+
+    /* Beeper-style note; convert Hz to a MIDI note for the voice manager. */
+    float midi_note = 69.0f + 12.0f * log2f((float)freq_hz / 440.0f);
+    uint32_t now = amy_sysclock();
+
+    amy_event e = amy_default_event();
+    e.synth = AMY_DIAG_TONE_SYNTH;
+    e.time = now;
+    e.midi_note = midi_note;
+    e.velocity = 0.6f;
+    amy_add_event(&e);
+
+    e.time = now + duration_ms;
+    e.velocity = 0.0f;
+    amy_add_event(&e);
+}
+
+void amy_bridge_diag_set_local_output(bool on)
+{
+    s_diag_force_local = on;
 }
 
 /* ── Waveform capture: rolling ~42 ms of the left output channel ── */
@@ -841,12 +908,15 @@ void amy_bridge_update(void)
     /* Track the loudest sample of this block for Board A's VU meter */
     {
         uint32_t peak = s_out_peak;
+        uint32_t peak_diag = s_out_peak_diag;
         for (int i = 0; i < AMY_BLOCK_SIZE * 2; i++) {
             int32_t smp = buf[i];
             if (smp < 0) smp = -smp;
             if ((uint32_t)smp > peak) peak = (uint32_t)smp;
+            if ((uint32_t)smp > peak_diag) peak_diag = (uint32_t)smp;
         }
         s_out_peak = peak;
+        s_out_peak_diag = peak_diag;
     }
 
     /* Append the left channel to the waveform ring buffer */
@@ -859,7 +929,7 @@ void amy_bridge_update(void)
         s_wave_pos = pos;
     }
 
-    if (usb_audio_host_is_streaming()) {
+    if (!s_diag_force_local && usb_audio_host_is_streaming()) {
         set_usb_output_active(true);
         if (usb_audio_host_write(buf,
                                  AMY_BLOCK_SIZE * 2 * sizeof(int16_t))) {

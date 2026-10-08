@@ -117,6 +117,16 @@ void es8388_set_headphone_active(bool active)
     xSemaphoreGive(mutex);
 }
 
+uint8_t es8388_get_speaker_vol(void)
+{
+    return s_speaker_pct;
+}
+
+uint8_t es8388_get_hp_vol(void)
+{
+    return s_headphone_pct;
+}
+
 void es8388_start_playback(void)
 {
     SemaphoreHandle_t mutex = codec_mutex();

@@ -59,6 +59,15 @@
 #define CMD_SEQ_TRK_KIT         0x81
 #define CMD_SEQ_TRK_NOTE        0x82
 #define CMD_SEQ_TRK_PARAM       0x83
+#define CMD_DIAG_CODEC          0x84  /* Board A→C: no payload — factory codec check →
+                                       * Board C→A: + ok(1) + 4×{reg(1),val(1)} */
+#define CMD_DIAG_TONE           0x85  /* Board A→C: + freq_lo(1)+freq_hi(1)+dur_10ms(1)
+                                       * — factory speaker test tone →
+                                       * Board C→A: + ok(1)+peak_hi(1)+peak_lo(1)+usb(1) */
+#define CMD_DIAG_SD             0x86  /* Board A→C: + size_kb(1, 0 = default) — factory
+                                       * SD read/write speed test → Board C→A:
+                                       * + mounted(1)+ok(1)+wr_kbps(2)+rd_kbps(2)
+                                       * + size_kb(2)+verified(1)+free_mb(2) */
 
 /* ── Sequencer track channel enums ─────────────── */
 #define SEQ_TRK_COUNT     4

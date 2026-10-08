@@ -44,6 +44,7 @@
 
 /* SD card bridge — file listing and sample loading */
 #include "../sd_card_bridge.h"
+#include "esp_vfs_fat.h"   /* esp_vfs_fat_info — factory SD speed test */
 
 /* AMY engine API (trim setters, preset info) */
 #include "../amy/amy.h"
@@ -276,6 +277,308 @@ static uint16_t s_prev_key_mask = 0;
 static const uint8_t s_key_note_map[12] = {
     60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71
 };
+
+/* ── Factory diagnostics (CMD_DIAG_CODEC / CMD_DIAG_TONE) ─── */
+
+#define DIAG_CODEC_REG_COUNT  4
+
+typedef struct {
+    uint16_t freq_hz;
+    uint16_t duration_ms;
+} diag_tone_req_t;
+
+static volatile bool s_diag_tone_running = false;
+static diag_tone_req_t s_diag_tone_req;
+
+/* Tone task: schedules the beep on the local DAC, waits it out, then
+ * reports the rendered peak back to Board A.  Runs off the RX task so a
+ * 1–2 s test never stalls UART command processing. */
+/* LDAC/RDAC digital volume (DACCONTROL4/5) — 0xC0 is the mute code the
+ * volume helper uses. */
+#define DIAG_TONE_LDAC_REG  0x1A
+#define DIAG_TONE_RDAC_REG  0x1B
+#define DIAG_TONE_MUTE      0xC0
+#define DIAG_TONE_MIN_PEAK  200
+
+/* Play one tone burst and return the rendered |sample| peak. */
+static uint16_t diag_tone_play(const diag_tone_req_t *req)
+{
+    amy_bridge_diag_peak_reset();
+    amy_bridge_diag_tone(req->freq_hz, req->duration_ms);
+
+    /* Sample the render peak while the tone plays (an all-zero trace means
+     * the note never started in AMY). */
+    uint32_t waited = 0;
+    for (int i = 0; i < 8 && (waited + 200) <= req->duration_ms; i++) {
+        vTaskDelay(pdMS_TO_TICKS(200));
+        waited += 200;
+        ESP_LOGD(TAG, "DIAG tone t=%ums peak_so_far=%u", (unsigned)waited,
+                 (unsigned)amy_bridge_diag_peak_peek());
+    }
+    if (req->duration_ms + 200 > waited) {
+        vTaskDelay(pdMS_TO_TICKS(req->duration_ms + 200 - waited));
+    }
+    return amy_bridge_diag_peak_fetch();
+}
+
+/* Warn when a channel that must stay muted came back during the tone. */
+static void diag_tone_check_muted(uint8_t reg)
+{
+    uint8_t value = 0;
+    if (es8388_read_register(reg, &value) == ESP_OK &&
+        value != DIAG_TONE_MUTE) {
+        ESP_LOGW(TAG, "DIAG tone: DAC 0x%02X unmuted mid-tone (0x%02X)",
+                 reg, value);
+    }
+}
+
+/* Mute one DAC channel so the operator hears the other side on its own.
+ * Returns the saved value (0xFF when it could not be read). */
+static uint8_t diag_tone_mute_dac(uint8_t reg)
+{
+    uint8_t saved = 0;
+    if (es8388_read_register(reg, &saved) != ESP_OK) saved = 0xFF;
+    if (es8388_write_register(reg, DIAG_TONE_MUTE) != ESP_OK) return 0xFF;
+    uint8_t verify = 0;   /* prove the mute is live while the tone plays */
+    if (es8388_read_register(reg, &verify) == ESP_OK &&
+        verify != DIAG_TONE_MUTE) {
+        ESP_LOGW(TAG, "DIAG tone: DAC 0x%02X mute did not stick (0x%02X)",
+                 reg, verify);
+    }
+    return saved;
+}
+
+static void diag_tone_unmute_dac(uint8_t reg, uint8_t saved)
+{
+    if (saved != 0xFF) es8388_write_register(reg, saved);
+}
+
+static void diag_tone_task(void *arg)
+{
+    (void)arg;
+    diag_tone_req_t req = s_diag_tone_req;
+
+    amy_bridge_diag_set_local_output(true);  /* speaker path, not USB */
+
+    /* Play at a known level — a user-muted volume must not fail the test. */
+    uint8_t spk_save = es8388_get_speaker_vol();
+    uint8_t hp_save  = es8388_get_hp_vol();
+    es8388_set_speaker_vol(80);
+    es8388_set_hp_vol(80);
+
+    /* Two attempts as a safety net for transient engine states (e.g. an AMY
+     * block boundary swallowing the note-on).  Each attempt plays the tone on
+     * the LEFT channel alone (right DAC muted) and then on the RIGHT channel
+     * alone (left DAC muted), so the operator hears the two sides
+     * individually. */
+    uint16_t peak_l = 0, peak_r = 0;
+    uint8_t attempts = 0;
+    while (attempts < 2 && (peak_l <= DIAG_TONE_MIN_PEAK ||
+                            peak_r <= DIAG_TONE_MIN_PEAK)) {
+        attempts++;
+
+        const uint8_t r_saved = diag_tone_mute_dac(DIAG_TONE_RDAC_REG);
+        peak_l = diag_tone_play(&req);
+        diag_tone_check_muted(DIAG_TONE_RDAC_REG);
+        diag_tone_unmute_dac(DIAG_TONE_RDAC_REG, r_saved);
+        ESP_LOGI(TAG, "DIAG tone LEFT  attempt %u → peak %u (R DAC muted)",
+                 (unsigned)attempts, (unsigned)peak_l);
+
+        const uint8_t l_saved = diag_tone_mute_dac(DIAG_TONE_LDAC_REG);
+        peak_r = diag_tone_play(&req);
+        diag_tone_check_muted(DIAG_TONE_LDAC_REG);
+        diag_tone_unmute_dac(DIAG_TONE_LDAC_REG, l_saved);
+        ESP_LOGI(TAG, "DIAG tone RIGHT attempt %u → peak %u (L DAC muted)",
+                 (unsigned)attempts, (unsigned)peak_r);
+
+        if ((peak_l > DIAG_TONE_MIN_PEAK && peak_r > DIAG_TONE_MIN_PEAK) ||
+            attempts >= 2) {
+            break;
+        }
+        ESP_LOGW(TAG, "DIAG tone silent — retrying once");
+        vTaskDelay(pdMS_TO_TICKS(150));
+    }
+
+    es8388_set_speaker_vol(spk_save);
+    es8388_set_hp_vol(hp_save);
+    amy_bridge_diag_set_local_output(false);
+
+    const uint16_t peak = (peak_l > peak_r) ? peak_l : peak_r;
+    uint8_t data[9] = {
+        (uint8_t)((peak_l > DIAG_TONE_MIN_PEAK && peak_r > DIAG_TONE_MIN_PEAK)
+                  ? 1 : 0),
+        (uint8_t)(peak >> 8),
+        (uint8_t)(peak & 0xFF),
+        (uint8_t)(usb_audio_host_is_streaming() ? 1 : 0),
+        attempts,
+        (uint8_t)(peak_l >> 8), (uint8_t)(peak_l & 0xFF),
+        (uint8_t)(peak_r >> 8), (uint8_t)(peak_r & 0xFF)
+    };
+    ESP_LOGI(TAG, "DIAG tone %u Hz %u ms → L %u R %u (%u attempt%s)",
+             (unsigned)req.freq_hz, (unsigned)req.duration_ms,
+             (unsigned)peak_l, (unsigned)peak_r,
+             (unsigned)attempts, attempts == 1 ? "" : "s");
+    uart_slave_send_framed_response(CMD_DIAG_TONE, data, sizeof(data));
+    s_diag_tone_running = false;
+    vTaskDelete(NULL);
+}
+
+/* ── Factory SD speed test (CMD_DIAG_SD) ─────────────────────────────
+ * Writes a pattern file in 16 KB chunks, reads it back verifying the
+ * content, reports both throughputs and removes the file again. */
+
+#define DIAG_SD_PATH        "/sdcard/diag_sd.tmp"
+#define DIAG_SD_CHUNK       16384
+#define DIAG_SD_DEFAULT_KB  256
+
+static volatile bool s_diag_sd_running = false;
+static uint16_t s_diag_sd_req_kb = DIAG_SD_DEFAULT_KB;
+
+static uint8_t diag_sd_pattern(size_t i)
+{
+    return (uint8_t)(i * 31u + (i >> 8) + 0x5Au);
+}
+
+/* One pattern-file write pass; returns false on any I/O error.  The chunk
+ * content is keyed by absolute offset so the later read-back can verify it.
+ * *out_us is set only on success. */
+static bool diag_sd_write_pass(uint8_t *buf, uint32_t total_bytes,
+                               uint32_t *out_us)
+{
+    FILE *f = fopen(DIAG_SD_PATH, "wb");
+    if (!f) return false;
+    const int64_t t0 = esp_timer_get_time();
+    uint32_t written = 0;
+    bool failed = false;
+    while (written < total_bytes) {
+        for (size_t i = 0; i < DIAG_SD_CHUNK; i++) {
+            buf[i] = diag_sd_pattern(written + i);
+        }
+        size_t n = fwrite(buf, 1, DIAG_SD_CHUNK, f);
+        if (n != DIAG_SD_CHUNK) { failed = true; break; }
+        written += DIAG_SD_CHUNK;
+    }
+    if (fclose(f) != 0) failed = true;      /* flushes to the card */
+    if (failed) return false;
+    if (out_us) *out_us = (uint32_t)(esp_timer_get_time() - t0);
+    return true;
+}
+
+static void diag_sd_task(void *arg)
+{
+    (void)arg;
+
+    /* A card can be inserted after boot — retry the mount on demand. */
+    if (!sd_card_is_mounted()) {
+        ESP_LOGI(TAG, "DIAG sd: retrying mount");
+        sd_card_init();
+    }
+    uint8_t mounted = sd_card_is_mounted() ? 1 : 0;
+    uint8_t ok = 0;
+    uint8_t verified = 0;
+    uint16_t wr_kbps = 0, rd_kbps = 0;
+    uint32_t size_kb = s_diag_sd_req_kb;
+    uint32_t free_mb = 0;
+
+    uint64_t total = 0, free_bytes = 0;
+    if (mounted && esp_vfs_fat_info("/sdcard", &total, &free_bytes) == ESP_OK) {
+        free_mb = (uint32_t)(free_bytes / (1024 * 1024));
+    }
+
+    uint8_t *buf = (uint8_t *)malloc(DIAG_SD_CHUNK);
+    if (!mounted) {
+        ESP_LOGE(TAG, "DIAG sd: no card mounted");
+    } else if (!buf) {
+        ESP_LOGE(TAG, "DIAG sd: buffer allocation failed");
+    } else {
+        const uint32_t total_bytes = size_kb * 1024u;
+
+        /* ── write ──
+         * The first write after a mount / file delete pays one-off FAT
+         * allocation costs on a nearly-full card (measured ~146 KB/s cold
+         * vs ~300 KB/s warm), so up to three measured passes run and the
+         * best one is reported; an obviously healthy card stops after the
+         * first pass.  The last pass keeps the file for the read-back. */
+        uint32_t best_kbps = 0;
+        int passes = 0;
+        for (int attempt = 0; attempt < 3 && best_kbps < 400; attempt++) {
+            if (attempt > 0) remove(DIAG_SD_PATH);
+            uint32_t us = 0;
+            if (!diag_sd_write_pass(buf, total_bytes, &us) || us == 0) break;
+            const uint32_t kbps = (uint32_t)((uint64_t)total_bytes *
+                                             1000000u / us / 1024u);
+            if (kbps > best_kbps) best_kbps = kbps;
+            passes++;
+        }
+        if (passes > 0) {
+            wr_kbps = (best_kbps > 0xFFFFu) ? 0xFFFFu : (uint16_t)best_kbps;
+            ok |= 0x01;
+            ESP_LOGI(TAG, "DIAG sd write: %u KB best %u KB/s (%d pass%s)",
+                     (unsigned)size_kb, (unsigned)wr_kbps, passes,
+                     passes == 1 ? "" : "es");
+        } else {
+            ESP_LOGE(TAG, "DIAG sd: cannot create %s", DIAG_SD_PATH);
+        }
+
+        /* ── read back + verify ── */
+        FILE *f = fopen(DIAG_SD_PATH, "rb");
+        if (f) {
+            const int64_t t0 = esp_timer_get_time();
+            uint32_t read_bytes = 0;
+            bool mismatch = false;
+            for (;;) {
+                size_t n = fread(buf, 1, DIAG_SD_CHUNK, f);
+                if (n == 0) break;
+                if (!mismatch) {
+                    for (size_t i = 0; i < n; i++) {
+                        if (buf[i] != diag_sd_pattern(read_bytes + i)) {
+                            mismatch = true;
+                            break;
+                        }
+                    }
+                }
+                read_bytes += n;
+                if (read_bytes >= total_bytes) break;
+            }
+            fclose(f);
+            const uint32_t us = (uint32_t)(esp_timer_get_time() - t0);
+            if (us > 0 && read_bytes > 0) {
+                uint32_t kbps = (uint32_t)((uint64_t)read_bytes * 1000000u /
+                                           us / 1024u);
+                rd_kbps = (kbps > 0xFFFFu) ? 0xFFFFu : (uint16_t)kbps;
+                ok |= 0x02;
+            }
+            verified = (!mismatch && read_bytes == total_bytes) ? 1 : 0;
+            ESP_LOGI(TAG, "DIAG sd read: %u KB in %u ms → %u KB/s verified=%u",
+                     (unsigned)(read_bytes / 1024), (unsigned)(us / 1000),
+                     (unsigned)rd_kbps, (unsigned)verified);
+        } else {
+            ESP_LOGE(TAG, "DIAG sd: cannot reopen %s", DIAG_SD_PATH);
+        }
+
+        if (remove(DIAG_SD_PATH) != 0) {
+            ESP_LOGW(TAG, "DIAG sd: could not delete %s", DIAG_SD_PATH);
+        }
+        free(buf);
+    }
+
+    uint16_t free_mb16 = (free_mb > 0xFFFFu) ? 0xFFFFu : (uint16_t)free_mb;
+    uint8_t data[11] = {
+        mounted,
+        ok,
+        (uint8_t)(wr_kbps >> 8), (uint8_t)(wr_kbps & 0xFF),
+        (uint8_t)(rd_kbps >> 8), (uint8_t)(rd_kbps & 0xFF),
+        (uint8_t)(size_kb >> 8), (uint8_t)(size_kb & 0xFF),
+        verified,
+        (uint8_t)(free_mb16 >> 8), (uint8_t)(free_mb16 & 0xFF)
+    };
+    ESP_LOGI(TAG, "DIAG sd mounted=%u ok=0x%X wr=%u KB/s rd=%u KB/s "
+                  "size=%u KB verified=%u free=%u MB",
+             mounted, ok, wr_kbps, rd_kbps, size_kb, verified, free_mb);
+    uart_slave_send_framed_response(CMD_DIAG_SD, data, sizeof(data));
+    s_diag_sd_running = false;
+    vTaskDelete(NULL);
+}
 
 /* ── Command dispatch ─────────────────────────────────────── */
 
@@ -1115,6 +1418,67 @@ static void handle_command(const uint8_t *buf, int len)
         /* Echo back payload with ACK command */
         if (len >= 3) {
             uart_slave_send_framed_response(CMD_UART_TEST_ACK, &buf[1], (uint8_t)(len - 1));
+        }
+        break;
+
+    case CMD_DIAG_CODEC: {
+        /* Factory codec check: read back a fixed register set so Board A can
+         * verify the ES8388 is present and still configured. */
+        static const uint8_t s_diag_regs[DIAG_CODEC_REG_COUNT] = {
+            0x00,  /* CONTROL1     — 0x35 after init              */
+            0x01,  /* CONTROL2     — 0x40 after init              */
+            0x04,  /* DACPOWER     — 0x3C with outputs enabled    */
+            0x2E,  /* DACCONTROL24 — LOUT1 output volume          */
+        };
+        uint8_t data[1 + 2 * DIAG_CODEC_REG_COUNT] = { 1 };
+        for (uint8_t i = 0; i < DIAG_CODEC_REG_COUNT; i++) {
+            uint8_t val = 0;
+            if (es8388_read_register(s_diag_regs[i], &val) != ESP_OK) {
+                data[0] = 0;
+            }
+            data[1 + 2 * i] = s_diag_regs[i];
+            data[2 + 2 * i] = val;
+        }
+        ESP_LOGI(TAG, "DIAG codec ok=%u %02X=%02X %02X=%02X %02X=%02X %02X=%02X",
+                 data[0], data[1], data[2], data[3], data[4],
+                 data[5], data[6], data[7], data[8]);
+        uart_slave_send_framed_response(CMD_DIAG_CODEC, data, sizeof(data));
+        break;
+    }
+
+    case CMD_DIAG_TONE:
+        /* Factory speaker test: [freq_lo, freq_hi, dur_10ms] */
+        if (len >= 4) {
+            if (!s_diag_tone_running) {
+                s_diag_tone_req.freq_hz =
+                    (uint16_t)(buf[1] | ((uint16_t)buf[2] << 8));
+                s_diag_tone_req.duration_ms = (uint16_t)buf[3] * 10;
+                s_diag_tone_running = true;
+                if (xTaskCreate(diag_tone_task, "diag_tone", 4096, NULL, 3,
+                                NULL) != pdPASS) {
+                    s_diag_tone_running = false;
+                    ESP_LOGE(TAG, "DIAG tone task creation failed");
+                }
+            } else {
+                ESP_LOGW(TAG, "DIAG tone already running");
+            }
+        }
+        break;
+
+    case CMD_DIAG_SD:
+        /* Factory SD speed test: [size_kb] (0 = default) */
+        if (!s_diag_sd_running) {
+            s_diag_sd_req_kb = (len >= 2 && buf[1] > 0)
+                             ? (uint16_t)buf[1] * 4          /* 4 KB units */
+                             : DIAG_SD_DEFAULT_KB;
+            s_diag_sd_running = true;
+            if (xTaskCreate(diag_sd_task, "diag_sd", 4096, NULL, 3,
+                            NULL) != pdPASS) {
+                s_diag_sd_running = false;
+                ESP_LOGE(TAG, "DIAG sd task creation failed");
+            }
+        } else {
+            ESP_LOGW(TAG, "DIAG sd already running");
         }
         break;
 
