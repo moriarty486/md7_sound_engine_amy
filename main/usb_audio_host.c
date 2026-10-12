@@ -1,5 +1,6 @@
 #include "usb_audio_host.h"
 #include "usb_headset_hid.h"
+#include "pin_config_c.h"
 
 #include <inttypes.h>
 #include <stdatomic.h>
@@ -11,6 +12,7 @@
 #include "freertos/ringbuf.h"
 #include "freertos/task.h"
 #include "hal/usb_serial_jtag_ll.h"
+#include "driver/gpio.h"
 #include "nvs.h"
 #include "usb/usb_host.h"
 #include "usb/uac.h"
@@ -681,6 +683,31 @@ bool usb_audio_host_is_enabled(void)
     return enabled != 0;
 }
 
+/* ── Enable indicator (PIN_USB_AUDIO_EN) ─────────────────────────────
+ * HIGH while USB audio is enabled, LOW otherwise.  Driven at boot and on
+ * every change of the setting: toggling reboots the board to switch USB
+ * roles, so the boot-time call is what holds the new level afterwards,
+ * while the toggle-time call makes the pin move immediately (before the
+ * restart) instead of at the next boot. */
+static void usb_audio_sync_indicator(void)
+{
+    bool enabled = usb_audio_host_is_enabled();
+
+    gpio_config_t cfg = {
+        .pin_bit_mask = 1ULL << PIN_USB_AUDIO_EN,
+        /* Input kept enabled so the pad level can be read back and logged */
+        .mode         = GPIO_MODE_INPUT_OUTPUT,
+        .pull_up_en   = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
+    };
+    if (gpio_config(&cfg) != ESP_OK) return;
+    gpio_set_level(PIN_USB_AUDIO_EN, enabled ? 1 : 0);
+    ESP_LOGI(TAG, "USB-audio indicator GPIO%d = %d (pad reads %d)",
+             PIN_USB_AUDIO_EN, (int)enabled,
+             gpio_get_level(PIN_USB_AUDIO_EN));
+}
+
 bool usb_audio_host_is_streaming(void)
 {
     return atomic_load_explicit(&s_streaming, memory_order_acquire);
@@ -743,6 +770,7 @@ esp_err_t usb_audio_host_set_enabled(bool enabled)
     nvs_close(handle);
     if (ret != ESP_OK || previous == enabled) return ret;
 
+    usb_audio_sync_indicator();
     ESP_LOGW(TAG, "USB-Audio %s saved; rebooting USB role",
              enabled ? "ON" : "OFF");
     if (!enabled) {
@@ -799,6 +827,9 @@ uint8_t usb_audio_host_adjust_volume(int8_t delta)
 
 esp_err_t usb_audio_host_start(void)
 {
+    /* Runs whether or not USB audio is enabled: the indicator must be LOW
+     * on a disabled boot as well. */
+    usb_audio_sync_indicator();
     if (!usb_audio_host_is_enabled()) {
         set_status(USB_AUDIO_STATUS_DISABLED, ESP_OK);
         return ESP_OK;

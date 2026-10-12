@@ -52,3 +52,9 @@
 /* ── USB (MIDI + Digital Audio) ─────────────────── */
 #define PIN_USB_DM            19
 #define PIN_USB_DP            20
+
+/* ── Status output ──────────────────────────────── */
+/* HIGH while USB audio is enabled, LOW otherwise.  Unused on the current
+ * board (the eFuse sets VDD_SPI to 3.3 V, so strapping pin 45 is free
+ * after boot) — intended as an external indicator / test output. */
+#define PIN_USB_AUDIO_EN      45
