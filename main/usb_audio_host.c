@@ -684,7 +684,11 @@ bool usb_audio_host_is_enabled(void)
 }
 
 /* ── Enable indicator (PIN_USB_AUDIO_EN) ─────────────────────────────
- * HIGH while USB audio is enabled, LOW otherwise.  Driven at boot and on
+ * This will turn on 5v (HIGH) while USB audio is enabled, LOW otherwise.  
+ * 5.1k pulldown to GND on CC1/CC2 pins so usb-c controllers can detect the device as a sink.
+ * But when usb-audio is enabled, e.g. usb-c headphone or speaker, we still want 5v to power the device. 
+ * So we use a GPIO to drive the 5v pin, and set it HIGH when usb-audio is enabled.
+ * Driven at boot and on
  * every change of the setting: toggling reboots the board to switch USB
  * roles, so the boot-time call is what holds the new level afterwards,
  * while the toggle-time call makes the pin move immediately (before the
