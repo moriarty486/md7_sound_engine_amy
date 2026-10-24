@@ -50,3 +50,9 @@ CONFIG_I2C_ISR_IRAM_SAFE=y
 
 # Watchdog
 CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
+
+# FatFs — must stay on while the IDF install has FF_FS_EXFAT=1: ff.c uses
+# FF_USE_LABEL (= this option) as a runtime value in its exFAT paths, and
+# an unset CONFIG symbol does not compile there.  See README
+# "SD card filesystems".
+CONFIG_FATFS_USE_LABEL=y

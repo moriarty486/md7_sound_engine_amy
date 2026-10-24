@@ -5,6 +5,24 @@
   <a href="https://youtu.be/G6Go3KIiWPE">link to the video ESP32</a>
 </p>
 
+## SD card filesystems
+
+The SD card is mounted through ESP-IDF's FatFs (VFS). FAT12/16/32 and exFAT
+volumes are supported, with either a superfloppy layout or an MBR/GPT partition
+table — so cards formatted by macOS (`diskutil eraseDisk ExFAT ...`, GPT by
+default) and Windows both work.
+
+exFAT and GPT are not exposed as `sdkconfig` options in ESP-IDF v5.5.3, so two
+lines of the installed IDF must be patched:
+
+    esp-idf/components/fatfs/src/ffconf.h
+        #define FF_FS_EXFAT   1     (was 0 — exFAT volumes)
+        #define FF_LBA64      1     (was 0 — GPT partition tables)
+
+`main/CMakeLists.txt` warns at configure time if either is still 0. Without
+them the mount fails with `failed to mount card (13)` (FR_NO_FILESYSTEM) and
+`SD_BRIDGE` dumps the card's boot sectors to the console to show why.
+
 ## USB speaker mode
 
 Board A Settings includes `USB-Audio`. Select it with M0 and press the C# key

@@ -59,6 +59,33 @@ idf_component_register(
         json
 )
 
+# ── exFAT + GPT support in FatFs ─────────────────────────────────────
+# ESP-IDF hardcodes FF_FS_EXFAT/FF_LBA64 in components/fatfs/src/ffconf.h
+# with no Kconfig option, so they are enabled by patching the IDF install
+# (see README "SD card filesystems").  Without them a card formatted exFAT
+# (macOS' default for SD cards, usually GPT-partitioned) fails to mount
+# with "failed to mount card (13)" — FR_NO_FILESYSTEM.  Warn instead of
+# failing so a fresh IDF checkout can still be built and used with FAT32.
+file(READ "${idf_path}/components/fatfs/src/ffconf.h" _fatfs_ffconf)
+foreach(_opt FF_FS_EXFAT FF_LBA64)
+    if(_fatfs_ffconf MATCHES "#define[ \t]+${_opt}[ \t]+0")
+        message(WARNING
+            "${_opt} is 0 in ${idf_path}/components/fatfs/src/ffconf.h — "
+            "exFAT/GPT SD cards will fail to mount (FR_NO_FILESYSTEM). "
+            "Set it to 1 to match this project's configuration.")
+    endif()
+endforeach()
+# ff.c's exFAT paths use FF_USE_LABEL as a runtime value, so an unset
+# CONFIG_FATFS_USE_LABEL does not compile — a hard error, not a warning.
+if(_fatfs_ffconf MATCHES "#define[ \t]+FF_FS_EXFAT[ \t]+1" AND
+   NOT CONFIG_FATFS_USE_LABEL)
+    message(FATAL_ERROR
+        "FF_FS_EXFAT=1 but CONFIG_FATFS_USE_LABEL is not set: ff.c will not "
+        "compile. Run 'idf.py menuconfig' → Component config → FAT Filesystem "
+        "→ Use FATFS volume label, or add CONFIG_FATFS_USE_LABEL=y to "
+        "sdkconfig (it is already in sdkconfig.defaults).")
+endif()
+
 # C++ is stricter about int→enum conversion than C; the pin_config_c.h
 # uses bare integers for GPIO pins. Suppress this for compatibility.
 target_compile_options(${COMPONENT_LIB} PRIVATE

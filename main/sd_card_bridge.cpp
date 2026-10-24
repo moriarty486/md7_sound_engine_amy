@@ -75,6 +75,94 @@ static void amy_sd_close(uint32_t handle)
     }
 }
 
+
+/* ── Mount-failure diagnostics ───────────────────────────────────────
+ * "failed to mount card (13)" (FR_NO_FILESYSTEM) says FatFs did not
+ * recognise sector 0, but not why: a blank read, an MBR with no FAT
+ * partition and an exFAT volume whose logical sector size differs from the
+ * card's all look identical from the outside.  Re-initialise the card and
+ * dump what is actually there so a bad/oddly formatted card can be
+ * identified without a PC. */
+static void sd_probe_boot_sectors(void)
+{
+    sdmmc_host_t host = SDMMC_HOST_DEFAULT();
+    host.flags = SDMMC_HOST_FLAG_4BIT;
+    host.slot  = SDMMC_HOST_SLOT_1;
+
+    sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
+    slot.width = 4;
+    slot.clk = (gpio_num_t)PIN_SD_CLK;
+    slot.cmd = (gpio_num_t)PIN_SD_MOSI;
+    slot.d0  = (gpio_num_t)PIN_SD_MISO;
+    slot.d1  = (gpio_num_t)PIN_SD_DAT1;
+    slot.d2  = (gpio_num_t)PIN_SD_DAT2;
+    slot.d3  = (gpio_num_t)PIN_SD_CS;
+
+    sdmmc_card_t *card = (sdmmc_card_t *)calloc(1, sizeof(sdmmc_card_t));
+    if (!card) return;
+    if (host.init() != ESP_OK) {
+        ESP_LOGE(SD_TAG, "probe: host init failed");
+        free(card);
+        return;
+    }
+    if (sdmmc_host_init_slot(host.slot, &slot) != ESP_OK) {
+        ESP_LOGE(SD_TAG, "probe: slot init failed");
+        host.deinit();
+        return;
+    }
+    esp_err_t err = sdmmc_card_init(&host, card);
+    if (err != ESP_OK) {
+        ESP_LOGE(SD_TAG, "probe: card init failed: %s", esp_err_to_name(err));
+        free(card);
+        host.deinit();
+        return;
+    }
+
+    static uint8_t sec[512] __attribute__((aligned(4)));
+    auto dump = [](uint32_t lba, const uint8_t *b) {
+        uint16_t sig = (uint16_t)(b[510] | (b[511] << 8));
+        const char *kind = "unknown";
+        if (memcmp(b + 3, "EXFAT   ", 8) == 0)      kind = "exFAT VBR";
+        else if (memcmp(b + 82, "FAT32   ", 8) == 0) kind = "FAT32 VBR";
+        else if (memcmp(b + 54, "FAT", 3) == 0)      kind = "FAT12/16 VBR";
+        else if (sig == 0xAA55)                      kind = "MBR/partition table";
+        if (lba) {
+            ESP_LOGW(SD_TAG, "  LBA %u: %s (sig 0x%04x) type=0x%02x",
+                     (unsigned)lba, kind, sig, b[0x1BE + 4]);
+        } else {
+            ESP_LOGW(SD_TAG, "  LBA 0: %s (sig 0x%04x) bps=%u spc=%u",
+                     kind, sig, (unsigned)(b[11] | (b[12] << 8)),
+                     (unsigned)b[13]);
+        }
+        ESP_LOGW(SD_TAG, "    %02x %02x %02x %02x %02x %02x %02x %02x  "
+                 "%02x %02x %02x %02x %02x %02x %02x %02x",
+                 b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                 b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    };
+
+    ESP_LOGW(SD_TAG, "probe: card %u-byte sectors, %u sectors",
+             (unsigned)card->csd.sector_size,
+             (unsigned)card->csd.capacity);
+    if (sdmmc_read_sectors(card, sec, 0, 1) != ESP_OK) {
+        ESP_LOGE(SD_TAG, "probe: sector 0 read failed");
+    } else {
+        dump(0, sec);
+        /* MBR? Follow the first four partition entries. */
+        if (sec[510] == 0x55 && sec[511] == 0xAA && sec[0] != 0xEB &&
+            sec[0] != 0xE9 && memcmp(sec + 3, "EXFAT   ", 8) != 0) {
+            for (int i = 0; i < 4; i++) {
+                const uint8_t *e = sec + 0x1BE + i * 16;
+                uint32_t lba = (uint32_t)e[8] | ((uint32_t)e[9] << 8) |
+                               ((uint32_t)e[10] << 16) | ((uint32_t)e[11] << 24);
+                if (!lba) continue;
+                if (sdmmc_read_sectors(card, sec, lba, 1) == ESP_OK) dump(lba, sec);
+            }
+        }
+    }
+    free(card);
+    host.deinit();
+}
+
 /* ── SD INIT ───────────────────────────────────── */
 esp_err_t sd_card_init(void)
 {
@@ -104,6 +192,7 @@ esp_err_t sd_card_init(void)
                                              &mount, &s_card);
     if (ret != ESP_OK) {
         ESP_LOGE(SD_TAG, "SD mount failed: %s", esp_err_to_name(ret));
+        sd_probe_boot_sectors();
         return ret;
     }
 
