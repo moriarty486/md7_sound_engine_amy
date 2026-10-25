@@ -2316,15 +2316,19 @@ void amy_bridge_drums_restore(void)
     amy_add_event(&e);
 }
 
+/* Ticks per sequencer step (PPQ 48): 12 = 16th, 48 = one beat. */
+static volatile uint8_t s_step_ticks = 12;
+
 void amy_bridge_schedule_drum(uint8_t step, uint8_t pattern_len,
                                uint8_t drum_note, uint8_t velocity,
                                uint8_t tag)
 {
     /* Schedule a drum hit on synth 10 using AMY's internal sequencer.
-     * PPQ = 48 ticks/quarter.  Each step = PPQ/4 = 12 ticks (16th note).
-     * period = pattern_len * 12 ticks. */
-    uint32_t tick   = (uint32_t)step * 12;
-    uint32_t period = (uint32_t)pattern_len * 12;
+     * PPQ = 48 ticks/quarter; the step length comes from the looper
+     * (48 = one beat, so 16 steps span 4 bars). */
+    uint8_t step_ticks = s_step_ticks ? s_step_ticks : 12;
+    uint32_t tick   = (uint32_t)step * step_ticks;
+    uint32_t period = (uint32_t)pattern_len * step_ticks;
 
     amy_event e = amy_default_event();
     e.synth        = 10;
@@ -2347,8 +2351,9 @@ void amy_bridge_seq_note(uint8_t step, uint8_t pattern_len, uint8_t note,
      * an existing tag REPLACES it (sequencer_add_event releases the old
      * deltas).  The note-off therefore MUST use its own tag (tag_off),
      * or it would overwrite the note-on and the note never sounds. */
-    uint32_t tick   = (uint32_t)step * 12u;
-    uint32_t period = (uint32_t)pattern_len * 12u;
+    uint8_t step_ticks = s_step_ticks ? s_step_ticks : 12;
+    uint32_t tick   = (uint32_t)step * step_ticks;
+    uint32_t period = (uint32_t)pattern_len * step_ticks;
 
     uint8_t synth;
     if (target == 0)      synth = 10;                        /* GM drums */
@@ -2380,7 +2385,7 @@ void amy_bridge_seq_note(uint8_t step, uint8_t pattern_len, uint8_t note,
         off.synth       = synth;
         off.midi_note   = note;
         off.velocity    = 0.0f;
-        off.sequence[0] = (int32_t)(((uint32_t)(step + dur_steps) % pattern_len) * 12u);
+        off.sequence[0] = (int32_t)(((uint32_t)(step + dur_steps) % pattern_len) * step_ticks);
         off.sequence[1] = (int32_t)period;
         off.sequence[2] = (int32_t)tag_off;
         amy_add_event(&off);
@@ -2401,15 +2406,25 @@ void amy_bridge_set_pattern_len(uint8_t len)
     if (len > 0 && len <= 64) s_beat_total_steps = len;
 }
 
+void amy_bridge_set_step_ticks(uint8_t ticks)
+{
+    /* PPQ = 48.  12 = 16th note (sequencer page), 48 = a beat (drum looper,
+     * where 16 steps span 4 bars). */
+    if (ticks >= 1 && ticks <= 96) s_step_ticks = ticks;
+}
+
 void amy_bridge_beat_hook(uint32_t tick_count)
 {
-    /* PPQ = 48, 1 step = 12 ticks (16th note).
-     * Only fire on step boundaries. */
-    if (tick_count % 12 != 0) return;
+    /* PPQ = 48; the step length is configurable (12 = 16th note for the
+     * sequencer page, 48 = one beat for the drum looper).  Only fire on
+     * step boundaries. */
+    uint8_t step_ticks = s_step_ticks;
+    if (step_ticks == 0) step_ticks = 12;
+    if (tick_count % step_ticks != 0) return;
     if (tick_count == s_beat_last_tick) return;  /* dedup */
     s_beat_last_tick = tick_count;
 
-    uint32_t step_index = (tick_count / 12) % s_beat_total_steps;
+    uint32_t step_index = (tick_count / step_ticks) % s_beat_total_steps;
     s_beat_step    = (uint8_t)step_index;
     s_beat_pending = true;
 

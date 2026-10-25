@@ -184,6 +184,9 @@ void amy_bridge_beat_hook(uint32_t tick_count);
 bool amy_bridge_beat_poll(uint8_t *step, uint8_t *total_steps);
 void amy_bridge_set_pattern_len(uint8_t len);
 
+/** Ticks per sequencer step (PPQ 48): 12 = 16th, 48 = one beat. */
+void amy_bridge_set_step_ticks(uint8_t ticks);
+
 /* ── ES8388 I2C-only init (kept separate from AMY) ── */
 void es8388_init_i2c(void);
 
