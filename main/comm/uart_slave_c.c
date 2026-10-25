@@ -1364,6 +1364,20 @@ static void handle_command(const uint8_t *buf, int len)
         }
         break;
 
+    case CMD_LOOPER_VOICE_NOTE:
+        /* [CMD, voice, drum_note, velocity] */
+        if (len >= 4) {
+            amy_bridge_looper_note(buf[1], buf[2], buf[3]);
+        }
+        break;
+
+    case CMD_LOOPER_VOICE_FX:
+        /* [CMD, voice, pan, pitch+24] */
+        if (len >= 4) {
+            amy_bridge_looper_voice_fx(buf[1], buf[2], buf[3]);
+        }
+        break;
+
     case CMD_DRUM_NOTE:
         if (len >= 3) {
             if (buf[1] == 0 && buf[2] == 0) {

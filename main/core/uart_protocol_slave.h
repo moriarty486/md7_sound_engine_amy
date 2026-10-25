@@ -69,6 +69,8 @@
 #define CMD_SEQ_TRK_KIT         0x81 /* Board A→C: + track(1) + 13×{kind(1),val_lo(1),val_hi(1),bank(1)} */
 #define CMD_SEQ_TRK_NOTE        0x82 /* Board A→C: + track(1) + on(1) + note(1) + vel(1) */
 #define CMD_SEQ_TRK_PARAM       0x83 /* Board A→C: + track(1) + param(1) + value(1) */
+#define CMD_LOOPER_VOICE_NOTE   0x87 /* Board A→C: + voice(1) + drum_note(1) + vel(1) */
+#define CMD_LOOPER_VOICE_FX     0x88 /* Board A→C: + voice(1) + pan(1) + pitch(1) */
 #define CMD_DIAG_CODEC          0x84 /* Board A→C: no payload — factory codec check →
                                       * Board C→A: + ok(1) + 4×{reg(1),val(1)} */
 #define CMD_DIAG_TONE           0x85 /* Board A→C: + freq_lo(1)+freq_hi(1)+dur_10ms(1)

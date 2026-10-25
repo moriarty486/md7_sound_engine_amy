@@ -18,6 +18,9 @@ extern "C" {
 #include "amy/amy.h"
 #include "amy/sequencer.h"
 #include "amy/transfer.h"   /* wave_parse_header / wave_read_pcm_frames_s16 */
+
+/* patches.c: GM drum note → {wave/PCM preset, base note} (no public header) */
+extern "C" bool setup_drum_event(amy_event *e, uint8_t note);
 }
 
 #include <stdio.h>
@@ -241,6 +244,16 @@ static int64_t s_sampler_start_us[SAMPLER_VOICES] = {0};
 /* Sequencer-track ownership of each sampler voice (0xFF = legacy kit). */
 static uint8_t s_sampler_trk[SAMPLER_VOICES];
 static uint8_t s_sampler_key[SAMPLER_VOICES];
+
+/* ── Drum Looper per-voice mixer state (see amy_bridge_looper_*) ── */
+#define LOOPER_VOICE_SYNTH_BASE 20
+#define LOOPER_VOICE_COUNT      7
+
+static float s_loop_pan[LOOPER_VOICE_COUNT];   /* 0..1 */
+static int8_t s_loop_semi[LOOPER_VOICE_COUNT];  /* semitones */
+static bool  s_loop_fx_ready = false;
+static bool  s_loop_active   = false;          /* looper page owns track 3 */
+
 
 /* ── Sequencer track channels (4-track sequencer) ──
  * NOTES tracks own synths 4..7 (above the melodic trio + patch sampler,
@@ -1184,6 +1197,13 @@ static void sampler_play_wav(uint8_t bank, uint16_t slot, uint8_t note,
     if (s_sampler_keytrack) {
         pitch_mul *= exp2f((float)((int)note - 60) / 12.0f);
     }
+    /* Looper page: its per-voice pan/pitch applies to the WAV voices too
+     * (voice = the kit key it was triggered on). */
+    float pan_out = 0.5f;
+    if (s_loop_active && tag_trk == 3 && tag_key < LOOPER_VOICE_COUNT) {
+        pan_out    = s_loop_pan[tag_key];
+        pitch_mul *= exp2f((float)s_loop_semi[tag_key] / 12.0f);
+    }
     pcm_set_file_trim(preset, trim_start, trim_end);
     pcm_seek_file_preset(preset, trim_start);
 
@@ -1205,7 +1225,7 @@ static void sampler_play_wav(uint8_t bank, uint16_t slot, uint8_t note,
     e.amp_coefs[COEF_CONST]  = 1.0f;
     e.freq_coefs[COEF_CONST] = 440.0f * pitch_mul;  /* native × slot tune */
     e.freq_coefs[COEF_BEND]  = 0.0f;
-    e.pan_coefs[COEF_CONST]  = 0.5f;
+    e.pan_coefs[COEF_CONST]  = pan_out;
     amy_add_event(&e);
 
     /* Sequencer triggers render into the triggering track's bus, so the track
@@ -1503,6 +1523,81 @@ void amy_bridge_seq_track_note(uint8_t track, uint8_t on, uint8_t note,
     } else {
         e.velocity = 0.0f;
     }
+    amy_add_event(&e);
+}
+
+/* ══════════ Drum Looper per-voice mixer ══════════
+ * The looper has seven independent voices, but the GM drum kit lives on one
+ * shared synth and AMY applies pan / detune per synth, not per note.  Each
+ * voice therefore gets its own one-voice PCM drum instrument, so
+ *   pan   → pan_coefs       (const, 0..1)
+ *   pitch → logfreq_coefs   (const, semitones/12 ⇒ ×2^(semi/12))
+ * are per voice.  The instruments are created lazily on the first hit. */
+static void looper_voices_init(void)
+{
+    if (s_loop_fx_ready) return;
+    s_loop_fx_ready = true;
+    for (int v = 0; v < LOOPER_VOICE_COUNT; v++) s_loop_pan[v] = 0.5f;
+}
+
+static void looper_voice_ensure(uint8_t voice)
+{
+    if (voice >= LOOPER_VOICE_COUNT) return;
+    looper_voices_init();
+    uint8_t synth = (uint8_t)(LOOPER_VOICE_SYNTH_BASE + voice);
+    if (instrument_number_exists(synth, NULL)) return;
+    amy_event e = amy_default_event();
+    e.synth          = synth;
+    e.num_voices     = 1;             /* a drum voice retriggers itself */
+    e.oscs_per_voice = 1;
+    e.wave           = PCM;
+    e.amp_coefs[COEF_CONST] = 5.0f;   /* same headroom as the other drum kits */
+    /* No _SYNTH_FLAGS_MIDI_DRUMS: the note events below spell out the drum's
+     * preset + a detuned base note themselves, and the flag would map that
+     * (already shifted) note through the kit table a second time. */
+    e.synth_flags = _SYNTH_FLAGS_IGNORE_NOTE_OFFS;
+    amy_add_event(&e);
+    /* Drums must never follow the global pitch bend. */
+    e = amy_default_event();
+    e.synth = synth;
+    e.freq_coefs[COEF_BEND] = 0.0f;
+    amy_add_event(&e);
+    printf("[LOOPER] voice %u → synth %u\n", (unsigned)voice, (unsigned)synth);
+}
+
+void amy_bridge_looper_voice_fx(uint8_t voice, uint8_t pan, uint8_t pitch)
+{
+    if (voice == 0xFF) {              /* page ownership flag */
+        s_loop_active = (pan != 0);
+        printf("[LOOPER] FX %s\n", s_loop_active ? "ON" : "OFF");
+        return;
+    }
+    if (voice >= LOOPER_VOICE_COUNT) return;
+    looper_voice_ensure(voice);
+    s_loop_pan[voice] = (float)pan / 127.0f;
+    s_loop_semi[voice] = (int8_t)((int)pitch - 24);
+
+    amy_event e = amy_default_event();
+    e.synth = (uint8_t)(LOOPER_VOICE_SYNTH_BASE + voice);
+    e.pan_coefs[COEF_CONST] = s_loop_pan[voice];
+    amy_add_event(&e);
+    printf("[LOOPER] voice %u pan=%u pitch=%d\n", (unsigned)voice,
+           (unsigned)pan, (int)pitch - 24);
+}
+
+void amy_bridge_looper_note(uint8_t voice, uint8_t drum_note, uint8_t velocity)
+{
+    if (voice >= LOOPER_VOICE_COUNT) return;
+    looper_voice_ensure(voice);
+    amy_event e = amy_default_event();
+    /* Translate the GM note into its PCM preset exactly like AMY's MIDI-drum
+     * path does, then detune by shifting the preset's base note — a PCM
+     * drum's pitch is the playback rate, so the shift is the pitch. */
+    if (!setup_drum_event(&e, drum_note)) return;
+    e.synth       = (uint8_t)(LOOPER_VOICE_SYNTH_BASE + voice);
+    if (s_loop_semi[voice] != 0) e.midi_note += (float)s_loop_semi[voice];
+    e.velocity    = (float)velocity / 127.0f;
+    e.sequence[0] = -1;               /* immediate one-shot */
     amy_add_event(&e);
 }
 
@@ -2235,7 +2330,7 @@ void amy_bridge_drum_note_on(uint8_t drum_note, uint8_t velocity)
 void amy_bridge_set_bpm(uint16_t bpm)
 {
     if (bpm < 20) bpm = 20;
-    if (bpm > 300) bpm = 300;
+    if (bpm > 400) bpm = 400;     /* drum looper's AUX2 editor tops out here */
     amy_event e = amy_default_event();
     e.tempo = (float)bpm;
     amy_add_event(&e);

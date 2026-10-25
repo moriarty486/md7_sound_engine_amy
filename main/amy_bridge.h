@@ -179,6 +179,17 @@ void amy_bridge_seq_track_note(uint8_t track, uint8_t on, uint8_t note,
  *  (PITCH is applied by Board A when computing note numbers.) */
 void amy_bridge_seq_track_param(uint8_t track, uint8_t param, uint8_t value);
 
+/* ── Drum Looper per-voice mixer ──────────────────────────────
+ * Each looper voice (0..6) gets its own single-voice MIDI-drum synth so pitch
+ * and pan can be set per voice — AMY only carries them per synth.  Volume is
+ * not handled here: the looper scales the trigger velocity. */
+void amy_bridge_looper_note(uint8_t voice, uint8_t drum_note, uint8_t velocity);
+
+/** Per-voice pan (0..127, 64 = centre) and pitch (semitones + 24, 24 = 0).
+ *  voice 0xFF = looper-page ownership flag in `pan` (1 = on) so the shared
+ *  track-3 sampler only applies the looper FX while the looper page is up. */
+void amy_bridge_looper_voice_fx(uint8_t voice, uint8_t pan, uint8_t pitch);
+
 /* ── Beat sync (500µs hardware timer hook → Board A pulse) ── */
 void amy_bridge_beat_hook(uint32_t tick_count);
 bool amy_bridge_beat_poll(uint8_t *step, uint8_t *total_steps);
