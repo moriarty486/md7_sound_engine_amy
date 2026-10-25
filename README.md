@@ -19,6 +19,15 @@ lines of the installed IDF must be patched:
         #define FF_FS_EXFAT   1     (was 0 — exFAT volumes)
         #define FF_LBA64      1     (was 0 — GPT partition tables)
 
+Both are wrapped in `#ifndef`, so a project that does not want them can pin
+them back from its top-level `CMakeLists.txt`:
+
+    idf_build_set_property(COMPILE_OPTIONS "-DFF_FS_EXFAT=0" APPEND)
+    idf_build_set_property(COMPILE_OPTIONS "-DFF_LBA64=0" APPEND)
+
+(`lvgl_test`, Board A, does exactly that: it never mounts a filesystem itself
+and keeps long-filename support off, which exFAT code requires.)
+
 `main/CMakeLists.txt` warns at configure time if either is still 0. Without
 them the mount fails with `failed to mount card (13)` (FR_NO_FILESYSTEM) and
 `SD_BRIDGE` dumps the card's boot sectors to the console to show why.
