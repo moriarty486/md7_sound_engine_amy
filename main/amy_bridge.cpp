@@ -6,6 +6,7 @@
  */
 
 #include "amy_bridge.h"
+#include "raw_pwr_test.h"   /* TEMPORARY raw output-power test */
 #include "mic_recorder.h"
 #include "es8388_driver.h"
 #include "sd_card_bridge.h"
@@ -120,12 +121,42 @@ void es8388_init_i2c(void)
     es8388_write_reg(ES8388_DACCONTROL17, 0x90);   /* LD2LO=1, LI2LO=0 */
     es8388_write_reg(ES8388_DACCONTROL20, 0x90);   /* RD2RO=1, RI2RO=0 */
 
-    /* ── OUT1 at 0 dB, speaker OUT2 at +4.5 dB. ES8388 gain table:
-     *    0x00: -30 dB, 0x1E: 0 dB, 0x21: +4.5 dB (per esp-adf es8388 driver) ── */
-    es8388_write_reg(ES8388_DACCONTROL24, 0x21);   /* LOUT1: 0 dB */
-    es8388_write_reg(ES8388_DACCONTROL25, 0x21);   /* ROUT1: 0 dB */
-    es8388_write_reg(ES8388_DACCONTROL26, 0x21);   /* LOUT2: +4.5 dB */
-    es8388_write_reg(ES8388_DACCONTROL27, 0x21);   /* ROUT2: +4.5 dB */
+    /* ═══════════════════════════════════════════════════════════════════
+     *  SPEAKER PROTECTION CEILING — READ BEFORE CHANGING DACCONTROL26/27
+     * ═══════════════════════════════════════════════════════════════════
+     *  OUT2 (LOUT2/ROUT2) is the LAST gain stage before the power amplifier
+     *  and therefore the only sane place to limit loudness:
+     *
+     *      DAC → OUT2 → 330R → 1uF → 30k → NS4150C (class-D, BTL, 5V)
+     *          → PA_OUTL±/PA_OUTR± → 8 ohm, 1 W speaker
+     *
+     *  ES8388 OUT2 gain table (1 dB per step):  0x00 = -30 dB,
+     *  0x1E = 0 dB, 0x21 = +3 dB.
+     *
+     *  *** DO NOT EXCEED 0x13 (-11 dB) WITH THE 8 Ω / 1 W SPEAKER. ***
+     *  0x13 = -11 dB is the value validated on hardware as the loudest safe
+     *  setting.  Every +1 dB step drives 26 % more power into the voice
+     *  coil; 0x1E (0 dB, the codec's nominal unity gain) is 11 dB more, i.e.
+     *  ~12x the power — the speaker overheats and the voice coil/former can
+     *  be destroyed.  The amp also starts clipping at ~0x14, turning the
+     *  signal into a rail-limited square that heats the coil far more than a
+     *  clean sine of the same level (a 1 W driver is >99 % heater).
+     *
+     *  If louder output is genuinely needed, fit a speaker with a higher
+     *  power rating FIRST and only then raise this value (the ~1 W ceiling
+     *  is a property of the driver, not of the codec).  The earlier default
+     *  (0x21, +3 dB) was ~15 dB past the amplifier's clipping point and made
+     *  the speaker overheat in normal use — that is why this ceiling exists.
+     *
+     *  Prefer this analogue stage over DACCONTROL4/5 (digital volume): the
+     *  digital path then still runs at full scale and keeps the codec's SNR.
+     *  A test tool must not raise it silently either — see
+     *  raw_pwr_test.c, which warns above this value.
+     * ═══════════════════════════════════════════════════════════════════ */
+    es8388_write_reg(ES8388_DACCONTROL24, 0x21);   /* LOUT1: 0 dB (headphones) */
+    es8388_write_reg(ES8388_DACCONTROL25, 0x21);   /* ROUT1: 0 dB (headphones) */
+    es8388_write_reg(ES8388_DACCONTROL26, 0x13);   /* LOUT2: -11 dB  ← CEILING */
+    es8388_write_reg(ES8388_DACCONTROL27, 0x13);   /* ROUT2: -11 dB  ← CEILING */
 
     /* ── Datasheet-default click-free DAC power transitions ── */
     es8388_write_reg(ES8388_DACCONTROL6, 0x08);
@@ -158,8 +189,8 @@ void es8388_init_i2c(void)
         { ES8388_DACCONTROL21, 0x80 },
         { ES8388_DACCONTROL22, 0x00 }, { ES8388_DACCONTROL23, 0x10 },
         { ES8388_DACCONTROL24, 0x21 },
-        { ES8388_DACCONTROL25, 0x21 }, { ES8388_DACCONTROL26, 0x21 },
-        { ES8388_DACCONTROL27, 0x21 },
+        { ES8388_DACCONTROL25, 0x21 }, { ES8388_DACCONTROL26, 0x13 },
+        { ES8388_DACCONTROL27, 0x13 },
     };
     bool verified = true;
     for (const auto &check : checks) {
@@ -661,6 +692,16 @@ void amy_bridge_init(void)
 /* ── VU meter: peak of the rendered audio, read + reset by the UART task ── */
 static volatile uint32_t s_out_peak;
 
+/* Counts short/failed I2S writes so a bench test can prove the stream it
+ * asked for was actually delivered (a DMA underrun would invalidate any
+ * power measurement). */
+static volatile uint32_t s_i2s_write_errors;
+
+uint32_t amy_bridge_i2s_write_errors(void)
+{
+    return s_i2s_write_errors;
+}
+
 /* Independent peak accumulator for the factory speaker test — the VU stream
  * (or anything else) may consume s_out_peak while a tone is playing. */
 static volatile uint32_t s_out_peak_diag;
@@ -730,6 +771,63 @@ void amy_bridge_diag_tone(uint16_t freq_hz, uint16_t duration_ms)
 void amy_bridge_diag_set_local_output(bool on)
 {
     s_diag_force_local = on;
+}
+
+/* ── Output-power test tone ───────────────────────────────────────────
+ * The synth engine's output level depends on the bus volume and the loaded
+ * patch, so a power measurement needs a level that is exact in digital
+ * terms.  This override replaces the rendered block with a sine of known
+ * amplitude (0..32767 = digital full scale); AMY keeps running. */
+static volatile bool     s_test_sine_on;
+static volatile uint16_t s_test_sine_freq = 1000;
+static volatile int16_t  s_test_sine_amp;
+static float             s_test_sine_phase;
+
+void amy_bridge_test_sine(bool on, uint16_t freq_hz, int16_t amplitude)
+{
+    if (freq_hz < 20) freq_hz = 20;
+    if (freq_hz > 12000) freq_hz = 12000;
+    if (amplitude < 0) amplitude = 0;
+    s_test_sine_freq = freq_hz;
+    s_test_sine_amp  = amplitude;
+    s_test_sine_phase = 0.0f;
+    s_test_sine_on = on;
+}
+
+static void test_sine_fill(int16_t *buf)
+{
+    const float step = 2.0f * (float)M_PI * (float)s_test_sine_freq /
+                       (float)AMY_SAMPLE_RATE;
+    const float amp = (float)s_test_sine_amp;
+    float phase = s_test_sine_phase;
+    for (int i = 0; i < AMY_BLOCK_SIZE; i++) {
+        const int16_t v = (int16_t)lrintf(sinf(phase) * amp);
+        buf[i * 2]     = v;
+        buf[i * 2 + 1] = v;
+        phase += step;
+        if (phase >= 2.0f * (float)M_PI) phase -= 2.0f * (float)M_PI;
+    }
+    s_test_sine_phase = phase;
+}
+
+/* ── DC offset + RMS of the left channel (output-power test) ── */
+static volatile int64_t  s_meas_sum;
+static volatile int64_t  s_meas_sumsq;
+static volatile uint32_t s_meas_n;
+
+void amy_bridge_measure_fetch(int32_t *dc_lsb, uint32_t *rms_lsb)
+{
+    const int64_t sum   = s_meas_sum;
+    const int64_t sumsq = s_meas_sumsq;
+    const int64_t n     = s_meas_n;
+    s_meas_sum   = 0;
+    s_meas_sumsq = 0;
+    s_meas_n     = 0;
+    if (dc_lsb) *dc_lsb = n ? (int32_t)(sum / n) : 0;
+    if (rms_lsb) {
+        const double mean_sq = n ? (double)sumsq / (double)n : 0.0;
+        *rms_lsb = (uint32_t)sqrt(mean_sq);
+    }
 }
 
 /* ── Waveform capture: rolling ~42 ms of the left output channel ── */
@@ -917,19 +1015,29 @@ void amy_bridge_update(void)
     amy_set_external_input_buffer(external_input);
 
     int16_t *buf = amy_update();
+    if (s_test_sine_on) test_sine_fill(buf);
 
-    /* Track the loudest sample of this block for Board A's VU meter */
+    /* Track the loudest sample of this block for Board A's VU meter, plus
+     * the left-channel DC offset and RMS used by the output-power test. */
     {
         uint32_t peak = s_out_peak;
         uint32_t peak_diag = s_out_peak_diag;
+        int64_t sum = 0, sumsq = 0;
         for (int i = 0; i < AMY_BLOCK_SIZE * 2; i++) {
-            int32_t smp = buf[i];
-            if (smp < 0) smp = -smp;
+            const int32_t raw = buf[i];
+            const int32_t smp = (raw < 0) ? -raw : raw;
             if ((uint32_t)smp > peak) peak = (uint32_t)smp;
             if ((uint32_t)smp > peak_diag) peak_diag = (uint32_t)smp;
+            if ((i & 1) == 0) {              /* left channel only */
+                sum   += raw;
+                sumsq += (int64_t)raw * raw;
+            }
         }
         s_out_peak = peak;
         s_out_peak_diag = peak_diag;
+        s_meas_sum   += sum;
+        s_meas_sumsq += sumsq;
+        s_meas_n     += AMY_BLOCK_SIZE;
     }
 
     /* Append the left channel to the waveform ring buffer */
@@ -953,10 +1061,17 @@ void amy_bridge_update(void)
     set_usb_output_active(false);
 
     if (s_tx_handle) {
-        size_t written;
-        i2s_channel_write(s_tx_handle, buf,
-                          AMY_BLOCK_SIZE * 2 * sizeof(int16_t),
-                          &written, portMAX_DELAY);
+        /* The raw output-power test supplies its own samples: AMY still
+         * renders (its sequencer/FX state stays consistent) but nothing of
+         * it reaches the codec, so the measurement has no bus volume,
+         * limiter, FX tail or patch level in the path. */
+        const int16_t *out = raw_pwr_test_owns_output()
+                                 ? raw_pwr_test_fill_block() : buf;
+        const size_t want = AMY_BLOCK_SIZE * 2 * sizeof(int16_t);
+        size_t written = 0;
+        const esp_err_t werr = i2s_channel_write(s_tx_handle, out, want,
+                                                 &written, portMAX_DELAY);
+        if (werr != ESP_OK || written != want) s_i2s_write_errors++;
     }
 }
 

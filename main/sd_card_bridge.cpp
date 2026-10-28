@@ -11,6 +11,14 @@
 #include "esp_vfs_fat.h"
 #include "sdmmc_cmd.h"
 #include "driver/sdmmc_host.h"
+
+/* SD clock: 40 MHz = SD "High Speed", the fastest the ESP32-S3 SDMMC host can
+ * run without 1.8 V signaling (SDR50/DDR50 need level shifting the board does
+ * not have).  Mount falls back to 20 MHz default speed if the card or the
+ * wiring cannot take it. */
+#ifndef SD_CARD_CLK_KHZ
+#define SD_CARD_CLK_KHZ SDMMC_FREQ_HIGHSPEED     /* 40000 */
+#endif
 extern "C" {
 #include "amy/amy.h"
 }
@@ -172,6 +180,7 @@ esp_err_t sd_card_init(void)
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     host.flags = SDMMC_HOST_FLAG_4BIT;
     host.slot = SDMMC_HOST_SLOT_1;
+    host.max_freq_khz = SD_CARD_CLK_KHZ;
 
     sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
     slot.width = 4;
@@ -190,12 +199,32 @@ esp_err_t sd_card_init(void)
 
     esp_err_t ret = esp_vfs_fat_sdmmc_mount("/sdcard", &host, &slot,
                                              &mount, &s_card);
+    if (ret != ESP_OK && host.max_freq_khz > SDMMC_FREQ_DEFAULT) {
+        /* High-speed timing can fail on long/loose wiring — fall back to the
+         * SD default-speed clock rather than leaving the card unmounted. */
+        ESP_LOGW(SD_TAG, "mount at %d kHz failed (%s) — retrying at %d kHz",
+                 (int)host.max_freq_khz, esp_err_to_name(ret),
+                 (int)SDMMC_FREQ_DEFAULT);
+        host.max_freq_khz = SDMMC_FREQ_DEFAULT;
+        ret = esp_vfs_fat_sdmmc_mount("/sdcard", &host, &slot, &mount, &s_card);
+    }
     if (ret != ESP_OK) {
         ESP_LOGE(SD_TAG, "SD mount failed: %s", esp_err_to_name(ret));
         sd_probe_boot_sectors();
         return ret;
     }
 
+    ESP_LOGI(SD_TAG, "SD clock: %d kHz requested (%s mode, 4-bit)",
+             (int)host.max_freq_khz,
+             host.max_freq_khz >= SDMMC_FREQ_HIGHSPEED ? "high speed"
+                                                       : "default speed");
+    if (host.get_real_freq) {
+        int real_khz = 0;
+        if (host.get_real_freq(host.slot, &real_khz) == ESP_OK) {
+            ESP_LOGI(SD_TAG, "SD clock in use: %d kHz", real_khz);
+        }
+    }
+    sdmmc_card_print_info(stdout, s_card);
     ESP_LOGI(SD_TAG, "SD mounted: %llu MB",
              (uint64_t)((uint64_t)s_card->csd.capacity * s_card->csd.sector_size)
              / (1024 * 1024));
@@ -208,6 +237,8 @@ esp_err_t sd_card_init(void)
 }
 
 bool sd_card_is_mounted(void) { return s_sd_mounted; }
+
+sdmmc_card_t *sd_card_handle(void) { return s_sd_mounted ? s_card : NULL; }
 
 /* ── FILE LISTING ──────────────────────────────── */
 static bool is_wav_ext(const char *name) {

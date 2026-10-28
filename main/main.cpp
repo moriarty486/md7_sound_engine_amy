@@ -8,6 +8,8 @@
 #include "amy_bridge.h"
 #include "pin_config_c.h"
 #include "sd_card_bridge.h"
+#include "outpwr_test.h"     /* TEMPORARY speaker output-power test */
+#include "raw_pwr_test.h"    /* TEMPORARY RAW output-power test */
 #include "load_info.h"
 #include "mic_recorder.h"
 #include "es8388_driver.h"
@@ -166,7 +168,12 @@ extern "C" void app_main(void)
      * automatically; in pure ESP-IDF we set it explicitly. */
     amy_update_handle = xTaskGetCurrentTaskHandle();
 
-    /* ── Init peripherals ── */
+    /* ── Init peripherals ──
+     *  es8388_init_i2c() also programs the speaker protection ceiling:
+     *  DACCONTROL26/27 (LOUT2/ROUT2) = 0x13 (-11 dB).  DO NOT RAISE THAT
+     *  VALUE — OUT2 is the last gain stage before the NS4150C and the
+     *  8 ohm / 1 W speaker; anything above 0x13 overheats the voice coil.
+     *  See the warning block in amy_bridge.cpp (es8388_init_i2c). */
     es8388_init_i2c();
     /* PIN_HP_DET is an ANALOG line (GPIO2 = ADC1_CH1): do NOT read it
      * digitally here — a bogus value would latch the wrong headphone-
@@ -213,6 +220,20 @@ extern "C" void app_main(void)
     mic_recorder_init();   /* USB mic take recorder (ring + SD writer task) */
 
     printf("MD-7 ready\n");
+
+    /* TEMPORARY: speaker output-power characterisation.  Starts ~6 s after
+     * boot, runs ~45 s, then restores the app configuration; see
+     * main/outpwr_test.c.  Disabled now that the OUT2 ceiling is set —
+     * uncomment to re-measure. */
+    //outpwr_test_start();
+
+    /* TEMPORARY: RAW output-power test — writes its own sine straight to
+     * I2S, so AMY's bus volume/limiter/FX are out of the measurement path.
+     * Uncomment to run it (~6 s after boot): it holds a constant 0 dBFS tone
+     * and OUT2 is driven from the console (Up/Down = +/-1 dB, x/r = stop/
+     * resume, o<hex> = direct register, s = status).  It starts at the
+     * 0x13 (-11 dB) ceiling and warns above it.  See main/raw_pwr_test.c. */
+    //raw_pwr_test_start();
 
     /* AMY render/fill tasks run at the highest priority on cores 0/1.
      * Keep this notification/I2S pump immediately below them. */

@@ -7,6 +7,7 @@
 #pragma once
 #include <stdint.h>
 #include <stdbool.h>
+#include "sdmmc_cmd.h"
 #include <stddef.h>
 #include "esp_err.h"
 
@@ -50,6 +51,9 @@ esp_err_t sd_card_init(void);
  * Check if the SD card is mounted and ready.
  */
 bool sd_card_is_mounted(void);
+
+/** Mounted card handle (NULL when not mounted) — raw sector I/O. */
+sdmmc_card_t *sd_card_handle(void);
 
 /**
  * List all .wav and .sf2 files in the root directory of the SD card.

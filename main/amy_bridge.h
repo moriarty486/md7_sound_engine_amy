@@ -30,6 +30,10 @@ void amy_bridge_update(void);
  *  Read + reset by the UART slave to feed Board A's real VU meter. */
 uint16_t amy_bridge_fetch_output_peak(void);
 
+/** Number of short/failed I2S writes since boot (any value > 0 after a bench
+ *  test means the DMA underran and the measurement is unreliable). */
+uint32_t amy_bridge_i2s_write_errors(void);
+
 /** Independent peak accumulator for the factory speaker test: survives
  *  concurrent consumers of amy_bridge_fetch_output_peak(). */
 void amy_bridge_diag_peak_reset(void);
@@ -47,6 +51,16 @@ void amy_bridge_diag_tone(uint16_t freq_hz, uint16_t duration_ms);
 /** While true, render to the local I2S DAC instead of USB audio.  Used by
  *  the factory speaker test so the tone always reaches the on-board amp. */
 void amy_bridge_diag_set_local_output(bool on);
+
+/** Replace the rendered audio with a sine of exactly `amplitude` LSB
+ *  (0..32767 = digital full scale).  Used by the output-power test so the
+ *  codec can be driven at a level that is known in digital terms. */
+void amy_bridge_test_sine(bool on, uint16_t freq_hz, int16_t amplitude);
+
+/** Mean (DC, LSB) and RMS (LSB) of the left output channel since the last
+ *  call.  Both are reset by the read.  A DC reading above a few LSB means
+ *  the signal carries an offset that heats a speaker without making sound. */
+void amy_bridge_measure_fetch(int32_t *dc_lsb, uint32_t *rms_lsb);
 
 /** Snapshot `points` (≤ 128) trigger-aligned samples of the left output
  *  channel as signed 8-bit values for Board A's waveform scope. */
