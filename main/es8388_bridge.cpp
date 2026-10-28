@@ -5,7 +5,7 @@
  * Uses I2C bus (initialized in amy_bridge.cpp).
  */
 #include "es8388_driver.h"
-#include <cmath>
+#include <cmath>   /* std::lround in volume_to_out1_reg */
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -16,6 +16,14 @@ static const char *TAG = "ES8388_BRIDGE";
 #define ES8388_DACCONTROL5 0x1B
 #define ES8388_DACCONTROL24 0x2E
 #define ES8388_DACCONTROL25 0x2F
+#define ES8388_DACCONTROL26 0x30   /* LOUT2 — speaker amplifier left  */
+#define ES8388_DACCONTROL27 0x31   /* ROUT2 — speaker amplifier right */
+/* Speaker protection ceiling (see es8388_init_i2c in amy_bridge.cpp):
+ * 0x13 = -11 dB, the loudest value validated with the 8 ohm / 1 W speaker.
+ * The user volume control is allowed to move OUT2 only BETWEEN 0x00 and
+ * this ceiling, so no volume setting can overdrive the amplifier. */
+#define ES8388_OUT2_CEILING 0x13
+#define ES8388_OUT2_FLOOR   0x00
 #define ES8388_DAC_MUTED    0x26
 #define ES8388_DAC_ACTIVE   0x22
 #define ES8388_OUT1_MIN     0x00
@@ -38,15 +46,27 @@ static SemaphoreHandle_t codec_mutex(void)
     return s_codec_mutex;
 }
 
-static uint8_t volume_to_dac_reg(uint8_t pct)
+/* Speaker volume -> OUT2 register, 0x00 (-30 dB) … 0x13 (-11 dB).
+ * The taper is quadratic in the remaining range so that normal listening
+ * settings sit next to the ceiling: 100 % = 0x13, 80 % = 0x12 (1 dB down),
+ * 50 % = 0x0E, 0 % = 0x00.  Keeping the attenuation here (analogue) rather
+ * than in the DAC's digital volume means the digital path always runs at
+ * full scale — better SNR and no patch loses level to a hidden digital
+ * gain. */
+static constexpr uint8_t volume_to_out2_reg(uint8_t pct)
 {
-    if (pct == 0) return 0xC0;
-    float db = 20.0f * log10f((float)pct / 100.0f);
-    int reg = (int)lroundf(-2.0f * db);
-    if (reg < 0) reg = 0;
-    if (reg > 0xC0) reg = 0xC0;
-    return (uint8_t)reg;
+    if (pct >= 100) return ES8388_OUT2_CEILING;
+    const uint32_t span = ES8388_OUT2_CEILING - ES8388_OUT2_FLOOR;   /* 19 dB */
+    const uint32_t left = 100u - pct;
+    uint32_t atten = (left * left * span + 5000u) / 10000u;           /* rounded */
+    if (atten > span) atten = span;
+    return (uint8_t)(ES8388_OUT2_CEILING - atten);
 }
+
+static_assert(volume_to_out2_reg(0) == ES8388_OUT2_FLOOR,
+              "0% must clamp to the OUT2 floor");
+static_assert(volume_to_out2_reg(100) == ES8388_OUT2_CEILING,
+              "100% must reach exactly the speaker ceiling");
 
 static constexpr uint8_t volume_to_out1_reg(uint8_t pct)
 {
@@ -57,27 +77,51 @@ static constexpr uint8_t volume_to_out1_reg(uint8_t pct)
 static_assert(volume_to_out1_reg(0) == ES8388_OUT1_MIN, "0% must select minimum OUT1 gain");
 static_assert(volume_to_out1_reg(100) == ES8388_OUT1_MAX, "100% must select maximum OUT1 gain");
 
+/*
+ * DIGITAL VOLUME INVARIANT
+ * ------------------------
+ * DACCONTROL4/5 (the DAC's digital volume) is ALWAYS at 0 dB (0x00) — only
+ * the mute path writes 0xC0.  Both output paths attenuate in the analogue
+ * domain instead:
+ *      speaker      -> OUT2 (LOUT2/ROUT2), 0x00 … 0x13 ceiling
+ *      headphones   -> OUT1 (LOUT1/ROUT1), full analogue range
+ * so the DAC always receives full-scale samples and no patch can be made
+ * quiet by a stray digital gain.  The volume control is the only thing that
+ * changes the level the user hears.
+ */
 static void apply_active_volume_locked(void)
 {
-    uint8_t pct = s_headphone_active ? s_headphone_pct : s_speaker_pct;
-    uint8_t dac_reg = s_headphone_active ? 0x00 : volume_to_dac_reg(pct);
+    const uint8_t pct = s_headphone_active ? s_headphone_pct : s_speaker_pct;
+    const bool muted = !s_playback_started || pct == 0;
     esp_err_t ret = ESP_OK;
-    bool muted = !s_playback_started || pct == 0;
 
-    if (muted) {
-        ret |= es8388_wr(ES8388_DACCONTROL3, ES8388_DAC_MUTED);
-        dac_reg = 0xC0;
-    }
-    ret |= es8388_wr(ES8388_DACCONTROL4, dac_reg);
-    ret |= es8388_wr(ES8388_DACCONTROL5, dac_reg);
+    if (muted) ret |= es8388_wr(ES8388_DACCONTROL3, ES8388_DAC_MUTED);
+    ret |= es8388_wr(ES8388_DACCONTROL4, muted ? 0xC0 : 0x00);   /* 0 dB */
+    ret |= es8388_wr(ES8388_DACCONTROL5, muted ? 0xC0 : 0x00);   /* 0 dB */
+
     if (s_headphone_active) {
-        uint8_t out1_reg = volume_to_out1_reg(pct);
+        const uint8_t out1_reg = volume_to_out1_reg(pct);
         ret |= es8388_wr(ES8388_DACCONTROL24, out1_reg);
         ret |= es8388_wr(ES8388_DACCONTROL25, out1_reg);
+    } else {
+        /* Speaker: attenuate the analogue stage, never past the ceiling. */
+        const uint8_t out2_reg = volume_to_out2_reg(pct);
+        ret |= es8388_wr(ES8388_DACCONTROL26, out2_reg);
+        ret |= es8388_wr(ES8388_DACCONTROL27, out2_reg);
     }
     if (!muted) ret |= es8388_wr(ES8388_DACCONTROL3, ES8388_DAC_ACTIVE);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Volume update failed: %s", esp_err_to_name(ret));
+    } else {
+        /* Log the applied path once per change: the DAC number here must
+         * always be 0.0 dB (or "muted"), which is the invariant above. */
+        ESP_LOGI(TAG, "volume path: %s %u%%%s → DAC digital %s, %s=0x%02X",
+                 s_headphone_active ? "headphone" : "speaker", pct,
+                 muted ? " (muted)" : "",
+                 muted ? "-96 dB" : "0.0 dB",
+                 s_headphone_active ? "OUT1" : "OUT2",
+                 s_headphone_active ? volume_to_out1_reg(pct)
+                                    : volume_to_out2_reg(pct));
     }
 }
 
@@ -91,7 +135,8 @@ void es8388_set_speaker_vol(uint8_t pct)
     s_speaker_pct = pct;
     if (!s_headphone_active) apply_active_volume_locked();
     xSemaphoreGive(mutex);
-    ESP_LOGI(TAG, "SPK volume: %u%%", pct);
+    ESP_LOGI(TAG, "SPK volume: %u%% → OUT2=0x%02X (DAC digital 0 dB)",
+             pct, volume_to_out2_reg(pct));
 }
 
 void es8388_set_hp_vol(uint8_t pct)

@@ -1017,6 +1017,40 @@ void amy_bridge_update(void)
     int16_t *buf = amy_update();
     if (s_test_sine_on) test_sine_fill(buf);
 
+    /* ── DIGITAL GAIN AUDIT ──────────────────────────────────────────────
+     * Every stage between the patch and the codec, and why it is where it is:
+     *
+     *   1. AMY bus mixer      0.1 x volume[bus] (0.1 x 7.0 = 0.7, -3.1 dB)
+     *                         — AMY's own scaling; 7.0 is the headroom
+     *                         calibration (10.0 = its documented maximum, but
+     *                         a bus summing several voices would sit on the
+     *                         soft limiter constantly).
+     *   2. AMY soft limiter   clamps the bus sum to SAMPLE_MAX.
+     *   3. AMY output shift   "uintval >>= 1" for ESP_PLATFORM (amy.c
+     *                         ~line 1996, a guard against int16 wrapping).
+     *                         This halves EVERY sample, so the engine could
+     *                         never exceed -6 dBFS even with the limiter at
+     *                         full scale — 6 dB of the DAC's range was simply
+     *                         unused, which is why quiet patches (e.g. #0)
+     *                         arrived at the codec far below full scale.
+     *   4. ES8388 DAC volume  DACCONTROL4/5: follows the user volume control
+     *                         (0x00 = 0 dB at 100 %).  That is the volume
+     *                         control, so it is the ONE intended digital
+     *                         attenuator.
+     *   5. ES8388 OUT2        analogue speaker ceiling, 0x13 (-11 dB).
+     *
+     * Stage 3 is recovered here: the shift is inside AMY, so rather than
+     * editing the upstream engine the rendered block is doubled with
+     * saturation.  A sample that would exceed full scale is clamped instead
+     * of wrapping, so the worst case is the same clipping the limiter would
+     * have produced anyway — but every quiet patch regains its 6 dB. */
+    {
+        for (int i = 0; i < AMY_BLOCK_SIZE * 2; i++) {
+            const int32_t v = (int32_t)buf[i] * 2;
+            buf[i] = (int16_t)(v > 32767 ? 32767 : (v < -32768 ? -32768 : v));
+        }
+    }
+
     /* Track the loudest sample of this block for Board A's VU meter, plus
      * the left-channel DC offset and RMS used by the output-power test. */
     {
@@ -1039,6 +1073,7 @@ void amy_bridge_update(void)
         s_meas_sumsq += sumsq;
         s_meas_n     += AMY_BLOCK_SIZE;
     }
+
 
     /* Append the left channel to the waveform ring buffer */
     {
