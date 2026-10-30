@@ -145,7 +145,7 @@ void amy_bridge_dj_set_rate(uint8_t deck, int16_t rate_permille);
 void amy_bridge_dj_apply_position(uint8_t deck, int32_t delta_centidegrees);
 uint8_t amy_bridge_dj_playing_mask(void);
 bool amy_bridge_dj_get_progress(uint8_t deck, uint32_t *current_frame,
-                                uint32_t *total_frames);
+                                uint32_t *total_frames, uint32_t *sample_rate);
 
 /* ── Drum & Sequencer (synth 10 + AMY internal sequencer) ── */
 void amy_bridge_drum_note_on(uint8_t drum_note, uint8_t velocity);

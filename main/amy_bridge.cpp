@@ -429,10 +429,20 @@ static bool sampler_voice_busy(uint8_t i, int64_t now)
 
 static bool s_dj_loaded[DJ_DECK_COUNT];
 static bool s_dj_playing[DJ_DECK_COUNT];
+/* A deck frozen because the platter passed through zero speed while being
+ * scratched (rate 0) may resume on the next non-zero rate.  A deck stopped by
+ * an explicit transport command may not. */
+static bool s_dj_rate_parked[DJ_DECK_COUNT];
 static uint8_t s_dj_crossfader = 50;
 static uint8_t s_dj_master = 80;
 /* Last rate sent per deck, 1000 = 33 1/3 RPM native speed. */
-static int16_t s_dj_rate_permille[DJ_DECK_COUNT];
+static int16_t s_dj_rate_permille[DJ_DECK_COUNT];   /* magnitude only      */
+/* Play-out direction of the streamed deck: +1 forward, -1 reverse.  Kept
+ * apart from s_dj_rate_permille (which is a speed) because the position
+ * servo has to behave differently for the two. */
+static int8_t  s_dj_direction[DJ_DECK_COUNT] = { 1, 1 };
+static int64_t s_dj_last_seek_us[DJ_DECK_COUNT];
+static int64_t s_dj_last_retrigger_us[DJ_DECK_COUNT];
 /* Platter travel since the deck started, and the frame that travel maps to. */
 static float s_dj_disc_cdeg[DJ_DECK_COUNT];
 static uint32_t s_dj_disc_anchor_frame[DJ_DECK_COUNT];
@@ -442,6 +452,9 @@ static bool s_dj_disc_anchor_pending[DJ_DECK_COUNT];
 /* Position is pulled back onto the disc once the error exceeds ~30 ms of
  * audio; below that the rate-following is already close enough. */
 #define DJ_POS_CORRECT_DIVISOR 33
+/* Minimum gap between position corrections (see the servo: a re-firing seek
+ * is heard as chopped audio). */
+#define DJ_POS_SEEK_MIN_INTERVAL_US 200000
 
 /* ── Temporary DJ diagnostics (remove once speed/origination is settled) ──
  * Prints once a second, per deck, what the engine is actually doing:
@@ -471,11 +484,12 @@ static void dj_debug_log(uint8_t deck, int64_t now_us, int32_t delta_cdeg,
     float lf = (msynth != NULL && msynth[osc] != NULL) ? msynth[osc]->logfreq : 0.0f;
     long cdeg_s = (long)(s_dj_dbg_cdeg[deck] * 1000000.0f / (float)dt);
     long frames_s = (long)(((int64_t)current - (int64_t)s_dj_dbg_frames[deck]) * 1000000LL / dt);
-    printf("[DJDBG] d%u rate=%d lf=%+.4f x=%.4f cdeg/s=%ld frames/s=%ld/%u seeks=%u exp=%ld cur=%lu err=%ld st=%d\n",
+    printf("[DJDBG] d%u rate=%d lf=%+.4f x=%.4f cdeg/s=%ld frames/s=%ld/%u seeks=%u exp=%ld cur=%lu err=%ld st=%d iw=%lu\n",
            deck, (int)s_dj_rate_permille[deck], (double)lf, (double)exp2f(lf),
            cdeg_s, frames_s, (unsigned)sample_rate, (unsigned)s_dj_dbg_seeks[deck],
            (long)expected, (unsigned long)current, (long)(expected - (int64_t)current),
-           (synth != NULL && synth[osc] != NULL) ? (int)synth[osc]->status : -1);
+           (synth != NULL && synth[osc] != NULL) ? (int)synth[osc]->status : -1,
+           (unsigned long)amy_bridge_i2s_write_errors());
     s_dj_dbg_cdeg[deck] = 0.0f;
     s_dj_dbg_frames[deck] = current;
     s_dj_dbg_seeks[deck] = 0;
@@ -515,6 +529,7 @@ static void dj_reset_deck(uint8_t deck)
     event.reset_osc = DJ_DECK_OSC_BASE + deck;
     amy_add_event(&event);
     s_dj_playing[deck] = false;
+    s_dj_rate_parked[deck] = false;
     s_dj_rate_permille[deck] = 0;   /* rate must be re-applied on restart */
 }
 
@@ -527,7 +542,10 @@ static bool s_usb_output_active = false;
 /* Factory speaker test: render to the local DAC even while USB streams. */
 static bool s_diag_force_local = false;
 
-#define LOCAL_I2S_DMA_DESC_NUM 6
+/* 10 x 256 frames = 53 ms of audio in flight.  Reverse scrubbing does one
+ * ~28 ms backward seek+read per ~340 ms chunk (see PCM_REVERSE_CHUNK_FRAMES);
+ * the ring has to be deep enough to absorb that stall without underrunning. */
+#define LOCAL_I2S_DMA_DESC_NUM 10
 
 /* Engine output calibration: AMY scales each bus by 0.1 × volume[bus], so
  * this is the deck-wide full-scale gain (7.0 = 0.7 linear ≈ −3 dB vs
@@ -2254,6 +2272,7 @@ void amy_bridge_dj_transport(uint8_t deck, bool playing)
     if (deck >= DJ_DECK_COUNT) return;
     if (!playing) {
         printf("[DJDBG] d%u transport OFF\n", deck);
+        s_dj_rate_parked[deck] = false;
         s_dj_disc_anchor_pending[deck] = false;
         dj_reset_deck(deck);
         return;
@@ -2282,6 +2301,7 @@ void amy_bridge_dj_transport(uint8_t deck, bool playing)
     dj_configure_deck_event(&event, deck);
     event.velocity = 1.0f;
     amy_add_event(&event);
+    s_dj_rate_parked[deck] = false;
     s_dj_playing[deck] = true;
 }
 
@@ -2355,18 +2375,33 @@ void amy_bridge_dj_set_rate(uint8_t deck, int16_t rate_permille)
         if (s_dj_playing[deck]) {
             s_dj_rate_permille[deck] = 0;
             amy_bridge_dj_transport(deck, false);
+            s_dj_rate_parked[deck] = true;   /* scratch zero-crossing */
         }
         return;
     }
 
     uint16_t preset = sd_card_get_wav_preset(deck);
+    if (direction != s_dj_direction[deck]) {
+        /* The disc mapping is anchored to where the stream used to run; a
+         * direction flip makes that anchor meaningless, so re-latch it. */
+        s_dj_direction[deck] = direction;
+        s_dj_disc_anchor_pending[deck] = true;
+    }
     pcm_set_file_direction(preset, direction);
 
+    /* An explicitly stopped deck stays stopped — only a transport command may
+     * restart it — but one that was parked by a scratch zero-crossing must
+     * resume, or a direction flip would silence the deck for good. */
+    if (!s_dj_playing[deck] && !s_dj_rate_parked[deck]) return;
     if (!s_dj_playing[deck] || !dj_deck_is_audible(deck)) {
         /* Resume from the stored frame, then restore the rate (the deck reset
-         * in transport() clears the oscillator coefs). */
-        printf("[DJDBG] d%u re-trigger (playing=%d) rate=%d\n", deck,
-               (int)s_dj_playing[deck], (int)speed);
+         * in transport() clears the oscillator coefs).  Paced: a deck that
+         * keeps falling silent would otherwise restart on every 20 Hz rate
+         * report, which is itself a stream of clicks. */
+        int64_t now_us = esp_timer_get_time();
+        if (now_us - s_dj_last_retrigger_us[deck] < DJ_POS_SEEK_MIN_INTERVAL_US) return;
+        s_dj_last_retrigger_us[deck] = now_us;
+        printf("[DJDBG] d%u re-trigger rate=%d\n", deck, (int)speed);
         amy_bridge_dj_transport(deck, true);
         dj_apply_rate(deck, speed);
         s_dj_rate_permille[deck] = speed;
@@ -2430,24 +2465,50 @@ void amy_bridge_dj_apply_position(uint8_t deck, int32_t delta_centidegrees)
         return;
     }
 
+    /* Reverse play-out needs no servo.  The rate command already walks the
+     * position backwards with the disc; on top of that the stream position
+     * is reported one block behind the head, which biases the error past the
+     * seek threshold permanently -- measured 18 seeks/s while back-spinning,
+     * each one a discontinuity heard as continuous crackle.  The anchor is
+     * re-latched when the direction flips (see amy_bridge_dj_set_rate), so
+     * forward playback picks the mapping up again cleanly. */
+    if (s_dj_direction[deck] < 0) {
+        dj_debug_log(deck, esp_timer_get_time(), delta_centidegrees, expected,
+                     current, sample_rate);
+        return;
+    }
+
     if (error < 0) error = -error;
     if (error < (int64_t)(sample_rate / DJ_POS_CORRECT_DIVISOR)) {
         dj_debug_log(deck, esp_timer_get_time(), delta_centidegrees, expected,
                      current, sample_rate);
         return;
     }
+    /* One correction at a time: a persistent bias would otherwise re-fire on
+     * every report (Board A sends travel at 20 Hz) and chop the audio. */
+    int64_t now_seek_us = esp_timer_get_time();
+    if (now_seek_us - s_dj_last_seek_us[deck] < DJ_POS_SEEK_MIN_INTERVAL_US) {
+        dj_debug_log(deck, now_seek_us, delta_centidegrees, expected,
+                     current, sample_rate);
+        return;
+    }
+    s_dj_last_seek_us[deck] = now_seek_us;
     ++s_dj_dbg_seeks[deck];
-    dj_debug_log(deck, esp_timer_get_time(), delta_centidegrees, expected,
+    dj_debug_log(deck, now_seek_us, delta_centidegrees, expected,
                  current, sample_rate);
     pcm_seek_file_preset(preset, (uint32_t)expected);
+    /* Re-anchor on the corrected position so the same bias cannot pull the
+     * next report straight back over the threshold. */
+    s_dj_disc_anchor_frame[deck] = (uint32_t)expected;
+    s_dj_disc_cdeg[deck] = 0.0f;
 }
 
 bool amy_bridge_dj_get_progress(uint8_t deck, uint32_t *current_frame,
-                                uint32_t *total_frames)
+                                uint32_t *total_frames, uint32_t *sample_rate)
 {
     if (deck >= DJ_DECK_COUNT || !s_dj_loaded[deck]) return false;
     return pcm_get_file_progress(sd_card_get_wav_preset(deck), current_frame,
-                                 total_frames, NULL) != 0;
+                                 total_frames, sample_rate) != 0;
 }
 
 uint8_t amy_bridge_dj_playing_mask(void)

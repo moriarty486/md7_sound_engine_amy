@@ -196,9 +196,10 @@ extern "C" void app_main(void)
 
     /* ── PSRAM pre-allocation: keep the excess out of the general heap ──
      * SD WAV streams need PSRAM headroom: every open file holds a 16 KB
-     * stdio buffer plus an ~8 KB AMY stream window (17 banks ≈ 450 KB).
-     * Leave 4 MB free for those buffers and hold on to the remainder so
-     * unrelated allocations cannot splinter it. */
+     * stdio buffer plus a 32 KB (mono) / 64 KB (stereo) AMY stream window —
+     * the window doubles as the reverse-scrub read-ahead chunk — so 17 banks
+     * can take ~1.4 MB.  Leave 4 MB free for those buffers and hold on to the
+     * remainder so unrelated allocations cannot splinter it. */
     #define PSRAM_KEEP_FREE_BYTES (4 * 1024 * 1024)
     size_t psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
     size_t psram_sz = (psram_free > PSRAM_KEEP_FREE_BYTES)

@@ -168,7 +168,7 @@ static esp_err_t uart_slave_send_pong(void)
     data[5] = amy_bridge_dj_playing_mask();
     for (uint8_t deck = 0; deck < 2; deck++) {
         uint32_t current = 0, total = 0;
-        amy_bridge_dj_get_progress(deck, &current, &total);
+        amy_bridge_dj_get_progress(deck, &current, &total, NULL);
         uint8_t offset = (uint8_t)(6 + deck * 8);
         data[offset + 0] = (uint8_t)current;
         data[offset + 1] = (uint8_t)(current >> 8);
@@ -202,10 +202,12 @@ static esp_err_t uart_slave_send_pong(void)
 
 static esp_err_t uart_slave_send_dj_status(void)
 {
-    uint8_t data[17] = { amy_bridge_dj_playing_mask() };
+    /* mask + per-deck (current, total) frames + per-deck sample rate: Board A
+     * turns frames into the elapsed/total time readout with the rate. */
+    uint8_t data[25] = { amy_bridge_dj_playing_mask() };
     for (uint8_t deck = 0; deck < 2; deck++) {
-        uint32_t current = 0, total = 0;
-        amy_bridge_dj_get_progress(deck, &current, &total);
+        uint32_t current = 0, total = 0, rate = 0;
+        amy_bridge_dj_get_progress(deck, &current, &total, &rate);
         uint8_t offset = (uint8_t)(1 + deck * 8);
         data[offset + 0] = (uint8_t)current;
         data[offset + 1] = (uint8_t)(current >> 8);
@@ -215,6 +217,11 @@ static esp_err_t uart_slave_send_dj_status(void)
         data[offset + 5] = (uint8_t)(total >> 8);
         data[offset + 6] = (uint8_t)(total >> 16);
         data[offset + 7] = (uint8_t)(total >> 24);
+        uint8_t roff = (uint8_t)(17 + deck * 4);
+        data[roff + 0] = (uint8_t)rate;
+        data[roff + 1] = (uint8_t)(rate >> 8);
+        data[roff + 2] = (uint8_t)(rate >> 16);
+        data[roff + 3] = (uint8_t)(rate >> 24);
     }
     return uart_slave_send_framed_response(CMD_DJ_STATUS, data, sizeof(data));
 }

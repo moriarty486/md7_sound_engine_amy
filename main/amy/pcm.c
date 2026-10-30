@@ -30,6 +30,13 @@ typedef struct {
     _Atomic uint32_t play_end_frame;
     /* +1 = play forward, -1 = play in reverse (DJ back-scrubbing). */
     _Atomic int32_t file_direction;
+    /* Reversed read-ahead chunk for back-scrubbing, held in sample_ram.  A
+     * backward reposition on the SD card costs ~28 ms here whatever the
+     * length, so one read-and-flip of the chunk serves many blocks:
+     * sample_ram[0] is source frame rev_hi-1.  Unused playing forward. */
+    uint32_t rev_hi;
+    uint32_t rev_frames;
+    bool rev_valid;
     int16_t * sample_ram;
     uint32_t length;
     uint32_t loopstart;
@@ -143,6 +150,11 @@ void pcm_deinit() {
  * frames, so a 2^17 index space is ample. */
 #define PCM_FILE_INDEX_FRAC_BITS 14
 #define PCM_FILE_INDEX_BITS (31 - PCM_FILE_INDEX_FRAC_BITS)
+
+/* Frames pulled per backward reposition while scrubbing in reverse.  One
+ * ~28 ms refill buys ~340 ms of audio at 48 kHz (~64 blocks), so the cost
+ * drops to a few percent of the render task instead of saturating it. */
+#define PCM_REVERSE_CHUNK_FRAMES (AMY_BLOCK_SIZE * 64)
 
 static void fclose_if_file(memorypcm_preset_t *preset) {
     if (preset == NULL) {
@@ -283,6 +295,14 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
         }
         float playback_freq = freq_of_logfreq(preset->log2sr + logfreq);
         uint32_t sample_length = preset->length;
+        /* Block to render: the stream buffer normally, or a slice of the
+         * reversed read-ahead chunk when scrubbing backwards. */
+        const int16_t *block_data = preset->sample_ram;
+        /* Back-scrubbed into frame 0: hold the deck audible but silent.
+         * Reporting SYNTH_OFF here made the DJ layer re-trigger it on the
+         * next rate update, and each re-trigger restarted the osc at frame
+         * 0 again — an endless click storm at the start of the file. */
+        bool silent_hold = false;
         if (preset->type == AMY_PCM_TYPE_FILE) {
             uint32_t seek_plus_one = atomic_exchange_explicit(
                 &preset->pending_seek_frame_plus_one, 0, memory_order_acq_rel);
@@ -297,6 +317,7 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                 preset->file_bytes_remaining = preset->file_data_bytes - byte_pos;
                 atomic_store_explicit(&preset->current_frame, frame,
                                       memory_order_release);
+                preset->rev_valid = false;
                 preset->play_frac = 0.0f;
             }
             int32_t direction = atomic_load_explicit(&preset->file_direction,
@@ -322,13 +343,29 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
             if (reverse) {
                 uint32_t here = atomic_load_explicit(&preset->current_frame,
                                                      memory_order_acquire);
-                uint32_t start = here > frames_needed ? here - frames_needed : 0;
-                uint32_t byte_pos = start * preset->channels * 2U;
-                amy_global.config.amy_external_fseek_hook(
-                    preset->file_handle, preset->file_data_offset + byte_pos);
-                preset->file_bytes_remaining = preset->file_data_bytes - byte_pos;
-                sample_length = fill_sample_from_file(preset, frames_needed);
-                reverse_file_buffer(preset, sample_length);
+                /* Refill only when this block would run off the bottom of the
+                 * chunk: that keeps the expensive backward read to ~3 per
+                 * second instead of one per 5 ms block. */
+                bool have = preset->rev_valid && here <= preset->rev_hi &&
+                            (preset->rev_hi - here) + frames_needed <= preset->rev_frames;
+                if (!have) {
+                    uint32_t want = here < PCM_REVERSE_CHUNK_FRAMES
+                                        ? here : PCM_REVERSE_CHUNK_FRAMES;
+                    uint32_t rstart = here - want;
+                    uint32_t byte_pos = rstart * preset->channels * 2U;
+                    amy_global.config.amy_external_fseek_hook(
+                        preset->file_handle, preset->file_data_offset + byte_pos);
+                    preset->file_bytes_remaining = preset->file_data_bytes - byte_pos;
+                    uint32_t got = fill_sample_from_file(preset, want);
+                    reverse_file_buffer(preset, got);
+                    preset->rev_hi = here;
+                    preset->rev_frames = got;
+                    preset->rev_valid = (got > 0);
+                }
+                uint32_t off = preset->rev_hi - here;
+                uint32_t avail = preset->rev_frames - off;
+                sample_length = frames_needed < avail ? frames_needed : avail;
+                block_data = preset->sample_ram + (size_t)off * preset->channels;
                 if (played_f > (float)sample_length) played_f = (float)sample_length;
                 preset->play_frac += played_f;
                 uint32_t played = (uint32_t)preset->play_frac;
@@ -336,7 +373,11 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                 uint32_t next_here = here > played ? here - played : 0;
                 atomic_store_explicit(&preset->current_frame, next_here,
                                       memory_order_release);
-                reached_start = (start == 0);
+                reached_start = (next_here == 0);
+                /* Ran out of audio at the top of the file: the last chunk is
+                 * shorter than one block.  Hold silence instead of ending the
+                 * note, or the DJ layer re-triggers it every rate update. */
+                silent_hold = (avail < frames_needed);
             } else {
                 /* Re-seek to the stored position rather than trusting the
                  * sequential file pointer: the position advances by the
@@ -362,6 +403,7 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                 amy_global.config.amy_external_fseek_hook(
                     preset->file_handle, preset->file_data_offset + byte_pos);
                 preset->file_bytes_remaining = preset->file_data_bytes - byte_pos;
+                preset->rev_valid = false;   /* buffer now holds forward audio */
                 sample_length = fill_sample_from_file(preset, frames_needed);
                 if (played_f > (float)sample_length) played_f = (float)sample_length;
                 preset->play_frac += played_f;
@@ -370,7 +412,7 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                 atomic_store_explicit(&preset->current_frame, start + played,
                                       memory_order_release);
             }
-            if(sample_length != frames_needed || reached_start) {
+            if((sample_length != frames_needed || reached_start) && !silent_hold) {
                 // reached end of file (or, playing in reverse, the start)
                 synth[osc]->status = SYNTH_OFF;
             }
@@ -381,6 +423,9 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
              * every few blocks — a gritty rattle at low sample rates. */
             synth[osc]->phase = reverse ? 0 : F2P(preset->play_frac / pcm_scale);
         }
+        if (silent_hold) {
+            return 0;
+        }
         if (preset->sample_ram == NULL || sample_length == 0) {
             synth[osc]->status = SYNTH_OFF;
             return 0;
@@ -388,7 +433,7 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
 
         SAMPLE amp = F2S(msynth[osc]->amp);
         PHASOR step = F2P((playback_freq / (float)AMY_SAMPLE_RATE) / pcm_scale);
-        const LUTSAMPLE* table = preset->sample_ram;
+        const LUTSAMPLE* table = block_data;
         uint32_t base_index = INT_OF_P(synth[osc]->phase, pcm_bits);
         for(uint16_t i=0; i < AMY_BLOCK_SIZE; i++) {
             SAMPLE frac = S_FRAC_OF_P(synth[osc]->phase, pcm_bits);
@@ -530,9 +575,18 @@ int pcm_load_file() {
     atomic_init(&memory_preset->current_frame, 0);
     atomic_init(&memory_preset->pending_seek_frame_plus_one, 0);
     atomic_init(&memory_preset->file_direction, 1);
+    /* "No trim": the preset comes from malloc_caps(), so leaving this
+     * uninitialised made the stream stop at a random frame count and the DJ
+     * layer restart it forever — heard as continuous crackle. */
+    atomic_init(&memory_preset->play_end_frame, 0);
     memory_preset->play_frac = 0.0f;
+    memory_preset->rev_hi = 0;
+    memory_preset->rev_frames = 0;
+    memory_preset->rev_valid = false;
     memory_preset->file_handle = handle;
-    memory_preset->sample_ram = malloc_caps(buffer_frames * info.channels * sizeof(int16_t),
+    /* Room for a whole reverse read-ahead chunk, not just one block: the
+     * same buffer doubles as the back-scrub window (see render_pcm()). */
+    memory_preset->sample_ram = malloc_caps(PCM_REVERSE_CHUNK_FRAMES * info.channels * sizeof(int16_t),
                                                      amy_global.config.ram_caps_sample);
     if (memory_preset->sample_ram == NULL) {
         fprintf(stderr, "No RAM left for file stream buffer\n");
@@ -640,6 +694,7 @@ int16_t * pcm_load(uint16_t preset_number, uint32_t length, uint32_t samplerate,
     memory_preset->filename[0] = '\0';
     memory_preset->file_bytes_remaining = 0;
     memory_preset->file_handle = 0;
+    atomic_init(&memory_preset->play_end_frame, 0);
     memory_preset->type = AMY_PCM_TYPE_MEMORY;
     memory_preset->sample_ram = (int16_t *)(((uint8_t *)memory_preset) + sizeof(memorypcm_preset_t));
     if(loopend == 0) {  // loop whole sample
