@@ -93,6 +93,15 @@
                                       * 0 = stop (position retained) */
 #define CMD_DJ_POS             0x5B  /* Board A→C: + deck(1)+signed_delta_cdeg(4) */
 #define CMD_DJ_STATUS          0x59  /* A→C request; C→A active mask + frame progress */
+/* MIDI / USB Out (Board A → C, plus one status reply) */
+#define CMD_MIDI_CFG           0x7C  /* + flags(1): bit0 BLE, bit1 USB + channel(1) */
+#define CMD_MIDI_HID           0x7D  /* + kind(1) + dx(1,signed) + dy(1,signed)
+                                        kind: 0 = scroll, 1 = pointer move   */
+#define CMD_MIDI_STATUS_REQ    0x7E  /* Board A→C: request a status frame       */
+#define CMD_MIDI_STATUS        0x7F  /* Board C→A: + ble_on(1)+usb_on(1)+
+                                        ble_adv(1)+ble_conn(1)+usb_mount(1)+
+                                        channel(1)+notes_lo(1)+notes_hi(1)   */
+
 #define CMD_USB_HEADSET_REPORT 0x5A  /* Board C→A: len(1)+raw HID report+USB volume(1) */
 #define CMD_VU_STREAM          0x5C  /* Board A→C: + enabled(1) — start/stop the 30 Hz VU feed */
 #define CMD_VU_LEVEL           0x5D  /* Board C→A: + level(1): AMY output peak 0-100 (log-mapped) */

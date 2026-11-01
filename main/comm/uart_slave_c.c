@@ -21,6 +21,7 @@
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "midi_out.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdlib.h>
@@ -226,6 +227,25 @@ static esp_err_t uart_slave_send_dj_status(void)
     return uart_slave_send_framed_response(CMD_DJ_STATUS, data, sizeof(data));
 }
 
+static esp_err_t uart_slave_send_midi_status(void)
+{
+    midi_out_status_t st;
+    midi_out_get_status(&st);
+    uint8_t data[10] = {
+        st.ble_enabled ? 1 : 0,
+        st.usb_enabled ? 1 : 0,
+        st.ble_advertising ? 1 : 0,
+        st.ble_connected ? 1 : 0,
+        st.usb_mounted ? 1 : 0,
+        st.channel,
+        (uint8_t)st.notes_sent,
+        (uint8_t)(st.notes_sent >> 8),
+        st.ble_stage,
+        st.ble_error,
+    };
+    return uart_slave_send_framed_response(CMD_MIDI_STATUS, data, sizeof(data));
+}
+
 /* ── Beat pulse to Board A ────────────────────────────────── */
 esp_err_t uart_slave_c_send_beat(uint8_t step, uint8_t total_steps)
 {
@@ -279,6 +299,14 @@ static void print_rx_hex_dump(const uint8_t *buf, size_t len)
 
 /* ── Key-bitmask diffing state (for CMD_KEYPRESS_BITS) ────── */
 static uint16_t s_prev_key_mask = 0;
+/* When the previous bitmask frame arrived.  Board A stops sending the mask in
+ * modes that play notes one by one (Free Play, Looper, Sequencer, Turntable),
+ * so the baseline goes stale; the first frame after a gap must therefore be
+ * adopted, not diffed.  Otherwise every key that is down (or the Fn button
+ * being released as the mode changes) looks like a fresh press and the engine
+ * plays a note just because a mode was switched. */
+static int64_t  s_key_mask_last_us = 0;
+#define KEY_MASK_RESYNC_US 250000
 
 /* MIDI note map for 12 piano keys (C4–B4) — must mirror piano_keyboard.c */
 static const uint8_t s_key_note_map[12] = {
@@ -637,6 +665,7 @@ static void handle_command(const uint8_t *buf, int len)
     case CMD_ALL_NOTES_OFF:
         ESP_LOGD(TAG, "DISPATCH: ALL_NOTES_OFF");
         amy_bridge_all_notes_off();
+        midi_out_all_notes_off();   /* host must not keep hanging notes */
         break;
 
     case CMD_SET_SUSTAIN:
@@ -702,6 +731,15 @@ static void handle_command(const uint8_t *buf, int len)
     case CMD_KEYPRESS_BITS:
         if (len >= 3) {
             uint16_t mask = (uint16_t)buf[1] | ((uint16_t)buf[2] << 8);
+            int64_t now_us = esp_timer_get_time();
+            if (now_us - s_key_mask_last_us > KEY_MASK_RESYNC_US) {
+                /* Fresh stream (mode switch): take the current keys as the
+                 * baseline and play nothing. */
+                s_prev_key_mask = mask;
+                s_key_mask_last_us = now_us;
+                break;
+            }
+            s_key_mask_last_us = now_us;
             uint16_t changed = mask ^ s_prev_key_mask;
 
             if (changed != 0) {
@@ -1305,6 +1343,29 @@ static void handle_command(const uint8_t *buf, int len)
 
     case CMD_DJ_STATUS:
         uart_slave_send_dj_status();
+        break;
+
+    /* ── MIDI / USB Out ───────────────────────── */
+    case CMD_MIDI_CFG:
+        if (len >= 3) {
+            bool ble_on = (buf[1] & 0x01) != 0;
+            bool usb_on = (buf[1] & 0x02) != 0;
+            midi_out_set_channel(buf[2]);
+            midi_out_set_enabled(ble_on, usb_on);
+        }
+        break;
+
+    case CMD_MIDI_HID:
+        if (len >= 4) {
+            int8_t dx = (int8_t)buf[2];
+            int8_t dy = (int8_t)buf[3];
+            if (buf[1] == 0) midi_out_hid_scroll(dx, dy);
+            else             midi_out_hid_move(dx, dy);
+        }
+        break;
+
+    case CMD_MIDI_STATUS_REQ:
+        uart_slave_send_midi_status();
         break;
 
     /* ── Sequencer / Drum Commands ───────────── */

@@ -50,6 +50,42 @@ self-powered, but some USB devices still require 5 V on their VBUS pin as an
 attach/reference signal. To return to programming mode, toggle `USB-Audio` off
 from Board A, then reconnect the programming computer after Board C reboots.
 
+## MIDI / USB Out
+
+Board A's `MIDI / USB` page drives three modules on Board C:
+
+- `ble_midi.c` — BLE-MIDI (service 03B80E5A-EDE8-4B33-A751-6CE34EC4C700) and a
+  BLE HID mouse (0x1812) in one GATTS app. Advertising is connectable and
+  carries both UUIDs plus the mouse appearance, so a MIDI host and a PC can
+  both find the board. Bluedroid accepts **one primary service per attribute
+  table**, so MIDI and HID are registered as two tables (inst ids 0/1); the
+  tables are created at boot and advertising starts once a transport is
+  enabled (the `bt_antenna_test` beacon is suspended meanwhile).
+- `usb_midi_dev.c` — a class-compliant composite USB device (MIDI + HID mouse)
+  built with `espressif/esp_tinyusb` v3. It supplies its own device/configuration
+  descriptors (`TUD_MIDI_DESCRIPTOR` + `TUD_HID_DESCRIPTOR`, device class
+  MISC/IAD) and requires `CONFIG_TINYUSB_MIDI_COUNT=1` and
+  `CONFIG_TINYUSB_HID_COUNT=1` in sdkconfig.
+- `midi_out.c` — the fan-out. `amy_bridge_note_on()/note_off()` call it, so
+  every note the engine plays (keys, sequencer, drums via the note path) leaves
+  the board over whichever transports are enabled. Each note also mirrors a CC 1
+  (Modulation) with its velocity. `midi_out_hid_scroll()/hid_move()` feed the
+  knob-as-trackpad feature.
+
+### USB OTG is exclusive
+
+The ESP32-S3 has one OTG peripheral. `midi_out_usb_requested()` decides at boot
+whether `usb_audio_host_start()` (UAC microphone, host mode) runs or the MIDI
+device stack is installed. Enabling USB MIDI/HID from Board A persists the role,
+disables the audio host and reboots Board C; disabling reboots back. BLE works
+in either role.
+
+UART commands (see `core/uart_protocol_slave.h`): `CMD_MIDI_CFG` (flags +
+channel), `CMD_MIDI_CC`, `CMD_MIDI_HID` (knob motion), `CMD_MIDI_STATUS_REQ`
+and `CMD_MIDI_STATUS` (transport state, note counter, BLE bring-up stage and
+last error — the `stage`/`err` pair is what makes BLE problems visible on
+hardware whose own console is unavailable).
+
 ## DJ WAV decks
 
 Board C exposes two independent file-backed AMY PCM decks to Board A. Files are

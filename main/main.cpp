@@ -15,6 +15,7 @@
 #include "es8388_driver.h"
 #include "bt_antenna_test.h"
 #include "usb_audio_host.h"
+#include "midi_out.h"
 
 #include <stdio.h>
 #include "esp_timer.h"
@@ -183,10 +184,17 @@ extern "C" void app_main(void)
     amy_bridge_init();      /* allocates PSRAM for I2S DMA / audio buffers */
     uart_slave_c_init();
     bt_antenna_test_init(); /* low-duty broadcast only; no scan/poll task */
-    esp_err_t usb_ret = usb_audio_host_start();
-    if (usb_ret != ESP_OK) {
-        ESP_LOGE(TAG, "USB audio host unavailable: %s", esp_err_to_name(usb_ret));
+    /* The OTG is a single peripheral: either the audio host (USB mic) or the
+     * MIDI + HID device owns it, chosen by midi_out's persisted role. */
+    if (!midi_out_usb_requested()) {
+        esp_err_t usb_ret = usb_audio_host_start();
+        if (usb_ret != ESP_OK) {
+            ESP_LOGE(TAG, "USB audio host unavailable: %s",
+                     esp_err_to_name(usb_ret));
+        }
     }
+    /* BLE-MIDI / BLE-HID services + (when enabled) the USB device stack. */
+    midi_out_init();
 
     /* ── Headphone plug detection → Board A ──
      *  Stack 4096: uart_slave_send_framed_response() builds a frame buffer

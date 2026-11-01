@@ -1,5 +1,6 @@
 ## IDF Component Manager Manifest File
 dependencies:
-  idf: ">=5.5"
-  espressif/usb_host_uac: "1.5.0"
-  espressif/usb_host_hid: "^1.2.1"
+  idf: '>=5.5'
+  espressif/usb_host_uac: 1.5.0
+  espressif/usb_host_hid: ^1.2.1
+  espressif/esp_tinyusb: '*'

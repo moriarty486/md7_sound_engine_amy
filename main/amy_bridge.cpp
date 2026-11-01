@@ -6,6 +6,7 @@
  */
 
 #include "amy_bridge.h"
+#include "midi_out.h"
 #include "raw_pwr_test.h"   /* TEMPORARY raw output-power test */
 #include "mic_recorder.h"
 #include "es8388_driver.h"
@@ -2024,6 +2025,8 @@ void amy_bridge_sample_patch_update_tune(uint16_t slot)
 
 void amy_bridge_note_on(uint8_t note, uint8_t velocity)
 {
+    /* MIDI / USB Out: every note the engine plays leaves the board too. */
+    midi_out_note_on(note, velocity);
     if (s_patch_sampler_on) {
         /* WAV-as-patch: every key allocates one of the synth's voices —
          * AMY renders each note independently (true polyphony). */
@@ -2062,6 +2065,7 @@ void amy_bridge_note_on(uint8_t note, uint8_t velocity)
 
 void amy_bridge_note_off(uint8_t note)
 {
+    midi_out_note_off(note, 0);
     if (s_patch_sampler_on) {
         amy_event pe = amy_default_event();
         pe.synth     = PATCH_SAMPLER_SYNTH;

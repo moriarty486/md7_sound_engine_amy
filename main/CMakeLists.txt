@@ -14,6 +14,9 @@ idf_component_register(
         "bt_antenna_test.cpp"
         "usb_audio_host.c"
         "usb_headset_hid.c"
+        "usb_midi_dev.c"       # USB MIDI + HID device (composite)
+        "ble_midi.c"           # BLE-MIDI + BLE-HID GATT services
+        "midi_out.c"           # MIDI/HID fan-out + persisted role
         "es8388_driver.c"
         "es8388_bridge.cpp"
         # AMY synth engine (MIT, github.com/shorepine/amy)
@@ -51,6 +54,7 @@ idf_component_register(
         hal
         bt
         usb
+        esp_tinyusb
         usb_host_uac
         usb_host_hid
         esp_ringbuf

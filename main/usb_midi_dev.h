@@ -1,0 +1,40 @@
+/*
+ * usb_midi_dev.h — ESP32-S3 USB device: class-compliant MIDI + HID mouse
+ *
+ * The OTG peripheral can be a host (usb_audio_host) or a device, never both.
+ * Board C boots into this role only when the MIDI/USB page enabled it, and the
+ * selection is persisted by midi_out.c.
+ */
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "esp_err.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** Install the composite MIDI + HID device stack. */
+esp_err_t usb_midi_dev_start(void);
+
+/** Tear the device stack down (the port returns to usb_host / Serial-JTAG). */
+esp_err_t usb_midi_dev_stop(void);
+
+bool usb_midi_dev_is_installed(void);
+/** True while the host has configured usb_midi_dev (SetConfiguration). */
+bool usb_midi_dev_is_mounted(void);
+
+/** Queue USB-MIDI event packets (4 bytes each: CIN, status, data1, data2).
+ *  Ignored unless the host has the MIDI interface open. */
+void usb_midi_dev_write(const uint8_t *packets, size_t len);
+
+/** HID mouse report: relative motion, wheel and horizontal pan (-127..127).
+ *  Returned false when the host has not requested a report yet. */
+bool usb_midi_dev_hid_report(uint8_t buttons, int8_t x, int8_t y,
+                             int8_t wheel, int8_t pan);
+
+#ifdef __cplusplus
+}
+#endif

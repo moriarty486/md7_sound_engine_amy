@@ -56,3 +56,7 @@ CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
 # an unset CONFIG symbol does not compile there.  See README
 # "SD card filesystems".
 CONFIG_FATFS_USE_LABEL=y
+
+# USB MIDI + HID device classes (MIDI/USB Out page)
+CONFIG_TINYUSB_MIDI_COUNT=1
+CONFIG_TINYUSB_HID_COUNT=1
