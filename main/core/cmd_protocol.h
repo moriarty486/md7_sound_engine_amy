@@ -100,7 +100,10 @@ typedef enum {
 #define CMD_SET_PATTERN_LEN     0x4E  /* Board A→C: + len(1) — beat hook pattern length */
 
 /* ── SD Card / Sampler File Ops ───────────────── */
-#define CMD_SD_LIST             0x41  /* Board A→C: request file listing */
+#define CMD_SD_LIST             0x41  /* Board A→C: + [path_len(1)+path(N)] relative dir
+                                       * (no payload = card root); dirs flagged 0x04 */
+#define CMD_SD_MAKE_TEST        0x62  /* Board A→C: no payload — debug: create testdir +
+                                       * small test WAVs on the SD card (browser tests) */
 #define CMD_SD_LOAD             0x42  /* Board A→C: + bank(1) + filename(N) load sample */
 #define CMD_SD_LIST_RESP        0x43  /* Board C→A: file listing entry (see sd_card_bridge.h) */
 #define CMD_SD_LOAD_RESP        0x44  /* Board C→A: + bank(1) + result(1) + name(N) loaded confirmation */

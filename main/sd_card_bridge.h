@@ -56,15 +56,23 @@ bool sd_card_is_mounted(void);
 sdmmc_card_t *sd_card_handle(void);
 
 /**
- * List all .wav and .sf2 files in the root directory of the SD card.
+ * List a directory of the SD card (root when rel_path is NULL/"").
+ * Returns subdirectories (is_dir) plus .wav and .sf2 files.  rel_path is
+ * a RELATIVE path like "samples/drums" — no leading '/', no "..".
  *
+ * @param rel_path  Relative directory path ("" or NULL = card root)
  * @param entries   Output array, caller-allocated (SD_LIST_MAX_ENTRIES)
  * @param max_entries  Size of entries array
  * @param out_count    Number of entries actually filled
  * @return ESP_OK on success
  */
-esp_err_t sd_card_list_dir(sd_file_entry_t *entries, int max_entries,
-                           int *out_count);
+esp_err_t sd_card_list_dir(const char *rel_path, sd_file_entry_t *entries,
+                           int max_entries, int *out_count);
+
+/** Debug helper: create /sdcard/testdir (+ an empty subdir) and two small
+ *  test WAVs (root_tone.wav, testdir/sub_tone.wav) to exercise the
+ *  directory browser.  Existing files are overwritten. */
+esp_err_t sd_card_make_test_files(void);
 
 /**
  * Load a WAV file from SD card into a WAV bank (streamed from SD, not RAM).

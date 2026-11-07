@@ -37,10 +37,14 @@
 #define CMD_SET_HP_VOL          0x40  /* + vol_pct(1): headphone output volume 0-100 */
 
 /* ── SD Card / Sampler File Ops ───────────────── */
-#define CMD_SD_LIST             0x41  /* Board A→C: request file listing */
+#define CMD_SD_LIST             0x41  /* Board A→C: + [path_len(1)+path(N)] relative dir
+                                       * (no payload = card root); C→A answers with
+                                       * CMD_SD_LIST_RESP frames (dirs flagged 0x04) */
 #define CMD_SD_LOAD             0x42  /* Board A→C: + bank(1)+preset_idx(1)+fname_len(1)+fname(N) */
 #define CMD_SD_UNLOAD           0x63  /* Board A→C: + bank(1) — unload WAV bank (frees file+buffers) */
 #define CMD_SD_LIST_RESP        0x43  /* Board C→A: file listing entry */
+#define CMD_SD_MAKE_TEST        0x62  /* Board A→C: no payload — debug: create testdir +
+                                       * small test WAVs on the SD card (browser tests) */
 #define CMD_SD_LOAD_RESP        0x44  /* Board C→A: + bank(1)+result(1)+preset_cnt(1)+name_len(1)+name(N)+[pN_len(1)+pN_name(N)...] */
 #define CMD_SD_LIST_PRESETS     0x45  /* Board A→C: + fname_len(1)+fname(N) — list presets in SF2 */
 #define CMD_SD_LIST_PRESETS_RESP 0x46 /* Board C→A: + total(1)+[file_idx(1)+name_len(1)+name(N)...] */

@@ -26,6 +26,7 @@ extern "C" {
 #include <string.h>
 #include <stdio.h>
 #include <errno.h>
+#include <math.h>
 #include <sys/stat.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -250,49 +251,123 @@ static bool is_sf2_ext(const char *name) {
     return e && (strcasecmp(e, ".sf2") == 0);
 }
 
-esp_err_t sd_card_list_dir(sd_file_entry_t *entries, int max_entries,
-                           int *out_count)
+/* Relative SD path validation: "" = root, else "dir/sub/file.wav".
+ * Rejects absolute paths, "..", drive markers and over-long names so a
+ * path from Board A can never escape /sdcard. */
+static bool rel_path_ok(const char *p)
+{
+    if (!p) return true;
+    if (p[0] == '/') return false;
+    if (strstr(p, "..")) return false;
+    if (strchr(p, ':')) return false;
+    return strlen(p) < 96;
+}
+
+esp_err_t sd_card_list_dir(const char *rel_path, sd_file_entry_t *entries,
+                           int max_entries, int *out_count)
 {
     if (!s_sd_mounted || !out_count) return ESP_FAIL;
     *out_count = 0;
 
-    DIR *dir = opendir("/sdcard");
+    /* Build the directory path: "" = card root, else /sdcard/<rel>. */
+    char base[128];
+    if (rel_path && rel_path[0]) {
+        if (!rel_path_ok(rel_path)) return ESP_ERR_INVALID_ARG;
+        snprintf(base, sizeof(base), "/sdcard/%s", rel_path);
+        size_t bl = strlen(base);
+        if (bl && base[bl - 1] == '/') base[bl - 1] = '\0';
+    } else {
+        snprintf(base, sizeof(base), "/sdcard");
+    }
+
+    DIR *dir = opendir(base);
     if (!dir) return ESP_FAIL;
 
     struct dirent *de;
     while ((de = readdir(dir)) && *out_count < max_entries) {
-        if (de->d_type != DT_REG) continue;
         const char *name = de->d_name;
         if (name[0] == '.') continue;  /* ._ AppleDouble and other hidden metadata */
-        if (!is_wav_ext(name) && !is_sf2_ext(name)) continue;
         if (strlen(name) >= SD_MAX_FILENAME) {
             ESP_LOGW(SD_TAG, "Skipping filename over 120 bytes: %s", name);
             continue;
         }
 
         char full[256];
-        snprintf(full, sizeof(full), "/sdcard/%s", name);
+        snprintf(full, sizeof(full), "%s/%s", base, name);
         struct stat st;
         if (stat(full, &st) != 0) continue;
+        bool isdir = S_ISDIR(st.st_mode);
+        /* Directories always list; files only when WAV/SF2 */
+        if (!isdir && !is_wav_ext(name) && !is_sf2_ext(name)) continue;
 
         sd_file_entry_t *e = &entries[*out_count];
         strncpy(e->name, name, SD_MAX_FILENAME - 1);
         e->name[SD_MAX_FILENAME - 1] = '\0';
-        e->size = st.st_size;
-        e->is_dir = false;
-        e->is_wav = is_wav_ext(name);
-        e->is_sf2 = is_sf2_ext(name);
+        e->size = isdir ? 0 : st.st_size;
+        e->is_dir = isdir;
+        e->is_wav = !isdir && is_wav_ext(name);
+        e->is_sf2 = !isdir && is_sf2_ext(name);
         (*out_count)++;
     }
     closedir(dir);
     return ESP_OK;
 }
 
+/* ── Debug: SD test content (directory-browser testing) ── */
+static esp_err_t write_test_wav(const char *path, uint32_t rate,
+                                uint16_t freq, float secs)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        ESP_LOGE(SD_TAG, "test wav: open %s failed (%s)", path, strerror(errno));
+        return ESP_FAIL;
+    }
+    uint32_t frames = (uint32_t)((float)rate * secs);
+    uint32_t data_bytes = frames * 2u;
+    uint8_t h[44];
+    memcpy(h, "RIFF", 4);
+    uint32_t riff = 36u + data_bytes;
+    memcpy(h + 4, &riff, 4);
+    memcpy(h + 8, "WAVEfmt ", 8);
+    uint32_t fmtsz = 16;
+    memcpy(h + 16, &fmtsz, 4);
+    uint16_t pcm = 1, ch = 1, ba = 2, bits = 16;
+    memcpy(h + 20, &pcm, 2);
+    memcpy(h + 22, &ch, 2);
+    memcpy(h + 24, &rate, 4);
+    uint32_t br = rate * 2u;
+    memcpy(h + 28, &br, 4);
+    memcpy(h + 32, &ba, 2);
+    memcpy(h + 34, &bits, 2);
+    memcpy(h + 36, "data", 4);
+    memcpy(h + 40, &data_bytes, 4);
+    bool ok = fwrite(h, 1, 44, f) == 44;
+    for (uint32_t i = 0; ok && i < frames; i++) {
+        float t = (float)i / (float)rate;
+        int16_t s = (int16_t)(12000.0f * sinf(6.2831853f * (float)freq * t));
+        if (fwrite(&s, 1, 2, f) != 2) ok = false;
+    }
+    fclose(f);
+    if (ok) ESP_LOGI(SD_TAG, "test wav: wrote %s (%u frames)", path, frames);
+    return ok ? ESP_OK : ESP_FAIL;
+}
+
+esp_err_t sd_card_make_test_files(void)
+{
+    if (!s_sd_mounted) return ESP_FAIL;
+    mkdir("/sdcard/testdir", 0777);          /* exists = fine */
+    mkdir("/sdcard/testdir/empty", 0777);    /* shows an empty folder */
+    esp_err_t r1 = write_test_wav("/sdcard/root_tone.wav", 48000, 440, 0.6f);
+    esp_err_t r2 = write_test_wav("/sdcard/testdir/sub_tone.wav", 48000, 660, 0.6f);
+    ESP_LOGI(SD_TAG, "Test files: root=%d sub=%d", (int)r1, (int)r2);
+    return (r1 == ESP_OK && r2 == ESP_OK) ? ESP_OK : ESP_FAIL;
+}
+
 /* ── WAV FILE PRESETS ── */
 esp_err_t sd_card_load_dj_wav(const char *filename, uint8_t bank)
 {
     if (!s_sd_mounted || !filename || bank >= SD_WAV_BANKS) return ESP_ERR_INVALID_ARG;
-    if (strstr(filename, "..") || strchr(filename, '/')) return ESP_ERR_INVALID_ARG;
+    if (!filename[0] || !rel_path_ok(filename)) return ESP_ERR_INVALID_ARG;
     if (!is_wav_ext(filename)) return ESP_ERR_NOT_SUPPORTED;
 
     char path[sizeof(amy_global.transfer_filename)];
@@ -402,8 +477,8 @@ static esp_err_t wav_parse_stream(FILE *f, uint32_t *data_off, uint32_t *data_si
 
 static bool wav_name_ok(const char *filename)
 {
-    return filename && filename[0] && !strstr(filename, "..") &&
-           !strchr(filename, '/') && is_wav_ext(filename);
+    return filename && filename[0] && rel_path_ok(filename) &&
+           is_wav_ext(filename);
 }
 
 /* Probe a root-directory WAV: parse its header only (no bank, no stream

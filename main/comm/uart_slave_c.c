@@ -814,9 +814,25 @@ static void handle_command(const uint8_t *buf, int len)
         }
         break;
 
+    /* Debug: create testdir + two small test WAVs on the SD card */
+    case CMD_SD_MAKE_TEST:
+        ESP_LOGI(TAG, "DISPATCH: SD_MAKE_TEST");
+        sd_card_make_test_files();
+        break;
+
     /* ── SD Card File Operations ────────────────── */
     case CMD_SD_LIST: {
-        ESP_LOGI(TAG, "DISPATCH: SD_LIST — scanning /sdcard");
+        /* Optional payload: [path_len(1)][path(N)] — relative directory
+         * (empty = card root).  Absent payload = root (legacy callers). */
+        char path[96] = {0};
+        if (len >= 2) {
+            uint8_t pl = buf[1];
+            if (pl > 0 && (int)(2 + pl) <= len && pl < (int)sizeof(path)) {
+                memcpy(path, &buf[2], pl);
+                path[pl] = '\0';
+            }
+        }
+        ESP_LOGI(TAG, "DISPATCH: SD_LIST — scanning /sdcard/%s", path);
         /* Heap-allocate — the array is ~2.3 KB, too large for
          * the RX task stack even at 12 KiB alongside File I/O. */
         sd_file_entry_t *entries = malloc(sizeof(sd_file_entry_t)
@@ -824,7 +840,7 @@ static void handle_command(const uint8_t *buf, int len)
         int count = 0;
         esp_err_t ret = ESP_ERR_NO_MEM;
         if (entries) {
-            ret = sd_card_list_dir(entries, SD_LIST_MAX_ENTRIES, &count);
+            ret = sd_card_list_dir(path, entries, SD_LIST_MAX_ENTRIES, &count);
         } else {
             ESP_LOGE(TAG, "SD_LIST: out of memory for file list");
         }
