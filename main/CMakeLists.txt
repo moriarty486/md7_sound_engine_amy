@@ -64,6 +64,7 @@ idf_component_register(
         sdmmc
         vfs
         json
+        md7_protocol
 )
 
 # ── exFAT + GPT support in FatFs ─────────────────────────────────────

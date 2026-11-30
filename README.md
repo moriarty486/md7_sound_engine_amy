@@ -80,7 +80,7 @@ device stack is installed. Enabling USB MIDI/HID from Board A persists the role,
 disables the audio host and reboots Board C; disabling reboots back. BLE works
 in either role.
 
-UART commands (see `core/uart_protocol_slave.h`): `CMD_MIDI_CFG` (flags +
+UART commands (see `md7_protocol.h` in the shared `md7_protocol` component): `CMD_MIDI_CFG` (flags +
 channel), `CMD_MIDI_CC`, `CMD_MIDI_HID` (knob motion), `CMD_MIDI_STATUS_REQ`
 and `CMD_MIDI_STATUS` (transport state, note counter, BLE bring-up stage and
 last error — the `stage`/`err` pair is what makes BLE problems visible on

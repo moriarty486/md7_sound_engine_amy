@@ -5,7 +5,10 @@
  * Uses I2C bus (initialized in amy_bridge.cpp).
  */
 #include "es8388_driver.h"
+#include "pin_config_c.h"
 #include <cmath>   /* std::lround in volume_to_out1_reg */
+#include "driver/gpio.h"
+#include "nvs.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -34,10 +37,42 @@ static uint8_t s_speaker_pct = 80;
 static uint8_t s_headphone_pct = 60;
 static bool s_headphone_active;
 static bool s_playback_started;
+/* Dual output: keep the speaker alive while headphones are plugged.  Board A
+ * owns the switch and pushes it at boot and on every change; the local NVS
+ * copy below only covers a Board C reboot with no Board A restart. */
+static bool s_dual_out;
+static bool s_dual_out_known;   /* Board A pushed it, or NVS restored it */
+
+/* Board A owns the Dual Out setting and replays it at boot, but Board C also
+ * persists it: toggling USB-Audio reboots C on its own, and without a local
+ * copy the speaker would revert to muted-while-plugged until Board A restarts.
+ * Same namespace/key style as usb_audio_host.c. */
+#define DUAL_OUT_NVS_NAMESPACE "system"
+#define DUAL_OUT_NVS_KEY       "dual_out"
 
 static esp_err_t es8388_wr(uint8_t reg, uint8_t val)
 {
     return es8388_write_register(reg, val);
+}
+
+static bool dual_out_nvs_load(void)
+{
+    nvs_handle_t handle;
+    uint8_t enabled = 0;
+    if (nvs_open(DUAL_OUT_NVS_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) {
+        nvs_get_u8(handle, DUAL_OUT_NVS_KEY, &enabled);
+        nvs_close(handle);
+    }
+    return enabled != 0;
+}
+
+static void dual_out_nvs_save(bool enabled)
+{
+    nvs_handle_t handle;
+    if (nvs_open(DUAL_OUT_NVS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) return;
+    nvs_set_u8(handle, DUAL_OUT_NVS_KEY, enabled ? 1 : 0);
+    nvs_commit(handle);
+    nvs_close(handle);
 }
 
 static SemaphoreHandle_t codec_mutex(void)
@@ -77,6 +112,25 @@ static constexpr uint8_t volume_to_out1_reg(uint8_t pct)
 static_assert(volume_to_out1_reg(0) == ES8388_OUT1_MIN, "0% must select minimum OUT1 gain");
 static_assert(volume_to_out1_reg(100) == ES8388_OUT1_MAX, "100% must select maximum OUT1 gain");
 
+/* Dual output drives the speaker amplifier from the same jack decision as the
+ * codec path, so the amp has to follow a settings change immediately (not on
+ * the next plug event) — hence it lives here.  A 5 ms settle before enabling
+ * keeps the original unplug sequence: write the OUT2 gain first, let the codec
+ * settle, then unmute the amp, which avoids a pop. */
+static void apply_output_gate_locked(void)
+{
+    const bool want_amp = s_dual_out || !s_headphone_active;
+    static bool s_amp_on = false;
+    static bool s_pin_ready = false;
+    if (!s_pin_ready) {
+        gpio_set_direction(PIN_AMP_EN, GPIO_MODE_OUTPUT);
+        s_pin_ready = true;
+    }
+    if (want_amp && !s_amp_on) vTaskDelay(pdMS_TO_TICKS(5));
+    gpio_set_level(PIN_AMP_EN, want_amp ? 1 : 0);
+    s_amp_on = want_amp;
+}
+
 /*
  * DIGITAL VOLUME INVARIANT
  * ------------------------
@@ -99,29 +153,36 @@ static void apply_active_volume_locked(void)
     ret |= es8388_wr(ES8388_DACCONTROL4, muted ? 0xC0 : 0x00);   /* 0 dB */
     ret |= es8388_wr(ES8388_DACCONTROL5, muted ? 0xC0 : 0x00);   /* 0 dB */
 
-    if (s_headphone_active) {
-        const uint8_t out1_reg = volume_to_out1_reg(pct);
+    /* Both stages are written from the ACTIVE path's percentage.  A dual-out
+     * speaker on its own cached level would jump to whatever it last held the
+     * moment the amp came up, while the nav knob moved only the headphones —
+     * one knob has to own everything the user hears.  OUT2 still passes
+     * through volume_to_out2_reg(), so the ceiling above always applies. */
+    const bool want_out1 = s_headphone_active || s_dual_out;
+    const bool want_out2 = !s_headphone_active || s_dual_out;
+    const uint8_t out1_reg = volume_to_out1_reg(pct);
+    const uint8_t out2_reg = volume_to_out2_reg(pct);
+    if (want_out1) {
         ret |= es8388_wr(ES8388_DACCONTROL24, out1_reg);
         ret |= es8388_wr(ES8388_DACCONTROL25, out1_reg);
-    } else {
+    }
+    if (want_out2) {
         /* Speaker: attenuate the analogue stage, never past the ceiling. */
-        const uint8_t out2_reg = volume_to_out2_reg(pct);
         ret |= es8388_wr(ES8388_DACCONTROL26, out2_reg);
         ret |= es8388_wr(ES8388_DACCONTROL27, out2_reg);
     }
+    apply_output_gate_locked();
     if (!muted) ret |= es8388_wr(ES8388_DACCONTROL3, ES8388_DAC_ACTIVE);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Volume update failed: %s", esp_err_to_name(ret));
     } else {
         /* Log the applied path once per change: the DAC number here must
          * always be 0.0 dB (or "muted"), which is the invariant above. */
-        ESP_LOGI(TAG, "volume path: %s %u%%%s → DAC digital %s, %s=0x%02X",
-                 s_headphone_active ? "headphone" : "speaker", pct,
+        ESP_LOGI(TAG, "volume path: %s%s %u%%%s → DAC digital %s, OUT1=0x%02X OUT2=0x%02X",
+                 s_headphone_active ? "headphone" : "speaker",
+                 s_dual_out ? "+dual" : "", pct,
                  muted ? " (muted)" : "",
-                 muted ? "-96 dB" : "0.0 dB",
-                 s_headphone_active ? "OUT1" : "OUT2",
-                 s_headphone_active ? volume_to_out1_reg(pct)
-                                    : volume_to_out2_reg(pct));
+                 muted ? "-96 dB" : "0.0 dB", out1_reg, out2_reg);
     }
 }
 
@@ -133,7 +194,9 @@ void es8388_set_speaker_vol(uint8_t pct)
     SemaphoreHandle_t mutex = codec_mutex();
     if (!mutex || xSemaphoreTake(mutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
     s_speaker_pct = pct;
-    if (!s_headphone_active) apply_active_volume_locked();
+    /* Dual output writes OUT2 too, so apply whenever the speaker is audible
+     * rather than only when the headphones are out. */
+    if (!s_headphone_active || s_dual_out) apply_active_volume_locked();
     xSemaphoreGive(mutex);
     ESP_LOGI(TAG, "SPK volume: %u%% → OUT2=0x%02X (DAC digital 0 dB)",
              pct, volume_to_out2_reg(pct));
@@ -145,8 +208,8 @@ void es8388_set_hp_vol(uint8_t pct)
     SemaphoreHandle_t mutex = codec_mutex();
     if (!mutex || xSemaphoreTake(mutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
     s_headphone_pct = pct;
-    bool applied = s_headphone_active;
-    if (s_headphone_active) apply_active_volume_locked();
+    bool applied = s_headphone_active || s_dual_out;
+    if (applied) apply_active_volume_locked();
     xSemaphoreGive(mutex);
     ESP_LOGI(TAG, "HP volume: %u%% (OUT1=0x%02x%s)%s", pct,
              volume_to_out1_reg(pct), pct == 0 ? ", muted" : "",
@@ -160,6 +223,42 @@ void es8388_set_headphone_active(bool active)
     s_headphone_active = active;
     apply_active_volume_locked();
     xSemaphoreGive(mutex);
+}
+
+void es8388_set_dual_out(bool enabled)
+{
+    SemaphoreHandle_t mutex = codec_mutex();
+    if (!mutex || xSemaphoreTake(mutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
+    bool changed = (s_dual_out != enabled);
+    s_dual_out = enabled;
+    s_dual_out_known = true;
+    apply_active_volume_locked();
+    xSemaphoreGive(mutex);
+    if (changed) {
+        dual_out_nvs_save(enabled);
+        ESP_LOGI(TAG, "Dual output %s — speaker %s with headphones",
+                 enabled ? "ON" : "OFF",
+                 enabled ? "stays on" : "mutes");
+    }
+}
+
+void es8388_dual_out_init(void)
+{
+    /* Board A can beat this to the punch with a boot-time push; its value
+     * wins, so don't clobber it with the stored copy. */
+    if (s_dual_out_known) {
+        ESP_LOGI(TAG, "Dual output: %s (pushed by Board A)",
+                 s_dual_out ? "ON" : "OFF");
+        return;
+    }
+    s_dual_out = dual_out_nvs_load();
+    s_dual_out_known = true;
+    ESP_LOGI(TAG, "Dual output: %s (restored)", s_dual_out ? "ON" : "OFF");
+}
+
+bool es8388_get_dual_out(void)
+{
+    return s_dual_out;
 }
 
 uint8_t es8388_get_speaker_vol(void)

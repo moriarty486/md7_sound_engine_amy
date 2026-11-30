@@ -14,7 +14,7 @@
 #include "load_info.h"
 #include "usb_audio_host.h"
 #include "pin_config_c.h"
-#include "core/uart_protocol_slave.h"   /* PARAM_* ids for the AUX3 settings */
+#include "md7_protocol.h"   /* PARAM_* ids for the AUX3 settings */
 
 extern "C" {
 #include "amy/amy.h"
@@ -230,7 +230,8 @@ static void es8388_start_outputs_muted(void)
  *     256: dpwe piano (synth 0, interpolated partials, 4 voices)
  *     257: amyboard default (synth 0, 4 voices)
  */
-#define NUM_PATCHES 258
+/* NUM_PATCHES comes from md7_protocol.h — Board A hard-codes the same bank
+ * size, so the two must never diverge. */
 
 /* Short display names for UART status/debug */
 static const char *s_patch_name(uint16_t fx_id) {

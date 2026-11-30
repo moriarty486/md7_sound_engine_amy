@@ -48,8 +48,9 @@ static void audio_power_prepare(void) {
 }
 
 /* ─── Headphone detect task: report to Board A on change + 1s heartbeat ──
- *  Also switches the speaker amp (PIN_AMP_EN) off while headphones are
- *  plugged in and back on when they are removed.
+ *  The speaker amp (PIN_AMP_EN) follows the jack state inside
+ *  es8388_set_headphone_active() — including the Dual Out setting, which
+ *  keeps it enabled while headphones are plugged.
  *  PIN_HP_DET is analog (GPIO2 = ADC1_CH1): voltage < 3.0 V means plugged. */
 static void hp_detect_task(void *param) {
     adc_oneshot_unit_handle_t adc_unit = NULL;
@@ -109,8 +110,8 @@ static void hp_detect_task(void *param) {
      * this analog pin set the state, and the change-only task could then
      * never correct it — the HP volume path stayed inactive while A was
      * told headphones were plugged, so nav volume did nothing.) */
+    es8388_dual_out_init();   /* persisted setting, before the first gate */
     es8388_set_headphone_active(last_plugged);
-    gpio_set_level(PIN_AMP_EN, last_plugged ? 0 : 1);
     uart_slave_c_send_hp_status(last_plugged ? 1 : 0);
     uint32_t last_sent_ms = (uint32_t)(esp_timer_get_time() / 1000);
     while (1) {
@@ -119,14 +120,9 @@ static void hp_detect_task(void *param) {
         if (plugged != last_plugged) {
             last_plugged = plugged;
             last_sent_ms = now_ms;
-            if (plugged) gpio_set_level(PIN_AMP_EN, 0);
             es8388_set_headphone_active(plugged);
-            if (!plugged) {
-                vTaskDelay(pdMS_TO_TICKS(5));
-                gpio_set_level(PIN_AMP_EN, 1);
-            }
             ESP_LOGI(TAG, "HP %s → amp %s", plugged ? "plugged" : "unplugged",
-                     plugged ? "OFF" : "ON");
+                     (plugged && !es8388_get_dual_out()) ? "OFF" : "ON");
             uart_slave_c_send_hp_status(plugged ? 1 : 0);
         } else if ((now_ms - last_sent_ms) >= 1000) {
             last_sent_ms = now_ms;

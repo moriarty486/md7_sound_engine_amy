@@ -34,6 +34,17 @@ void es8388_set_hp_vol(uint8_t pct);
 /** Select and apply the cached speaker or headphone volume path. */
 void es8388_set_headphone_active(bool active);
 
+/** Dual output: when enabled the speaker amplifier stays on and OUT2 is
+ *  driven alongside OUT1 while headphones are plugged, so both outputs play.
+ *  Disabled (default) restores the exclusive speaker-or-headphone behaviour.
+ *  Board A owns the persisted setting and pushes it at boot and on change. */
+void es8388_set_dual_out(bool enabled);
+bool es8388_get_dual_out(void);
+
+/** Restore the persisted Dual Out setting (NVS) before the jack task applies
+ *  the first plug state.  Board A pushes the authoritative value later. */
+void es8388_dual_out_init(void);
+
 /** Last volumes pushed by Board A (0–100) — saved/restored by the factory
  *  speaker test so the tone plays at a known level. */
 uint8_t es8388_get_speaker_vol(void);

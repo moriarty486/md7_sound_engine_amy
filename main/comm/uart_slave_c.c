@@ -4,8 +4,8 @@
  * Replaces the former I²C slave.  Board A now sends framed packets
  * over UART2 at 115200 baud using the same GPIOs (39=RX, 38=TX).
  *
- * Frame format: see uart_frame.h.
- * Protocol: see uart_protocol_slave.h.
+ * Frame format: see md7_uart_frame.h.
+ * Protocol: see md7_protocol.h (shared component).
  *   CMD_NOTE_ON        0x30  + note(1) + velocity(1)
  *   CMD_NOTE_OFF       0x31  + note(1) + velocity(1)
  *   CMD_SET_PARAM      0x33  + param_id(1) + value(1)
@@ -28,9 +28,9 @@
 #include <string.h>
 #include <math.h>
 
-/* Shared protocol definitions (mirror of cmd_protocol.h from Board A) */
-#include "../core/uart_protocol_slave.h"
-#include "../core/uart_frame.h"
+/* Shared protocol — the one md7_protocol.h all three boards build */
+#include "md7_protocol.h"
+#include "md7_uart_frame.h"
 
 /* Board C pin definitions */
 #include "../pin_config_c.h"
@@ -79,7 +79,7 @@ static bool s_wave_stream_enabled = false;
 static uint8_t s_wave_tx[128];
 
 /* ── Frame buffer sizing ─────────────────────────────────── */
-/* UART_FRAME_MAX_TOTAL from uart_frame.h */
+/* UART_FRAME_MAX_TOTAL from md7_uart_frame.h */
 
 /* ── Track driver state ──────────────────────────────────── */
 static bool s_initialised = false;
@@ -795,6 +795,13 @@ static void handle_command(const uint8_t *buf, int len)
         if (len >= 2) {
             ESP_LOGI(TAG, "DISPATCH: SET_HP_VOL  pct=%d", buf[1]);
             es8388_set_hp_vol(buf[1]);
+        }
+        break;
+
+    case CMD_SET_DUAL_OUT:
+        if (len >= 2) {
+            ESP_LOGI(TAG, "DISPATCH: SET_DUAL_OUT enabled=%d", buf[1]);
+            es8388_set_dual_out(buf[1] != 0);
         }
         break;
 
