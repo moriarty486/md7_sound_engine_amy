@@ -29,6 +29,7 @@
 #include <math.h>
 
 /* Shared protocol — the one md7_protocol.h all three boards build */
+#include "fw_version.h"
 #include "md7_protocol.h"
 #include "md7_uart_frame.h"
 
@@ -1529,6 +1530,15 @@ static void handle_command(const uint8_t *buf, int len)
             uart_slave_send_framed_response(CMD_UART_TEST_ACK, &buf[1], (uint8_t)(len - 1));
         }
         break;
+
+    case CMD_FW_VERSION: {
+        /* Identifies this board on Board A's diagnostics page. */
+        uint8_t ver[3] = { FW_VERSION_MAJOR, FW_VERSION_MINOR,
+                           FW_VERSION_PATCH };
+        ESP_LOGI(TAG, "FW_VERSION → %u.%u.%u", ver[0], ver[1], ver[2]);
+        uart_slave_send_framed_response(CMD_FW_VERSION, ver, sizeof(ver));
+        break;
+    }
 
     case CMD_DIAG_CODEC: {
         /* Factory codec check: read back a fixed register set so Board A can

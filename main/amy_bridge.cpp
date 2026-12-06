@@ -450,7 +450,26 @@ static float s_dj_disc_cdeg[DJ_DECK_COUNT];
 static uint32_t s_dj_disc_anchor_frame[DJ_DECK_COUNT];
 /* Latched at the first position report after transport, not at transport. */
 static bool s_dj_disc_anchor_pending[DJ_DECK_COUNT];
-#define DJ_RATE_MAX_PERMILLE 2500
+/* Playback speed ceiling.  A hard flick of a 33 1/3 disc passes 2.5x easily,
+ * and past the clamp the position servo is suspended (below), so the audio
+ * stops tracking the platter.  3x was measured to keep the stream fed; 4x also
+ * tracked but the PCM player has no anti-alias filter, so it sounded audibly
+ * grittier near the ceiling. */
+#define DJ_RATE_MAX_PERMILLE 3000
+/* Gain ramp on the two transport edges.  reset_osc drops the deck's gain to
+ * zero in a single sample, which is the pop heard after a scrubbed disc has
+ * been still for Board A's TT_STOP_DWELL_US (it sends rate 0 then) and again
+ * on every re-trigger after that.  Fading out and ramping back in removes
+ * both discontinuities. */
+#define DJ_STOP_FADE_MS  12
+#define DJ_START_FADE_MS  5
+/* Reverse is capped lower on purpose.  Forward playback reads forward in small
+ * blocks, but reverse consumes a whole read-ahead chunk (PCM_REVERSE_CHUNK_FRAMES)
+ * per pass and must block for a backward seek+read to refill it — at 4x those
+ * refills come faster than the I2S ring can absorb them and the DAC starves
+ * (measured 154 blocks/s vs the 187.5 ideal, i.e. constant crackle), so reverse
+ * stays at 2.5x while forward runs at 3x. */
+#define DJ_REVERSE_MAX_PERMILLE 2500
 /* Position is pulled back onto the disc once the error exceeds ~30 ms of
  * audio; below that the rate-following is already close enough. */
 #define DJ_POS_CORRECT_DIVISOR 33
@@ -553,6 +572,9 @@ static void dj_reset_deck(uint8_t deck)
     s_dj_rate_parked[deck] = false;
     s_dj_rate_permille[deck] = 0;   /* rate must be re-applied on restart */
 }
+
+/* Defined next to dj_deck_is_audible(); used by the transport below. */
+static void dj_deck_stop(uint8_t deck);
 
 /* ── Initialisation ───────────────────────────── */
 
@@ -2327,7 +2349,7 @@ void amy_bridge_dj_transport(uint8_t deck, bool playing)
         printf("[DJDBG] d%u transport OFF\n", deck);
         s_dj_rate_parked[deck] = false;
         s_dj_disc_anchor_pending[deck] = false;
-        dj_reset_deck(deck);
+        dj_deck_stop(deck);
         return;
     }
     if (!s_dj_loaded[deck]) return;
@@ -2353,6 +2375,12 @@ void amy_bridge_dj_transport(uint8_t deck, bool playing)
     event.time = amy_sysclock() + 1;
     dj_configure_deck_event(&event, deck);
     event.velocity = 1.0f;
+    /* Ramp in: dj_deck_stop() leaves the gain at zero, and stepping it back
+     * up in one sample is as audible as the stop used to be. */
+    event.eg0_times[0]  = DJ_START_FADE_MS;
+    event.eg0_values[0] = 1.0f;
+    event.eg0_times[1]  = 0;
+    event.eg0_values[1] = 1.0f;
     amy_add_event(&event);
     s_dj_rate_parked[deck] = false;
     s_dj_playing[deck] = true;
@@ -2414,13 +2442,39 @@ static bool dj_deck_is_audible(uint8_t deck)
     return synth[osc] != NULL && synth[osc]->status == SYNTH_AUDIBLE;
 }
 
+/* Stop the deck without cutting the waveform.  The oscillator is faded to
+ * silence and then left alive (holding its read position) instead of being
+ * reset: the reset is deferred to the next transport start, where it is
+ * already at zero gain and therefore inaudible.  Resetting here is what
+ * clicked whenever a scrub settled or a deck was paused mid-sample. */
+static void dj_deck_stop(uint8_t deck)
+{
+    if (!dj_deck_is_audible(deck)) {
+        dj_reset_deck(deck);
+        return;
+    }
+    amy_event fade = amy_default_event();
+    fade.osc = DJ_DECK_OSC_BASE + deck;
+    fade.eg0_times[0]  = DJ_STOP_FADE_MS;
+    fade.eg0_values[0] = 0.0f;
+    fade.eg0_times[1]  = 0;              /* hold the final value */
+    fade.eg0_values[1] = 0.0f;
+    amy_add_event(&fade);
+    dj_apply_rate(deck, 0);              /* freeze the read position */
+    s_dj_playing[deck]       = false;
+    s_dj_rate_parked[deck]   = false;
+    s_dj_rate_permille[deck] = 0;
+}
+
 void amy_bridge_dj_set_rate(uint8_t deck, int16_t rate_permille)
 {
     if (deck >= DJ_DECK_COUNT || !s_dj_loaded[deck]) return;
 
     int8_t direction = (rate_permille < 0) ? -1 : 1;
     int16_t speed = (rate_permille < 0) ? (int16_t)(-rate_permille) : rate_permille;
-    if (speed > DJ_RATE_MAX_PERMILLE) speed = DJ_RATE_MAX_PERMILLE;
+    const int16_t limit = (direction < 0) ? DJ_REVERSE_MAX_PERMILLE
+                                          : DJ_RATE_MAX_PERMILLE;
+    if (speed > limit) speed = limit;
 
     if (speed == 0) {
         /* Platter stopped: freeze the audio, keep the file position.  A later
@@ -2512,7 +2566,15 @@ void amy_bridge_dj_apply_position(uint8_t deck, int32_t delta_centidegrees)
      * when the disc is spun very fast.  Keep accumulating travel (s_dj_disc_
      * cdeg above stays true) and let the resync happen once, from the full
      * error, when the spin comes back into range. */
-    if (s_dj_rate_permille[deck] >= DJ_RATE_MAX_PERMILLE) {
+    /* Must use the SAME ceiling the rate was clamped to for this direction:
+     * comparing a reverse-clamped disc against the forward ceiling would
+     * leave the servo live at the clamp, and every report then drags the
+     * stream forward — measured as a 16% DAC starvation during hard
+     * back-spin. */
+    const int16_t susp_limit = (s_dj_direction[deck] < 0)
+                                   ? DJ_REVERSE_MAX_PERMILLE
+                                   : DJ_RATE_MAX_PERMILLE;
+    if (s_dj_rate_permille[deck] >= susp_limit) {
         dj_debug_log(deck, esp_timer_get_time(), delta_centidegrees, expected,
                      current, sample_rate);
         return;
