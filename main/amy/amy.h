@@ -1116,6 +1116,9 @@ extern const int16_t *pcm_get_sample_ram_for_preset(uint16_t preset_number, uint
 extern int pcm_load_file();
 int pcm_seek_file_preset(uint16_t preset_number, uint32_t frame);
 int pcm_set_file_direction(uint16_t preset_number, int8_t direction);
+/** Longest backward refill stall seen (us) — sets the minimum I2S ring depth. */
+int64_t pcm_reverse_refill_max_us(void);
+
 int pcm_get_file_progress(uint16_t preset_number, uint32_t *current_frame,
                           uint32_t *total_frames, uint32_t *sample_rate);
 int pcm_get_file_info(uint16_t preset_number, uint32_t *sample_rate,

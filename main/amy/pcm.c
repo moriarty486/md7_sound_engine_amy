@@ -2,6 +2,7 @@
 
 #include "amy.h"
 #include "transfer.h"
+#include "esp_timer.h"      /* reverse-refill stall measurement */
 #include <stdatomic.h>
 
 #ifdef __EMSCRIPTEN__
@@ -155,6 +156,14 @@ void pcm_deinit() {
  * ~28 ms refill buys ~340 ms of audio at 48 kHz (~64 blocks), so the cost
  * drops to a few percent of the render task instead of saturating it. */
 #define PCM_REVERSE_CHUNK_FRAMES (AMY_BLOCK_SIZE * 64)
+
+/* Longest backward refill seen, in microseconds.  That stall is the reason the
+ * I2S ring has to be deep (see LOCAL_I2S_DMA_DESC_NUM in amy_bridge.cpp): the
+ * DAC must keep playing through it.  Exposed so the depth is chosen from a
+ * measurement instead of an estimate. */
+static volatile int64_t s_rev_refill_max_us;
+
+int64_t pcm_reverse_refill_max_us(void) { return s_rev_refill_max_us; }
 
 static void fclose_if_file(memorypcm_preset_t *preset) {
     if (preset == NULL) {
@@ -349,6 +358,7 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                 bool have = preset->rev_valid && here <= preset->rev_hi &&
                             (preset->rev_hi - here) + frames_needed <= preset->rev_frames;
                 if (!have) {
+                    const int64_t refill_t0 = esp_timer_get_time();
                     uint32_t want = here < PCM_REVERSE_CHUNK_FRAMES
                                         ? here : PCM_REVERSE_CHUNK_FRAMES;
                     uint32_t rstart = here - want;
@@ -361,6 +371,10 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                     preset->rev_hi = here;
                     preset->rev_frames = got;
                     preset->rev_valid = (got > 0);
+                    const int64_t refill_dt = esp_timer_get_time() - refill_t0;
+                    if (refill_dt > s_rev_refill_max_us) {
+                        s_rev_refill_max_us = refill_dt;
+                    }
                 }
                 uint32_t off = preset->rev_hi - here;
                 uint32_t avail = preset->rev_frames - off;

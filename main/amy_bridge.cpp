@@ -457,6 +457,13 @@ static bool s_dj_disc_anchor_pending[DJ_DECK_COUNT];
 /* Minimum gap between position corrections (see the servo: a re-firing seek
  * is heard as chopped audio). */
 #define DJ_POS_SEEK_MIN_INTERVAL_US 200000
+/* Restarting a silent deck used to share that 200 ms gate, which put up to a
+ * fifth of a second between a nudge and the audio coming back — the "big
+ * delay" felt when scratching.  The gate existed because a deck that keeps
+ * falling silent would otherwise restart on every rate report and click; Board
+ * A now holds the transport up through a zero crossing (TT_STOP_DWELL_US), so
+ * that failure mode is gone and this can track the platter again. */
+#define DJ_DECK_RETRIGGER_MIN_US     40000
 
 /* ── Temporary DJ diagnostics (remove once speed/origination is settled) ──
  * Prints once a second, per deck, what the engine is actually doing:
@@ -486,12 +493,24 @@ static void dj_debug_log(uint8_t deck, int64_t now_us, int32_t delta_cdeg,
     float lf = (msynth != NULL && msynth[osc] != NULL) ? msynth[osc]->logfreq : 0.0f;
     long cdeg_s = (long)(s_dj_dbg_cdeg[deck] * 1000000.0f / (float)dt);
     long frames_s = (long)(((int64_t)current - (int64_t)s_dj_dbg_frames[deck]) * 1000000LL / dt);
-    printf("[DJDBG] d%u rate=%d lf=%+.4f x=%.4f cdeg/s=%ld frames/s=%ld/%u seeks=%u exp=%ld cur=%lu err=%ld st=%d iw=%lu\n",
+    /* Blocks actually pushed per second; the ideal is 48000/AMY_BLOCK_SIZE
+     * = 187.5.  Any shortfall is DAC starvation time (DMA underrun). */
+    static uint32_t s_dj_dbg_blk_last;
+    static int64_t  s_dj_dbg_refill_max;
+    uint32_t blk_now = amy_bridge_i2s_block_count();
+    uint32_t blk_delta = blk_now - s_dj_dbg_blk_last;
+    s_dj_dbg_blk_last = blk_now;
+    int64_t refill_now = pcm_reverse_refill_max_us();
+    if (refill_now > s_dj_dbg_refill_max) s_dj_dbg_refill_max = refill_now;
+    printf("[DJDBG] d%u rate=%d lf=%+.4f x=%.4f cdeg/s=%ld frames/s=%ld/%u seeks=%u exp=%ld cur=%lu err=%ld st=%d iw=%lu blk=%lu (+%lu) dt=%lldms rmax=%lldms\n",
            deck, (int)s_dj_rate_permille[deck], (double)lf, (double)exp2f(lf),
            cdeg_s, frames_s, (unsigned)sample_rate, (unsigned)s_dj_dbg_seeks[deck],
            (long)expected, (unsigned long)current, (long)(expected - (int64_t)current),
            (synth != NULL && synth[osc] != NULL) ? (int)synth[osc]->status : -1,
-           (unsigned long)amy_bridge_i2s_write_errors());
+           (unsigned long)amy_bridge_i2s_write_errors(),
+           (unsigned long)blk_now, (unsigned long)blk_delta,
+           (long long)(dt / 1000),
+           (long long)(s_dj_dbg_refill_max / 1000));
     s_dj_dbg_cdeg[deck] = 0.0f;
     s_dj_dbg_frames[deck] = current;
     s_dj_dbg_seeks[deck] = 0;
@@ -544,9 +563,25 @@ static bool s_usb_output_active = false;
 /* Factory speaker test: render to the local DAC even while USB streams. */
 static bool s_diag_force_local = false;
 
-/* 10 x 256 frames = 53 ms of audio in flight.  Reverse scrubbing does one
- * ~28 ms backward seek+read per ~340 ms chunk (see PCM_REVERSE_CHUNK_FRAMES);
- * the ring has to be deep enough to absorb that stall without underrunning. */
+/* Ring depth = Turntable scratch latency: a sample written now reaches the DAC
+ * after (DESC_NUM - 1) x 256/48000 s, so each descriptor removed is 5.33 ms less
+ * lag between the platter moving and the user hearing it.
+ *
+ * It is NOT free to reduce.  Reverse scrubbing does one blocking backward
+ * seek+read per chunk (PCM_REVERSE_CHUNK_FRAMES), and the DAC must keep playing
+ * through that stall.  Measured on hardware with the DJDBG blk= counter (ideal
+ * 187.5 blocks/s; any shortfall is DAC starvation = audible clicks), 14 s of
+ * hard back-spin:
+ *
+ *      depth 10 (53 ms)  forward 187.6  reverse 187.2   clean
+ *      depth  8 (43 ms)  forward 187.5  reverse 185.5   starves
+ *      depth  6 (32 ms)                 reverse 184.4   starves worse
+ *
+ * The stall itself measures ~21 ms (DJDBG rmax=), so the margin over it is
+ * narrower than it looks — seeks queued behind the refill add to it.  Halving
+ * the chunk to shorten the stall made things WORSE (the per-read seek overhead
+ * dominates and reads double in frequency).  10 stays until that read is made
+ * asynchronous; then 3-4 becomes viable and is worth ~37 ms. */
 #define LOCAL_I2S_DMA_DESC_NUM 10
 
 /* Engine output calibration: AMY scales each bus by 0.1 × volume[bus], so
@@ -716,6 +751,18 @@ static volatile uint32_t s_out_peak;
  * asked for was actually delivered (a DMA underrun would invalidate any
  * power measurement). */
 static volatile uint32_t s_i2s_write_errors;
+
+/* Blocks handed to the I2S ring.  The ring paces this to exactly one block per
+ * AMY_BLOCK_SIZE/48000 s, so a deficit over a window IS the time the DAC spent
+ * starved (an underrun) — the write-error counter cannot see those, because a
+ * blocking write simply waits longer.  Used to pick the minimum safe
+ * LOCAL_I2S_DMA_DESC_NUM. */
+static volatile uint32_t s_i2s_block_count;
+
+uint32_t amy_bridge_i2s_block_count(void)
+{
+    return s_i2s_block_count;
+}
 
 uint32_t amy_bridge_i2s_write_errors(void)
 {
@@ -1127,6 +1174,7 @@ void amy_bridge_update(void)
         const esp_err_t werr = i2s_channel_write(s_tx_handle, out, want,
                                                  &written, portMAX_DELAY);
         if (werr != ESP_OK || written != want) s_i2s_write_errors++;
+        else s_i2s_block_count++;
     }
 }
 
@@ -2404,7 +2452,7 @@ void amy_bridge_dj_set_rate(uint8_t deck, int16_t rate_permille)
          * keeps falling silent would otherwise restart on every 20 Hz rate
          * report, which is itself a stream of clicks. */
         int64_t now_us = esp_timer_get_time();
-        if (now_us - s_dj_last_retrigger_us[deck] < DJ_POS_SEEK_MIN_INTERVAL_US) return;
+        if (now_us - s_dj_last_retrigger_us[deck] < DJ_DECK_RETRIGGER_MIN_US) return;
         s_dj_last_retrigger_us[deck] = now_us;
         printf("[DJDBG] d%u re-trigger rate=%d\n", deck, (int)speed);
         amy_bridge_dj_transport(deck, true);
@@ -2490,7 +2538,8 @@ void amy_bridge_dj_apply_position(uint8_t deck, int32_t delta_centidegrees)
         return;
     }
     /* One correction at a time: a persistent bias would otherwise re-fire on
-     * every report (Board A sends travel at 20 Hz) and chop the audio. */
+     * every report (Board A sends travel every 2 ms on the fast shaft path,
+     * 50 ms on the legacy one) and chop the audio. */
     int64_t now_seek_us = esp_timer_get_time();
     if (now_seek_us - s_dj_last_seek_us[deck] < DJ_POS_SEEK_MIN_INTERVAL_US) {
         dj_debug_log(deck, now_seek_us, delta_centidegrees, expected,

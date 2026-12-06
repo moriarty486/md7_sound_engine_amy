@@ -34,6 +34,10 @@ uint16_t amy_bridge_fetch_output_peak(void);
  *  test means the DMA underran and the measurement is unreliable). */
 uint32_t amy_bridge_i2s_write_errors(void);
 
+/** Blocks handed to the I2S ring.  The ring paces this to 48000/AMY_BLOCK_SIZE
+ *  per second; a shortfall over a window is DAC starvation (DMA underrun). */
+uint32_t amy_bridge_i2s_block_count(void);
+
 /** Independent peak accumulator for the factory speaker test: survives
  *  concurrent consumers of amy_bridge_fetch_output_peak(). */
 void amy_bridge_diag_peak_reset(void);
