@@ -1370,6 +1370,14 @@ static void handle_command(const uint8_t *buf, int len)
         break;
 
     /* ── MIDI / USB Out ───────────────────────── */
+    case CMD_MIDI_CC:
+        /* MIDI page knob feature (e.g. CC7): pass the CC on to the hosts.
+         * Mask to 7 bits so a bad frame can never emit a status byte. */
+        if (len >= 3) {
+            midi_out_cc(buf[1] & 0x7F, buf[2] & 0x7F);
+        }
+        break;
+
     case CMD_MIDI_CFG:
         if (len >= 3) {
             bool ble_on = (buf[1] & 0x01) != 0;
