@@ -563,6 +563,20 @@ static void dj_configure_deck_event(amy_event *event, uint8_t deck)
     event->pan_coefs[COEF_CONST] = 0.5f;
 }
 
+/* The deck renders on its own AMY bus, away from bus 0 where every other
+ * page's patch lives.  A patch carries bus-wide FX (EQ, chorus, reverb,
+ * echo), so sharing the bus let a Free Play FX change re-voice a WAV the
+ * Turntable was streaming in the background.  Must be a separate event after
+ * the preset load: loading a PCM preset resets the osc, which drops any bus
+ * set in the same event (same reason the sampler routes its WAVs this way). */
+static void dj_deck_route_bus(uint8_t deck)
+{
+    amy_event b = amy_default_event();
+    b.osc = DJ_DECK_OSC_BASE + deck;
+    b.bus = AMY_DJ_DECK_BUS;
+    amy_add_event(&b);
+}
+
 static void dj_reset_deck(uint8_t deck)
 {
     amy_event event = amy_default_event();
@@ -590,11 +604,12 @@ static bool s_diag_force_local = false;
  * lag between the platter moving and the user hearing it.
  *
  * It is NOT free to reduce.  Reverse scrubbing does one blocking backward
- * seek+read per chunk (PCM_REVERSE_CHUNK_FRAMES), and the DAC must keep playing
+ * seek+read per chunk (PCM_REVERSE_REFILL_FRAMES), and the DAC must keep playing
  * through that stall.  Measured on hardware with the DJDBG blk= counter (ideal
  * 187.5 blocks/s; any shortfall is DAC starvation = audible clicks), 14 s of
  * hard back-spin:
  *
+ *      depth 12 (64 ms)  forward 187.5  reverse 187.5   clean (current)
  *      depth 10 (53 ms)  forward 187.6  reverse 187.2   clean
  *      depth  8 (43 ms)  forward 187.5  reverse 185.5   starves
  *      depth  6 (32 ms)                 reverse 184.4   starves worse
@@ -602,9 +617,14 @@ static bool s_diag_force_local = false;
  * The stall itself measures ~21 ms (DJDBG rmax=), so the margin over it is
  * narrower than it looks — seeks queued behind the refill add to it.  Halving
  * the chunk to shorten the stall made things WORSE (the per-read seek overhead
- * dominates and reads double in frequency).  10 stays until that read is made
- * asynchronous; then 3-4 becomes viable and is worth ~37 ms. */
-#define LOCAL_I2S_DMA_DESC_NUM 10
+ * dominates and reads double in frequency).
+ *
+ * 12 rather than 10: with five piano voices loaded alongside the deck, a block
+ * that falls back to its own SD read measured 43 ms — 81 % of the 10-descriptor
+ * ring — and the DAC starved (measured 119-172 blocks/s).  The two extra
+ * descriptors buy 11 ms of margin for that at 11 ms of extra platter-to-ear
+ * latency. */
+#define LOCAL_I2S_DMA_DESC_NUM 12
 
 /* Engine output calibration: AMY scales each bus by 0.1 × volume[bus], so
  * this is the deck-wide full-scale gain (7.0 = 0.7 linear ≈ −3 dB vs
@@ -617,7 +637,17 @@ static bool s_diag_force_local = false;
  * has no per-synth volume: an event's volume[] only ever means a bus, which
  * is why one track's fader used to move all four.  The track fader is that
  * bus's mixer gain. */
-#define AMY_BUS_FULL_SCALE 7.0f
+/* Melodic bus.  A factory patch voice peaks around 0.18 of full scale at
+ * 7.0, so four voices sit at ~0.72 and the fifth crosses AMY's 0.9 clipper
+ * knee — which is exactly the "clips when 5 keys are pressed" report.  5.5
+ * puts five voices at ~0.56 with room for the note's own attack overshoot. */
+#define AMY_BUS_FULL_SCALE 5.5f
+
+/* Deck bus.  One stream cannot multiply itself, so it keeps the original
+ * calibration — the deck is the loudest single source and 7.0 was chosen for
+ * it.  Five piano voices + a deck still exceeds full scale, but those only
+ * overlap briefly and the clipper's knee handles it. */
+#define AMY_BUS_DECK_SCALE 7.0f
 
 static void set_usb_output_active(bool active)
 {
@@ -628,6 +658,125 @@ static void set_usb_output_active(bool active)
     if (ret == ESP_OK) {
         s_usb_output_active = active;
         printf("[AMY_BRIDGE] Output: %s\n", active ? "USB only" : "local I2S");
+    }
+}
+
+/* Render-timing hook, called by AMY's fill task once per block (api.c waits
+ * for that task, so timing amy_update() here would only measure the handoff).
+ * One block is AMY_BLOCK_SIZE/AMY_SAMPLE_RATE = 5.33 ms and that is a hard
+ * ceiling: an overrun starves the I2S ring and the DAC crackles.  Report the
+ * 1 s worst case only when it reaches 70 % of the budget. */
+/* i2s_channel_write() calls that returned without blocking.  A healthy
+ * stream blocks on nearly every write because the ring stays full, so a
+ * sustained count means the producer is running the ring dry. */
+static volatile uint32_t s_i2s_nowait;
+
+/* Per-phase maxima of the same window: event deltas, dual-core render, mix,
+ * and inside the render, our own half vs waiting for the other core. */
+static volatile int64_t s_seg_max[3];
+static volatile int64_t s_own_max, s_wait_max;
+
+/* Loudest sample in the health-report window (updated by amy_bridge_update). */
+static volatile uint32_t s_win_peak;
+
+extern "C" void amy_bridge_render_core_wait(int64_t own_us, int64_t wait_us)
+{
+    if (own_us  > s_own_max)  s_own_max  = own_us;
+    if (wait_us > s_wait_max) s_wait_max = wait_us;
+}
+
+extern "C" void amy_bridge_render_split(int64_t deltas_us, int64_t cores_us,
+                                        int64_t fill_us)
+{
+    if (deltas_us > s_seg_max[0]) s_seg_max[0] = deltas_us;
+    if (cores_us  > s_seg_max[1]) s_seg_max[1] = cores_us;
+    if (fill_us   > s_seg_max[2]) s_seg_max[2] = fill_us;
+}
+
+extern "C" void amy_bridge_render_timing(int64_t used_us)
+{
+    /* The two numbers that answer whether the DAC is being fed:
+     *   blocks/s  — the block period is AMY_BLOCK_SIZE/AMY_SAMPLE_RATE =
+     *               5.33 ms, so 187.5/s is the ideal and a shortfall is
+     *               starvation (crackle).  A counter, so console output
+     *               cannot skew it.
+     *   over      — how many blocks exceeded that budget.  A block can only
+     *               exceed it by waiting on something, so this catches
+     *               bursts that leave blocks/s looking perfect.
+     * Reported once every 5 s, and only when either is off. */
+    static int64_t s_max, s_win, s_sum;
+    static uint32_t s_calls, s_over;
+
+    if (used_us > s_max) s_max = used_us;
+    if (used_us > (int64_t)AMY_BLOCK_SIZE * 1000000LL / AMY_SAMPLE_RATE) s_over++;
+    s_sum += used_us;
+    s_calls++;
+    int64_t now = esp_timer_get_time();
+    if (s_win == 0) { s_win = now; return; }
+    int64_t dt = now - s_win;
+    if (dt < 5000000) return;
+
+    const int64_t budget = (int64_t)AMY_BLOCK_SIZE * 1000000LL / AMY_SAMPLE_RATE;
+    double rate = (double)s_calls * 1000000.0 / (double)dt;
+    /* Silent when healthy: 187.5 blocks/s, no block over budget, every SD
+     * read done off the audio task, and the I2S ring always full when a
+     * block is offered.  Anything printed here is a regression. */
+    if (rate < 186.0 || s_over > 0) {
+        printf("[AMY_BRIDGE] render: %.1f blocks/s (ideal 187.5) avg=%lldus "
+               "max=%lldus of %lldus (%d%%) over=%u\n",
+               rate, (long long)(s_calls ? s_sum / (int64_t)s_calls : 0),
+               (long long)s_max, (long long)budget,
+               (int)(s_max * 100 / budget), (unsigned)s_over);
+        uint32_t refills = 0, pf = 0;
+        int64_t refill_max = 0, refill_avg = 0, pf_max = 0;
+        pcm_fwd_refill_stats(&refills, &refill_max, &refill_avg);
+        pcm_prefetch_stats(&pf, &pf_max);
+        printf("[AMY_BRIDGE]   phases: deltas=%lldus render=%lldus mix=%lldus "
+               "(own %lldus, core0 wait %lldus)\n",
+               (long long)s_seg_max[0], (long long)s_seg_max[1],
+               (long long)s_seg_max[2], (long long)s_own_max,
+               (long long)s_wait_max);
+        printf("[AMY_BRIDGE]   stream: sync_reads=%u (avg %lldus worst %lldus) "
+               "prefetch=%u (worst %lldus) ring_not_full=%u\n",
+               (unsigned)refills, (long long)refill_avg, (long long)refill_max,
+               (unsigned)pf, (long long)pf_max, (unsigned)s_i2s_nowait);
+    }
+
+    /* Output clipping census.  Starvation and over-full-scale sound the same
+     * (crackle), so measure instead of guessing: AMY's clipper only has a
+     * 1.3 dB knee above 0.9 of full scale, and every sample past it is a flat
+     * clamp — that is the flat-topping heard as crackle.  Printed only when
+     * non-zero. */
+    {
+        uint32_t hard = 0;
+        const uint32_t soft = amy_get_clip_counts(&hard);
+        amy_reset_clip_counts();
+        if (soft) {
+            const uint64_t total = (uint64_t)s_calls * AMY_BLOCK_SIZE * AMY_NCHANS;
+            printf("[AMY_BRIDGE] clip: %.2f%% of samples in the knee, %.2f%% "
+                   "flat-clamped (%u of %u), peak %u of 32767\n",
+                   100.0 * (double)soft / (double)total,
+                   100.0 * (double)hard / (double)total,
+                   (unsigned)hard, (unsigned)soft, (unsigned)s_win_peak);
+        }
+    }
+
+    s_max = 0; s_calls = 0; s_over = 0; s_sum = 0; s_win_peak = 0;
+    s_seg_max[0] = s_seg_max[1] = s_seg_max[2] = 0;
+    s_own_max = s_wait_max = 0;
+    s_i2s_nowait = 0;
+    /* Start the next window AFTER this printf: console output is synchronous
+     * over USB CDC and would otherwise show up as a phantom block-rate sag. */
+    s_win = esp_timer_get_time();
+}
+
+/* Refills the idle half of the Turntable's stream buffer.  Low priority: it
+ * only has to beat the play head, which sits ~186 ms ahead at 1x. */
+static void pcm_reader_task(void *arg)
+{
+    (void)arg;
+    while (true) {
+        if (!pcm_service_prefetch()) vTaskDelay(pdMS_TO_TICKS(2));
     }
 }
 
@@ -642,9 +791,16 @@ void amy_bridge_init(void)
     cfg.midi       = AMY_MIDI_IS_UART;
     cfg.midi_in    = -1;   /* don't use hardware UART pin */
 
-    /* ── Voice / osc budget ── */
+    /* ── Voice / osc budget ──
+     * 160 oscs, not 120.  The biggest factory patch (#256 dpwe piano) is 25
+     * oscs x 4 voices = 100, and with the deck's 2 and the sampler's 13
+     * reserved out of the pool, 120 left the allocator unable to find a fourth
+     * 25-osc run — the piano loaded with only 3 voices.  160 leaves room for
+     * the piano, the reserved ranges and the GM drum kit.  Free oscillators
+     * cost only a NULL pointer, so the extra headroom is nearly free; the
+     * render loop skips them. */
     cfg.max_voices = 32;
-    cfg.max_oscs   = 120;
+    cfg.max_oscs   = 160;
 
     /* ── Enable effects + startup bleep ── */
     cfg.features.chorus  = 1;
@@ -659,6 +815,23 @@ void amy_bridge_init(void)
 
     amy_start(cfg);
 
+    /* AMY_CORES is chosen by the AMY header (2 when ESP_PLATFORM is defined),
+     * but that only *permits* dual-core rendering — the split happens in
+     * esp_render_on_cores(), which needs config.platform.multicore and the two
+     * worker tasks.  Print the real thing once so "is AMY actually using both
+     * cores?" is answerable from the boot log instead of from the header. */
+    {
+        extern TaskHandle_t amy_render_handle;
+        extern TaskHandle_t amy_fill_buffer_handle;
+        printf("[AMY_BRIDGE] cores: AMY_CORES=%d multicore=%d multithread=%d "
+               "render_task=%s fill_task=%s\n",
+               AMY_CORES,
+               (int)amy_global.config.platform.multicore,
+               (int)amy_global.config.platform.multithread,
+               amy_render_handle ? "up" : "MISSING",
+               amy_fill_buffer_handle ? "up" : "MISSING");
+    }
+
     /* Drums must be immune to the global pitch bend (which CMD_SET_OCTAVE /
      * M1 BEND from other modes leave stuck non-zero and which would
      * transpose the whole GM drum kit).  Zero the bend coef at startup. */
@@ -668,6 +841,22 @@ void amy_bridge_init(void)
         e.freq_coefs[COEF_BEND] = 0.0f;
         amy_add_event(&e);
     }
+
+    /* ── Reserve the oscillators the application drives directly ──
+     * The deck and the sampler's WAV voices are not owned by an AMY
+     * instrument, so the patch allocator used to treat them as free and post
+     * RESET_OSC over them.  A 25-osc/voice patch (#256, dpwe piano) needed 100
+     * of the 120-osc budget and did exactly that — the background Turntable
+     * went silent the moment that FX was selected. */
+    for (uint8_t d = 0; d < DJ_DECK_COUNT; d++) {
+        amy_reserve_osc(DJ_DECK_OSC_BASE + d, true);
+    }
+    for (uint8_t k = 0; k < SAMPLER_KEYS; k++) {
+        amy_reserve_osc(SAMPLER_OSC_BASE + k, true);
+    }
+    printf("[AMY_BRIDGE] Reserved oscs %d-%d (deck) %d-%d (sampler)\n",
+           DJ_DECK_OSC_BASE, DJ_DECK_OSC_BASE + DJ_DECK_COUNT - 1,
+           SAMPLER_OSC_BASE, SAMPLER_OSC_BASE + SAMPLER_KEYS - 1);
 
     /* ── Bus 0 output gain ──
      * amy_fill_buffer() scales every bus by 0.1 × volume[bus] and the bus
@@ -680,9 +869,14 @@ void amy_bridge_init(void)
     {
         amy_event e = amy_default_event();
         e.volume[0] = AMY_BUS_FULL_SCALE;
+        /* The Turntable deck's own bus.  Nothing else writes it, so no patch
+         * FX or track fader can move it. */
+        e.volume[AMY_DJ_DECK_BUS] = AMY_BUS_DECK_SCALE;
         amy_add_event(&e);
-        printf("[AMY_BRIDGE] Bus 0 output volume = %.1f (headroom-calibrated)\n",
+        printf("[AMY_BRIDGE] Bus 0 output volume = %.1f (polyphony headroom)\n",
                (double)AMY_BUS_FULL_SCALE);
+        printf("[AMY_BRIDGE] Bus %d reserved for the DJ deck = %.1f\n",
+               AMY_DJ_DECK_BUS, (double)AMY_BUS_DECK_SCALE);
     }
 
     /* ── Initialise sequencer event table ──
@@ -693,6 +887,21 @@ void amy_bridge_init(void)
      * REFUSED most sequencer-page notes. */
     sequencer_init(256);
     printf("[AMY_BRIDGE] Sequencer initialised (256 tags)\n");
+
+    /* ── Stream reads off the audio task ──
+     * The deck's SD reads measured 39 ms average for 64 KB (~1.6 MB/s), which
+     * is most of the 53 ms I2S ring; on the render task that starves the DAC.
+     * pcm_service_prefetch() fills the idle half of the stream buffer from
+     * here instead, and the render task only reads when a prefetch is late. */
+    pcm_streaming_init();
+    /* Core 0, not the audio core.  The fill task on core 1 has no slack: with
+     * five piano voices (125 oscillators) the render alone is ~4.3 ms of the
+     * 5.33 ms block, so a reader sharing that core only ran in the last
+     * millisecond and every prefetch missed — measured 180-330 ms prefetch
+     * reads and 116 blocks/s.  Core 0's AMY render task takes ~2.5 ms and
+     * leaves the rest for this. */
+    xTaskCreatePinnedToCore(pcm_reader_task, "pcm_read", 6144, NULL,
+                            tskIDLE_PRIORITY + 8, NULL, 0);
 
     /* ── Register beat sync hook (fires every PPQ tick from 500µs timer) ── */
     amy_global.config.amy_external_sequencer_hook = amy_bridge_beat_hook;
@@ -1157,6 +1366,7 @@ void amy_bridge_update(void)
             }
         }
         s_out_peak = peak;
+        if (peak > s_win_peak) s_win_peak = peak;
         s_out_peak_diag = peak_diag;
         s_meas_sum   += sum;
         s_meas_sumsq += sumsq;
@@ -1193,8 +1403,15 @@ void amy_bridge_update(void)
                                  ? raw_pwr_test_fill_block() : buf;
         const size_t want = AMY_BLOCK_SIZE * 2 * sizeof(int16_t);
         size_t written = 0;
+        /* The fill task is paced by this call: with the DMA ring full it
+         * blocks for about one block (5.33 ms).  If it returns immediately
+         * the ring was already empty, i.e. the DAC just starved — the one
+         * failure mode that crackles while blocks/s still looks perfect. */
+        const int64_t wr_t0 = esp_timer_get_time();
         const esp_err_t werr = i2s_channel_write(s_tx_handle, out, want,
                                                  &written, portMAX_DELAY);
+        const int64_t wr_dt = esp_timer_get_time() - wr_t0;
+        if (wr_dt < 1000) s_i2s_nowait++;
         if (werr != ESP_OK || written != want) s_i2s_write_errors++;
         else s_i2s_block_count++;
     }
@@ -2172,6 +2389,17 @@ static void sound_fx_apply(uint16_t fx_id)
     if (fx_id >= NUM_PATCHES) fx_id = 0;
     s_last_fx = fx_id;   /* remembered so ALL_NOTES_OFF can re-apply it */
 
+    /* A factory patch must take the keyboard back.  WAV-as-patch routes every
+     * note to its own synth (PATCH_SAMPLER_SYNTH), and leaving that armed
+     * made the newly selected patch silent — the notes never reached it. */
+    if (s_patch_sampler_on) {
+        amy_event rel = amy_default_event();
+        rel.synth = PATCH_SAMPLER_SYNTH;
+        rel.num_voices = 0;
+        amy_add_event(&rel);
+        s_patch_sampler_on = false;
+    }
+
     uint8_t  amy_synth;
     uint8_t  num_voices;
     uint16_t patch_number = fx_id;
@@ -2186,8 +2414,16 @@ static void sound_fx_apply(uint16_t fx_id)
         amy_synth  = 2;
         num_voices = 4;
     } else if (fx_id == 256) {
-        /* dpwe piano — patch 256 configures INTERP_PARTIALS itself.
-         * Four voices matches AMY's documented piano configuration. */
+        /* dpwe piano — patch 256 configures INTERP_PARTIALS itself, at 25
+         * oscillators per voice, and 25 partials is expensive per voice.
+         *
+         * Five voices (125 oscs) were tried and do fit the oscillator map,
+         * but not the clock: measured 5048-5283 us of the 5333 us block with
+         * nothing else running (94-99 %), i.e. ~40 us per oscillator.  Any SD
+         * read or servo seek then starves the DAC (measured 116-180 blocks/s,
+         * audible stutter).  Four voices measures 3430 us with five keys held
+         * (64 %), which is the configuration that plays.  More polyphony needs
+         * fewer partials per voice, not a bigger oscillator budget. */
         amy_synth  = 0;
         num_voices = 4;
     } else {
@@ -2288,6 +2524,9 @@ void amy_bridge_set_volume(uint8_t volume)
          * single instrument on bus 0. */
         bus_apply_volume(bus, s_seq_trk_owned[bus] ? seq_trk_frac(bus) : 1.0f);
     }
+    /* The deck's bus is never a track bus, so it always runs at calibration,
+     * scaled by the same master. */
+    bus_apply_volume(AMY_DJ_DECK_BUS, 1.0f);
 }
 
 void amy_bridge_set_sustain(bool on)
@@ -2338,6 +2577,7 @@ esp_err_t amy_bridge_dj_load(uint8_t deck, const char *filename)
     amy_event event = amy_default_event();
     dj_configure_deck_event(&event, deck);
     amy_add_event(&event);
+    dj_deck_route_bus(deck);
     s_dj_loaded[deck] = true;
     return ESP_OK;
 }
@@ -2369,7 +2609,8 @@ void amy_bridge_dj_transport(uint8_t deck, bool playing)
     s_dj_disc_anchor_frame[deck] = current;
     s_dj_disc_cdeg[deck] = 0.0f;
     s_dj_disc_anchor_pending[deck] = true;
-    printf("[DJDBG] d%u transport ON anchor=%lu\n", deck, (unsigned long)current);
+    printf("[DJDBG] d%u transport ON anchor=%lu bus=%d\n", deck,
+           (unsigned long)current, AMY_DJ_DECK_BUS);
     dj_reset_deck(deck);
     amy_event event = amy_default_event();
     event.time = amy_sysclock() + 1;
@@ -2382,8 +2623,25 @@ void amy_bridge_dj_transport(uint8_t deck, bool playing)
     event.eg0_times[1]  = 0;
     event.eg0_values[1] = 1.0f;
     amy_add_event(&event);
+    dj_deck_route_bus(deck);
     s_dj_rate_parked[deck] = false;
     s_dj_playing[deck] = true;
+}
+
+/* Re-latch the disc→file mapping at the current frame.  Used when the deck is
+ * left playing in the background and then re-attached: the stream advanced
+ * while the platter did not, so the old anchor would read as a huge position
+ * error.  Nothing is reset, so the audio is untouched. */
+void amy_bridge_dj_reanchor(uint8_t deck)
+{
+    if (deck >= DJ_DECK_COUNT || !s_dj_loaded[deck]) return;
+    uint32_t current = 0, total = 0;
+    uint16_t preset = sd_card_get_wav_preset(deck);
+    if (!pcm_get_file_progress(preset, &current, &total, NULL)) return;
+    s_dj_disc_anchor_frame[deck] = current;
+    s_dj_disc_cdeg[deck] = 0.0f;
+    s_dj_disc_anchor_pending[deck] = true;
+    printf("[DJDBG] d%u re-anchor @%lu\n", deck, (unsigned long)current);
 }
 
 void amy_bridge_dj_set_mix(uint8_t param, uint8_t value)
@@ -2400,7 +2658,7 @@ void amy_bridge_dj_set_mix(uint8_t param, uint8_t value)
     } else if (param == 2) {
         float tilt_db = ((float)value - 50.0f) * 0.18f;
         amy_event event = amy_default_event();
-        event.bus = 0;
+        event.bus = AMY_DJ_DECK_BUS;
         event.eq_l = -tilt_db;
         event.eq_m = 0.0f;
         event.eq_h = tilt_db;

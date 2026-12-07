@@ -134,6 +134,7 @@ void amy_bridge_set_filter_mod(uint8_t v);
 /* ── DJ decks (file-backed WAV presets on SD) ───── */
 esp_err_t amy_bridge_dj_load(uint8_t deck, const char *filename);
 void amy_bridge_dj_transport(uint8_t deck, bool playing);
+void amy_bridge_dj_reanchor(uint8_t deck);
 void amy_bridge_dj_set_mix(uint8_t param, uint8_t value);
 void amy_bridge_dj_scrub(uint8_t deck, int16_t delta_centidegrees);
 

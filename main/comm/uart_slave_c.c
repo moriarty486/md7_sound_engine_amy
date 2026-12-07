@@ -751,8 +751,8 @@ static void handle_command(const uint8_t *buf, int len)
                     if (changed & bit) {
                         if (mask & bit) {
                             /* Key pressed */
-                            ESP_LOGD(TAG, "NoteOn i=%d note=%d",
-                                     i, s_key_note_map[i]);
+                            ESP_LOGD(TAG, "NoteOn i=%d note=%d mask=0x%03X",
+                                     i, s_key_note_map[i], mask);
                             amy_bridge_note_on(s_key_note_map[i], 100);
                         } else {
                             /* Key released */
@@ -1335,6 +1335,10 @@ static void handle_command(const uint8_t *buf, int len)
 
     case CMD_DJ_TRANSPORT:
         if (len >= 3) amy_bridge_dj_transport(buf[1], buf[2] != 0);
+        break;
+
+    case CMD_DJ_REANCHOR:
+        if (len >= 2) amy_bridge_dj_reanchor(buf[1]);
         break;
 
     case CMD_DJ_MIX:

@@ -57,6 +57,12 @@
 //        - call amy_fill_buffer
 
 #include "driver/i2s_std.h"
+#include "esp_timer.h"
+
+extern void amy_bridge_render_timing(int64_t used_us);
+extern void amy_bridge_render_split(int64_t deltas_us, int64_t cores_us,
+                                    int64_t fill_us);
+extern void amy_bridge_render_core_wait(int64_t own_us, int64_t wait_us);
 #ifdef AMYBOARD_ARDUINO
 #include "driver/i2c_master.h"
 #endif
@@ -275,9 +281,13 @@ void esp_render_on_cores() {
         // Tell the other core to start rendering.
         xTaskNotifyGive(amy_render_handle);  // to esp_render_task
         // Render me
+        int64_t own_t0 = esp_timer_get_time();
         amy_render(AMY_OSCS/2, AMY_OSCS, 0);
+        int64_t own_t1 = esp_timer_get_time();
         // Wait for the other core to finish
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);  // from esp_render_task
+        amy_bridge_render_core_wait(own_t1 - own_t0,
+                                    esp_timer_get_time() - own_t1);
     } else {
         // We render everything on this core.
         amy_render(0, AMY_OSCS, 0);
@@ -320,13 +330,22 @@ void esp_fill_audio_buffer_task() {
             esp_read_i2s_input();
 	}
         // Get ready to render
+        int64_t block_t0 = esp_timer_get_time();
         amy_execute_deltas();
+        int64_t seg1 = esp_timer_get_time();
 
         // Render on whichever cores we have available.
         esp_render_on_cores();
-        
+        int64_t seg2 = esp_timer_get_time();
+
         // Write to i2s
         output_sample_type *block = amy_fill_buffer();
+        /* MD-7: block render cost, for the budget meter in amy_bridge.cpp.
+         * Split into deltas / render / mix so a slow block can be attributed
+         * instead of guessed at. */
+        int64_t seg3 = esp_timer_get_time();
+        amy_bridge_render_timing(seg3 - block_t0);
+        amy_bridge_render_split(seg1 - block_t0, seg2 - seg1, seg3 - seg2);
 	AMY_PROFILE_STOP(AMY_ESP_FILL_BUFFER)
 
         last_audio_buffer = block;

@@ -1230,6 +1230,7 @@ void patches_load_patch(amy_event *e) {
         release_voice_oscs(voices[v]);
     }
 
+    uint8_t voices_fitted = 0, oscs_fitted = 0;
     for(uint8_t v=0;v<num_voices;v++)  {
         // Find the first osc with oscs_per_voice free oscs.
         uint8_t good = 0;
@@ -1245,11 +1246,18 @@ void patches_load_patch(amy_event *e) {
 
         for(uint16_t i=0;i<AMY_OSCS;i++) {
             uint16_t osc = (osc_start + i) % AMY_OSCS;
-            if(AMY_IS_UNSET(osc_to_voice[osc])) {
+            /* An oscillator the application drives directly (reserved) is not
+             * in osc_to_voice[] and must still be skipped, or the block below
+             * would claim it and post RESET_OSC — silencing it.  The block
+             * must also stay inside the budget: the old check read past the
+             * end of osc_to_voice[] for blocks that ran off the top. */
+            if(AMY_IS_UNSET(osc_to_voice[osc]) && !amy_osc_is_reserved(osc)) {
                 // Are there num_voices x oscs_per_voice free oscs after this one?
                 good = 1;
                 for(uint16_t j=0; j < oscs_per_voice; j++) {
-                    good = good & (AMY_IS_UNSET(osc_to_voice[osc + j]));
+                    uint16_t o = osc + j;
+                    good = good && (o < AMY_OSCS) &&
+                           AMY_IS_UNSET(osc_to_voice[o]) && !amy_osc_is_reserved(o);
                 }
                 if(good) {
                     //fprintf(stderr, "found %d consecutive oscs starting at %d for voice %d\n", patch_oscs[patch_number], osc, voices[v]);
@@ -1277,6 +1285,8 @@ void patches_load_patch(amy_event *e) {
                         add_delta_to_queue(&d, &amy_global.delta_queue);
                     }
                     // exit the loop
+                    ++voices_fitted;
+                    oscs_fitted += (uint8_t)oscs_per_voice;
                     i = AMY_OSCS + 1;
                 }
             }
@@ -1286,6 +1296,14 @@ void patches_load_patch(amy_event *e) {
                     oscs_per_voice, patch_number, voices[v]);
         }
     }  // end of loop setting up voice_to_base_osc for all voices[v]
+
+    /* How much of the request actually fit in the oscillator budget.  A
+     * patch that silently loses voices steals them from sounding notes
+     * instead, which is heard as a click on the chord that needed one more. */
+    fprintf(stderr, "[PATCH] patch %" PRIu16 " synth %" PRId32 ": %u/%u voices "
+            "fitted (%u oscs of %u)\n",
+            patch_number, (int32_t)e->synth, (unsigned)voices_fitted,
+            (unsigned)num_voices, (unsigned)oscs_fitted, (unsigned)AMY_OSCS);
 
     // Now actually initialize the newly-allocated osc blocks with the patch
     for(uint8_t v = 0; v < num_voices; v++) {

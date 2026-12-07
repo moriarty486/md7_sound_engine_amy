@@ -107,7 +107,14 @@ extern const uint32_t pcm_wavetable_len;
 #define SAMPLE_FROM_AUDIO_IN 2
 
 // Each bus has separate FX (EQ, chorus, reverb, echo)
-#define AMY_NUM_BUSES 4
+// 5th bus (4): the Turntable deck.  Every other page loads its patch on bus 0
+// — or, for the sequencer, on one bus per track (0-3) — and a patch carries
+// bus-wide FX (EQ / chorus / reverb / echo).  Sharing a bus meant selecting a
+// sound FX in Free Play re-voiced a WAV the Turntable was streaming in the
+// background.  The deck gets a bus nobody else writes, so patch FX can never
+// reach it.
+#define AMY_NUM_BUSES 5
+#define AMY_DJ_DECK_BUS 4
 #define AMY_DEFAULT_BUS 0
 
 // How many external CV inputs to contemplate.
@@ -896,6 +903,17 @@ SAMPLE exp2_lut(SAMPLE x);
 
 float atoff(const char *s);
 int8_t oscs_init();
+/** Flag an oscillator as owned outside the instrument model, so the patch
+ *  allocator never hands it to a patch.  The allocator posts RESET_OSC for
+ *  every oscillator it claims, which would wipe a directly-driven oscillator
+ *  (the Turntable deck, the sampler's WAV voices) mid-playback. */
+void amy_reserve_osc(uint16_t osc, bool reserved);
+bool amy_osc_is_reserved(uint16_t osc);
+/** Number of mix samples that entered the output clipper's knee since the
+ *  last reset; *hard receives the subset that hit the flat clamp. */
+uint32_t amy_get_clip_counts(uint32_t *hard);
+void amy_reset_clip_counts(void);
+
 void alloc_osc(int osc, uint8_t *max_num_breakpoints_per_bpset_or_null);
 void free_osc(int osc);
 void ensure_osc_allocd(int osc, uint8_t *max_num_breakpoints_per_bpset_or_null);
@@ -1118,6 +1136,17 @@ int pcm_seek_file_preset(uint16_t preset_number, uint32_t frame);
 int pcm_set_file_direction(uint16_t preset_number, int8_t direction);
 /** Longest backward refill stall seen (us) — sets the minimum I2S ring depth. */
 int64_t pcm_reverse_refill_max_us(void);
+/** Forward read-ahead refills done on the audio render task since the last
+ *  call (only happens when a prefetch was late), with worst and average. */
+void pcm_fwd_refill_stats(uint32_t *count, int64_t *max_us, int64_t *avg_us);
+/** Prefetch reads done off the audio task since the last call. */
+void pcm_prefetch_stats(uint32_t *count, int64_t *max_us);
+/** Service one pending forward prefetch.  False when nothing was pending.
+ *  Must not be called from the audio render task. */
+bool pcm_service_prefetch(void);
+/** Create the lock that serialises stream file access between the audio and
+ *  prefetch tasks.  Call once during platform init. */
+void pcm_streaming_init(void);
 
 int pcm_get_file_progress(uint16_t preset_number, uint32_t *current_frame,
                           uint32_t *total_frames, uint32_t *sample_rate);

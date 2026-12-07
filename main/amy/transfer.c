@@ -829,13 +829,31 @@ uint32_t wave_read_pcm_frames_s16(uint32_t handle, uint16_t channels,
     if (frames_to_read == 0) {
         return 0;
     }
+    if (amy_global.config.amy_external_fread_hook == NULL) {
+        return 0;
+    }
+    /* Fast path: a streamed 16-bit PCM file has exactly the layout `dest`
+     * wants, so read straight into it.  The generic path below stages each
+     * read through a fixed (AMY_BLOCK_SIZE*PCM_FILE_BUFFER_MULT+1)-frame
+     * stack buffer, which silently capped every read at 2048 stereo frames:
+     * a 64-block read-ahead request arrived here and left as 8 blocks, so
+     * the deck went back to refilling every 42 ms. */
+#if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ != __ORDER_BIG_ENDIAN__)
+    {
+        uint32_t got = amy_global.config.amy_external_fread_hook(
+            handle, (uint8_t *)dest, max_bytes);
+        got -= got % bytes_per_frame;
+        if (got == 0) {
+            return 0;
+        }
+        *bytes_remaining -= got;
+        return got / bytes_per_frame;
+    }
+#else
     uint8_t raw_buf[(AMY_BLOCK_SIZE * PCM_FILE_BUFFER_MULT + 1) * 4];
     if (max_bytes > sizeof(raw_buf)) {
         max_bytes = sizeof(raw_buf) - (sizeof(raw_buf) % bytes_per_frame);
         frames_to_read = max_bytes / bytes_per_frame;
-    }
-    if (amy_global.config.amy_external_fread_hook == NULL) {
-        return 0;
     }
     uint32_t got = amy_global.config.amy_external_fread_hook(handle, raw_buf, max_bytes);
     got -= got % bytes_per_frame;
@@ -855,4 +873,5 @@ uint32_t wave_read_pcm_frames_s16(uint32_t handle, uint16_t channels,
         }
     }
     return frames_to_read;
+#endif
 }

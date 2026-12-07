@@ -21,6 +21,13 @@ typedef struct {
     char filename[MAX_FILENAME_LEN];
     uint8_t channels;
     uint32_t file_handle;
+    /* Independent handle for the prefetch task.  FatFs here is reentrant with
+     * no duplicate-open lock (FF_FS_REENTRANT=1, FF_FS_LOCK=0), so a second
+     * open of the same file has its own position: the render task never has
+     * to wait for an in-flight prefetch (which is what made scratching
+     * stutter — the seek after a platter reversal queued behind a 40 ms
+     * read). */
+    uint32_t pf_handle;
     uint32_t file_bytes_remaining;
     uint32_t file_data_offset;
     uint32_t file_data_bytes;
@@ -38,6 +45,32 @@ typedef struct {
     uint32_t rev_hi;
     uint32_t rev_frames;
     bool rev_valid;
+    /* Forward read-ahead chunk, sharing the same sample_ram buffer.  Doing
+     * one SD seek+read per audio block put a blocking transaction on the
+     * render task 187 times a second; the card occasionally took 13-31 ms
+     * inside it, measured as ~11 blocks/s overrunning the 5.33 ms budget.
+     * fwd_start is the absolute source frame held at sample_ram[0]. */
+    uint32_t fwd_start;
+    uint32_t fwd_frames;
+    bool fwd_valid;
+    uint32_t fwd_base;      /* 0 or PCM_FWD_HALF_FRAMES: which half is playing */
+    uint32_t pf_start;      /* prefetch chunk: absolute source frame          */
+    uint32_t pf_frames;
+    uint32_t pf_want;
+    volatile int pf_state;  /* PCM_PF_* */
+    /* Bumped whenever a pending prefetch is invalidated (seek, direction
+     * change).  A read that was already in flight when it happened must not
+     * be published as ready — it may have been written into a half that the
+     * reverse path has since taken over. */
+    volatile uint32_t pf_gen;
+    /* When the stream last started playing forward without interruption.
+     * 0 = not steady.  Scratching reverses direction and seeks constantly,
+     * and prefetching through that is counter-productive: the render's own
+     * refill then queues behind a prefetch read on the SD host, which
+     * starved the DAC (26-100 blocks/s measured while scrubbing).  The
+     * 750 ms of calm before prefetching resumes keeps a scratch that pauses
+     * for a moment from dragging the card back in. */
+    int64_t steady_since_us;
     int16_t * sample_ram;
     uint32_t length;
     uint32_t loopstart;
@@ -152,18 +185,92 @@ void pcm_deinit() {
 #define PCM_FILE_INDEX_FRAC_BITS 14
 #define PCM_FILE_INDEX_BITS (31 - PCM_FILE_INDEX_FRAC_BITS)
 
-/* Frames pulled per backward reposition while scrubbing in reverse.  One
- * ~28 ms refill buys ~340 ms of audio at 48 kHz (~64 blocks), so the cost
- * drops to a few percent of the render task instead of saturating it. */
-#define PCM_REVERSE_CHUNK_FRAMES (AMY_BLOCK_SIZE * 64)
+/* Stream buffer: allocated once per open file preset, and used both ways —
+ * two halves for forward playback + prefetch, one window for back-scrubbing
+ * (see render_pcm()). */
+#define PCM_STREAM_BUFFER_FRAMES (AMY_BLOCK_SIZE * 64)
+
+/* Frames pulled per backward reposition.  This read stays on the render task
+ * (a scratch reverses direction too often for a prefetch to survive), so the
+ * ceiling is the I2S ring, not throughput: 8 blocks reads in ~5-6 ms, and a
+ * platter reversal that lands right after a refill costs at most two of them
+ * (~12 ms) inside a 53 ms ring.  Bigger chunks (16 blocks measured 22 ms,
+ * 32 blocks 41 ms) did not fit that budget and starved the DAC while
+ * scratching. */
+#define PCM_REVERSE_REFILL_FRAMES (AMY_BLOCK_SIZE * 8)
+
+/* Forward streaming treats the same buffer as two halves: one is played while
+ * the other is refilled by pcm_service_prefetch() from its own task.
+ *
+ * Doing the read on the audio render task is what it replaced: one read per
+ * block (187/s) measured 13-31 ms stalls, and one 64 KB read measured 39 ms
+ * average / 47 ms worst — most of the 53 ms I2S ring, i.e. the DAC starves
+ * (measured: 22 blocks/s offered to an already-drained ring).  ~1.6 MB/s is
+ * all this card delivers, so the read must overlap playback, not preempt it.
+ * Half the buffer is 32 blocks = 186 ms of audio at 1x (62 ms at 3x), and a
+ * half-chunk read takes ~20 ms, so the prefetch has ~9x the time it needs. */
+#define PCM_FWD_HALF_FRAMES (PCM_STREAM_BUFFER_FRAMES / 2)   /* one buffer half */
+/* Chunks overlap so the next one always starts before the play head reaches
+ * its end (the head advances by a fractional block, so an exact boundary is
+ * never hit).  A 28-block step gives the prefetch 152 ms to complete at 1x
+ * (51 ms at 3x), against reads that measure 5-40 ms. */
+#define PCM_FWD_OVERLAP_FRAMES (AMY_BLOCK_SIZE * 4)
+/* Synchronous read used when a prefetch is not available.  Kept short (4
+ * blocks = 4 KB, ~6-12 ms) because this is the stall the DAC has to ride
+ * out; the wait-for-prefetch path above covers the case where a bigger read
+ * is already in flight. */
+#define PCM_FWD_FALLBACK_FRAMES (AMY_BLOCK_SIZE * 4)
+#define PCM_FWD_PLAY_FRAMES (PCM_FWD_HALF_FRAMES - PCM_FWD_OVERLAP_FRAMES)
+#define PCM_PF_IDLE    0
+#define PCM_PF_REQUEST 1
+#define PCM_PF_READY   2
 
 /* Longest backward refill seen, in microseconds.  That stall is the reason the
  * I2S ring has to be deep (see LOCAL_I2S_DMA_DESC_NUM in amy_bridge.cpp): the
  * DAC must keep playing through it.  Exposed so the depth is chosen from a
  * measurement instead of an estimate. */
+/* Guards the stream handle the render task seeks before reading.  The
+ * prefetch task uses its own handle (see pf_handle), so this is uncontended
+ * in practice and kept only so a future reader on another task cannot
+ * interleave a seek with the render's. */
+#ifdef ESP_PLATFORM
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+static SemaphoreHandle_t s_file_mutex;
+static void pcm_file_lock(void) {
+    if (s_file_mutex) xSemaphoreTake(s_file_mutex, portMAX_DELAY);
+}
+static void pcm_file_unlock(void) {
+    if (s_file_mutex) xSemaphoreGive(s_file_mutex);
+}
+void pcm_streaming_init(void) {
+    if (s_file_mutex == NULL) s_file_mutex = xSemaphoreCreateMutex();
+}
+#else
+#define pcm_file_lock()   do {} while (0)
+#define pcm_file_unlock() do {} while (0)
+void pcm_streaming_init(void) {}
+#endif
+
 static volatile int64_t s_rev_refill_max_us;
 
 int64_t pcm_reverse_refill_max_us(void) { return s_rev_refill_max_us; }
+
+/* Forward read-ahead census: how often the chunk is refilled and how long the
+ * seek+read blocks the render task when it is.  Exposed so the bridge can tell
+ * an SD stall apart from a compute stall. */
+static volatile int64_t  s_fwd_refill_max_us;
+static volatile int64_t  s_fwd_refill_sum_us;
+static volatile uint32_t s_fwd_refills;
+
+void pcm_fwd_refill_stats(uint32_t *count, int64_t *max_us, int64_t *avg_us) {
+    *count = s_fwd_refills;
+    *max_us = s_fwd_refill_max_us;
+    *avg_us = s_fwd_refills ? s_fwd_refill_sum_us / (int64_t)s_fwd_refills : 0;
+    s_fwd_refills = 0;
+    s_fwd_refill_max_us = 0;
+    s_fwd_refill_sum_us = 0;
+}
 
 static void fclose_if_file(memorypcm_preset_t *preset) {
     if (preset == NULL) {
@@ -175,6 +282,10 @@ static void fclose_if_file(memorypcm_preset_t *preset) {
         amy_global.config.amy_external_fclose_hook(preset->file_handle);
         preset->file_handle = 0;
     }
+    if (preset->pf_handle != 0 && amy_global.config.amy_external_fclose_hook != NULL) {
+        amy_global.config.amy_external_fclose_hook(preset->pf_handle);
+        preset->pf_handle = 0;
+    }
 }
 
 void pcm_note_on(uint16_t osc) {
@@ -184,30 +295,34 @@ void pcm_note_on(uint16_t osc) {
             get_preset_for_preset_number(synth[osc]->preset, &rom_local);
         if (preset->type == AMY_PCM_TYPE_FILE) {
             if (preset->file_handle != 0) {
-                wave_info_t info = {0};
-                uint32_t data_bytes = 0;
-                amy_global.config.amy_external_fseek_hook(preset->file_handle, 0);
-                uint32_t data_offset = 0;
-                if (wave_parse_header(preset->file_handle, &info, &data_bytes,
-                                      &data_offset)) {
+                /* This runs on the audio path (every deck re-trigger, via
+                 * reset_osc), so it must not touch the card.  It used to
+                 * re-parse the WAV header here — several small reads that
+                 * queued behind a prefetch and measured as 20 ms inside
+                 * amy_execute_deltas(), starving the DAC while scratching.
+                 * The load path filled all of this in already; only a preset
+                 * that somehow has no format yet falls back to the parse. */
+                if (preset->file_data_offset == 0 || preset->channels == 0) {
+                    wave_info_t info = {0};
+                    uint32_t data_bytes = 0;
+                    uint32_t data_offset = 0;
+                    amy_global.config.amy_external_fseek_hook(preset->file_handle, 0);
+                    if (!wave_parse_header(preset->file_handle, &info, &data_bytes,
+                                           &data_offset)) {
+                        amy_global.config.amy_external_fclose_hook(preset->file_handle);
+                        preset->file_handle = 0;
+                        data_bytes = 0;
+                    }
                     preset->channels = info.channels;
                     preset->samplerate = info.sample_rate;
                     preset->log2sr = log2f((float)info.sample_rate / ZERO_LOGFREQ_IN_HZ);
                     preset->file_data_offset = data_offset;
                     preset->file_data_bytes = data_bytes;
-                    uint32_t frame = atomic_load_explicit(&preset->current_frame,
-                                                          memory_order_acquire);
-                    uint32_t total_frames = data_bytes / (info.channels * 2U);
-                    if (frame > total_frames) frame = total_frames;
-                    uint32_t byte_pos = frame * info.channels * 2U;
-                    amy_global.config.amy_external_fseek_hook(
-                        preset->file_handle, data_offset + byte_pos);
-                    preset->file_bytes_remaining = data_bytes - byte_pos;
-                    atomic_store_explicit(&preset->current_frame, frame,
-                                          memory_order_release);
-                } else {
-                    amy_global.config.amy_external_fclose_hook(preset->file_handle);
                 }
+                /* No seek either: with read-ahead the file position is
+                 * irrelevant (every read seeks explicitly), and the play
+                 * head has not moved, so the buffered chunk is still valid.
+                 * A re-trigger therefore costs no SD access at all. */
             }
         } else if (preset->type == AMY_PCM_TYPE_ROM) {
             // baked-in PCM - don't overrun.
@@ -249,7 +364,15 @@ void pcm_note_off(uint16_t osc) {
 }
 
 
+static uint32_t fill_sample_from_file_at(memorypcm_preset_t *preset_p,
+                                         int16_t *dest, uint32_t frames_needed);
+
 uint32_t fill_sample_from_file(memorypcm_preset_t *preset_p, uint32_t frames_needed) {
+    return fill_sample_from_file_at(preset_p, preset_p->sample_ram, frames_needed);
+}
+
+static uint32_t fill_sample_from_file_at(memorypcm_preset_t *preset_p,
+                                         int16_t *dest, uint32_t frames_needed) {
     //fprintf(stderr, "fsff %ld frames\n", frames_needed);
     uint32_t bytes_per_frame = preset_p->channels * 2;
     uint32_t frames_available = 0;
@@ -263,7 +386,7 @@ uint32_t fill_sample_from_file(memorypcm_preset_t *preset_p, uint32_t frames_nee
         preset_p->file_handle,
         preset_p->channels,
         &preset_p->file_bytes_remaining,
-        preset_p->sample_ram,
+        dest,
         frames_needed);
     return frames_read;
 }
@@ -284,6 +407,82 @@ static void reverse_file_buffer(memorypcm_preset_t *preset_p, uint32_t frames) {
             ram[j * channels + c] = tmp;
         }
     }
+}
+
+/* ── Forward prefetch ─────────────────────────────────────────────────
+ * Called from a low-priority task (never from the audio path).  Services one
+ * pending request per call and returns true if it did work, so the caller can
+ * spin without a delay when a deck is streaming. */
+static volatile uint32_t s_pf_reads;
+static volatile int64_t  s_pf_read_max_us;
+
+void pcm_prefetch_stats(uint32_t *count, int64_t *max_us) {
+    *count = s_pf_reads;
+    *max_us = s_pf_read_max_us;
+    s_pf_reads = 0;
+    s_pf_read_max_us = 0;
+}
+
+bool pcm_service_prefetch(void)
+{
+    for (memorypcm_ll_t *node = memorypcm_ll_start; node != NULL; node = node->next) {
+        memorypcm_preset_t *preset = node->preset;
+        if (preset == NULL || preset->type != AMY_PCM_TYPE_FILE) continue;
+        if (preset->pf_state != PCM_PF_REQUEST) continue;
+        if (preset->sample_ram == NULL || preset->channels == 0) {
+            preset->pf_state = PCM_PF_IDLE;
+            continue;
+        }
+        const uint32_t gen = preset->pf_gen;
+
+        const uint32_t bytes_per_frame = (uint32_t)preset->channels * 2U;
+        const uint32_t total_frames = preset->file_data_bytes / bytes_per_frame;
+        uint32_t start = preset->pf_start;
+        uint32_t want = preset->pf_want;
+        if (start >= total_frames) want = 0;
+        else if (want > total_frames - start) want = total_frames - start;
+
+        /* The half that is NOT being played. */
+        int16_t *dest = preset->sample_ram +
+            (preset->fwd_base ? 0 : PCM_FWD_HALF_FRAMES) * preset->channels;
+
+        uint32_t got = 0;
+        if (want > 0 && preset->file_data_offset != 0) {
+            if (preset->pf_handle == 0) {
+                if (amy_global.config.amy_external_fopen_hook == NULL) {
+                    preset->pf_state = PCM_PF_IDLE;
+                                return true;
+                }
+                preset->pf_handle =
+                    amy_global.config.amy_external_fopen_hook(preset->filename, "rb");
+                if (preset->pf_handle == 0) {
+                    /* No second handle: let the render task read instead. */
+                    preset->pf_state = PCM_PF_IDLE;
+                    return true;
+                }
+            }
+            const int64_t t0 = esp_timer_get_time();
+            amy_global.config.amy_external_fseek_hook(
+                preset->pf_handle,
+                preset->file_data_offset + start * bytes_per_frame);
+            uint32_t remaining = preset->file_data_bytes - start * bytes_per_frame;
+            const uint32_t avail = remaining / bytes_per_frame;
+            got = wave_read_pcm_frames_s16(preset->pf_handle, preset->channels,
+                                           &remaining, dest,
+                                           want < avail ? want : avail);
+            const int64_t dt = esp_timer_get_time() - t0;
+            if (dt > s_pf_read_max_us) s_pf_read_max_us = dt;
+            ++s_pf_reads;
+        }
+        if (gen != preset->pf_gen) {
+            preset->pf_state = PCM_PF_IDLE;   /* cancelled while reading */
+            return true;
+        }
+        preset->pf_frames = got;
+        preset->pf_state = PCM_PF_READY;
+        return true;
+    }
+    return false;
 }
 
 SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
@@ -320,10 +519,24 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                 uint32_t total_frames = preset->file_data_bytes /
                                         (preset->channels * 2U);
                 if (frame > total_frames) frame = total_frames;
-                uint32_t byte_pos = frame * preset->channels * 2U;
-                amy_global.config.amy_external_fseek_hook(
-                    preset->file_handle, preset->file_data_offset + byte_pos);
-                preset->file_bytes_remaining = preset->file_data_bytes - byte_pos;
+                /* A small correction that lands inside the chunk already in
+                 * RAM costs nothing: just move the play head.  The servo
+                 * does this several times a second while the platter is
+                 * being pitched or scratched, and re-reading for each one
+                 * was the 20-40 ms stall left in that path. */
+                const bool in_chunk =
+                    preset->fwd_valid && frame >= preset->fwd_start &&
+                    frame + 1U <= preset->fwd_start + preset->fwd_frames;
+                if (!in_chunk) {
+                    uint32_t byte_pos = frame * preset->channels * 2U;
+                    amy_global.config.amy_external_fseek_hook(
+                        preset->file_handle, preset->file_data_offset + byte_pos);
+                    preset->file_bytes_remaining = preset->file_data_bytes - byte_pos;
+                    preset->fwd_valid = false;
+                    preset->pf_state = PCM_PF_IDLE;
+                    ++preset->pf_gen;
+                    preset->steady_since_us = 0;
+                }
                 atomic_store_explicit(&preset->current_frame, frame,
                                       memory_order_release);
                 preset->rev_valid = false;
@@ -350,6 +563,7 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
             }
             bool reached_start = false;
             if (reverse) {
+                preset->steady_since_us = 0;
                 uint32_t here = atomic_load_explicit(&preset->current_frame,
                                                      memory_order_acquire);
                 /* Refill only when this block would run off the bottom of the
@@ -359,15 +573,20 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                             (preset->rev_hi - here) + frames_needed <= preset->rev_frames;
                 if (!have) {
                     const int64_t refill_t0 = esp_timer_get_time();
-                    uint32_t want = here < PCM_REVERSE_CHUNK_FRAMES
-                                        ? here : PCM_REVERSE_CHUNK_FRAMES;
+                    uint32_t want = here < PCM_REVERSE_REFILL_FRAMES
+                                        ? here : PCM_REVERSE_REFILL_FRAMES;
                     uint32_t rstart = here - want;
                     uint32_t byte_pos = rstart * preset->channels * 2U;
+                    pcm_file_lock();
                     amy_global.config.amy_external_fseek_hook(
                         preset->file_handle, preset->file_data_offset + byte_pos);
                     preset->file_bytes_remaining = preset->file_data_bytes - byte_pos;
                     uint32_t got = fill_sample_from_file(preset, want);
+                    pcm_file_unlock();
                     reverse_file_buffer(preset, got);
+                    preset->fwd_valid = false;   /* buffer now holds reversed audio */
+                    preset->pf_state = PCM_PF_IDLE;
+                    ++preset->pf_gen;
                     preset->rev_hi = here;
                     preset->rev_frames = got;
                     preset->rev_valid = (got > 0);
@@ -393,38 +612,144 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                  * note, or the DJ layer re-triggers it every rate update. */
                 silent_hold = (avail < frames_needed);
             } else {
-                /* Re-seek to the stored position rather than trusting the
-                 * sequential file pointer: the position advances by the
-                 * consumed amount below, so the read must be derived from it
-                 * too (this also makes direction switches and servo seeks
-                 * land exactly). */
+                /* Forward: play from the current half of the buffer while the
+                 * prefetch task fills the other half (see PCM_FWD_HALF_FRAMES).
+                 * The render task only touches the card when a prefetch did
+                 * not arrive in time, which keeps the DAC fed. */
                 uint32_t start = atomic_load_explicit(&preset->current_frame,
                                                       memory_order_acquire);
-                /* Trim: stop at the one-past-last frame set by the editor
-                 * (0 = whole file).  Limiting frames_needed makes the
-                 * standard end-of-file path below stop the note. */
                 uint32_t play_end = atomic_load_explicit(&preset->play_end_frame,
                                                          memory_order_acquire);
-                if (play_end != 0) {
-                    if (start >= play_end) {
-                        synth[osc]->status = SYNTH_OFF;
-                        return 0;
-                    }
-                    uint32_t remaining = play_end - start;
-                    if (frames_needed > remaining) frames_needed = remaining;
+                if (play_end != 0 && start >= play_end) {
+                    synth[osc]->status = SYNTH_OFF;
+                    return 0;
                 }
-                uint32_t byte_pos = start * preset->channels * 2U;
-                amy_global.config.amy_external_fseek_hook(
-                    preset->file_handle, preset->file_data_offset + byte_pos);
-                preset->file_bytes_remaining = preset->file_data_bytes - byte_pos;
-                preset->rev_valid = false;   /* buffer now holds forward audio */
-                sample_length = fill_sample_from_file(preset, frames_needed);
+                bool covered = preset->fwd_valid && start >= preset->fwd_start &&
+                               (start - preset->fwd_start) + frames_needed <=
+                                   preset->fwd_frames;
+                if (!covered) {
+                    /* Adopt the prefetched half when it covers this block.
+                     * Chunks overlap by PCM_FWD_OVERLAP_FRAMES so the play
+                     * head, which advances by a fractional 256 frames per
+                     * block, always lands inside the next chunk instead of a
+                     * few frames past its start. */
+                    if (preset->pf_state == PCM_PF_READY &&
+                        start >= preset->pf_start &&
+                        start + frames_needed <=
+                            preset->pf_start + preset->pf_frames) {
+                        /* Adopt the prefetched half and flip. */
+                        preset->fwd_base ^= 1;
+                        preset->fwd_start = preset->pf_start;
+                        preset->fwd_frames = preset->pf_frames;
+                        preset->fwd_valid = preset->pf_frames > 0;
+                        preset->pf_state = PCM_PF_IDLE;
+                    } else {
+                        /* No usable prefetch (first block, a seek, or the
+                         * reader fell behind): read synchronously.  Small on
+                         * purpose — while scrubbing this runs on every servo
+                         * seek, and a 32 KB read measured 20-30 ms inside a
+                         * 53 ms ring.  PCM_FWD_FALLBACK_FRAMES is sized to
+                         * cover a prefetch started at the same moment.
+                         *
+                         * A read that the play head is still heading into is
+                         * NOT cancelled: dropping it meant the fallback ran
+                         * out before any prefetch could finish, so the deck
+                         * fell back forever. */
+                        const bool pf_still_ahead =
+                            preset->pf_state == PCM_PF_REQUEST &&
+                            start <= preset->pf_start &&
+                            preset->pf_start <= start + PCM_FWD_HALF_FRAMES;
+                        if (!pf_still_ahead) {
+                            preset->pf_state = PCM_PF_IDLE;
+                            ++preset->pf_gen;
+                        }
+                        uint32_t want = PCM_FWD_FALLBACK_FRAMES;
+                        const uint32_t bytes_per_frame =
+                            (uint32_t)preset->channels * 2U;
+                        const uint32_t total_frames = bytes_per_frame
+                            ? preset->file_data_bytes / bytes_per_frame : 0;
+                        if (start >= total_frames) {
+                            want = 0;
+                        } else if (want > total_frames - start) {
+                            want = total_frames - start;
+                        }
+                        if (play_end != 0 && want > play_end - start) {
+                            want = play_end - start;
+                        }
+                        if (want > 0) {
+                            const int64_t refill_t0 = esp_timer_get_time();
+                            int16_t *dest = preset->sample_ram +
+                                (preset->fwd_base ? PCM_FWD_HALF_FRAMES : 0) *
+                                    preset->channels;
+                            uint32_t byte_pos = start * preset->channels * 2U;
+                            pcm_file_lock();
+                            amy_global.config.amy_external_fseek_hook(
+                                preset->file_handle,
+                                preset->file_data_offset + byte_pos);
+                            preset->file_bytes_remaining =
+                                preset->file_data_bytes - byte_pos;
+                            uint32_t got =
+                                fill_sample_from_file_at(preset, dest, want);
+                            pcm_file_unlock();
+                            const int64_t refill_dt =
+                                esp_timer_get_time() - refill_t0;
+                            s_fwd_refill_sum_us += refill_dt;
+                            if (refill_dt > s_fwd_refill_max_us) {
+                                s_fwd_refill_max_us = refill_dt;
+                            }
+                            ++s_fwd_refills;
+                            preset->fwd_start = start;
+                            preset->fwd_frames = got;
+                            preset->fwd_valid = (got > 0);
+                        } else {
+                            preset->fwd_frames = 0;
+                            preset->fwd_valid = false;
+                        }
+                    }
+                    preset->rev_valid = false;   /* buffer now holds forward audio */
+                }
+                uint32_t off = (preset->fwd_valid && start >= preset->fwd_start)
+                                   ? start - preset->fwd_start : 0;
+                uint32_t avail = (preset->fwd_frames > off)
+                                     ? preset->fwd_frames - off : 0;
+                sample_length = frames_needed < avail ? frames_needed : avail;
+                block_data = preset->sample_ram +
+                             (size_t)(preset->fwd_base * PCM_FWD_HALF_FRAMES + off) *
+                                 preset->channels;
                 if (played_f > (float)sample_length) played_f = (float)sample_length;
                 preset->play_frac += played_f;
                 uint32_t played = (uint32_t)preset->play_frac;
                 preset->play_frac -= (float)played;
                 atomic_store_explicit(&preset->current_frame, start + played,
                                       memory_order_release);
+                /* Kick the next prefetch once half the chunk is gone; the
+                 * reader task has the remaining half to finish it. */
+                const int64_t now_us = esp_timer_get_time();
+                if (preset->steady_since_us == 0) preset->steady_since_us = now_us;
+                if (preset->pf_state == PCM_PF_IDLE && preset->fwd_valid &&
+                    now_us - preset->steady_since_us > 750000 &&
+                    avail <= PCM_FWD_PLAY_FRAMES / 2) {
+                    const uint32_t bytes_per_frame =
+                        (uint32_t)preset->channels * 2U;
+                    const uint32_t total_frames = bytes_per_frame
+                        ? preset->file_data_bytes / bytes_per_frame : 0;
+                    uint32_t next = preset->fwd_start + preset->fwd_frames;
+                    const uint32_t overlap =
+                        (preset->fwd_frames > PCM_FWD_OVERLAP_FRAMES * 2)
+                            ? PCM_FWD_OVERLAP_FRAMES : 0;
+                    next -= overlap;
+                    uint32_t want = PCM_FWD_HALF_FRAMES;
+                    if (next < total_frames) {
+                        if (want > total_frames - next) want = total_frames - next;
+                        if (play_end != 0 && next < play_end &&
+                            want > play_end - next) {
+                            want = play_end - next;
+                        }
+                        preset->pf_start = next;
+                        preset->pf_want = want;
+                        preset->pf_state = PCM_PF_REQUEST;
+                    }
+                }
             }
             if((sample_length != frames_needed || reached_start) && !silent_hold) {
                 // reached end of file (or, playing in reverse, the start)
@@ -597,10 +922,21 @@ int pcm_load_file() {
     memory_preset->rev_hi = 0;
     memory_preset->rev_frames = 0;
     memory_preset->rev_valid = false;
+    memory_preset->fwd_start = 0;
+    memory_preset->fwd_frames = 0;
+    memory_preset->fwd_valid = false;
+    memory_preset->fwd_base = 0;
+    memory_preset->pf_start = 0;
+    memory_preset->pf_frames = 0;
+    memory_preset->pf_want = 0;
+    memory_preset->pf_state = PCM_PF_IDLE;
+    memory_preset->pf_gen = 0;
+    memory_preset->steady_since_us = 0;
     memory_preset->file_handle = handle;
-    /* Room for a whole reverse read-ahead chunk, not just one block: the
-     * same buffer doubles as the back-scrub window (see render_pcm()). */
-    memory_preset->sample_ram = malloc_caps(PCM_REVERSE_CHUNK_FRAMES * info.channels * sizeof(int16_t),
+    memory_preset->pf_handle = 0;
+    /* One stream buffer serves both directions: two halves for forward
+     * playback/prefetch, one window for back-scrubbing (see render_pcm()). */
+    memory_preset->sample_ram = malloc_caps(PCM_STREAM_BUFFER_FRAMES * info.channels * sizeof(int16_t),
                                                      amy_global.config.ram_caps_sample);
     if (memory_preset->sample_ram == NULL) {
         fprintf(stderr, "No RAM left for file stream buffer\n");

@@ -871,6 +871,45 @@ void amy_deltas_reset() {
     amy_global.delta_qsize = 0;
 }
 
+/* ── Oscillator reservation ────────────────────────────────────────────
+ * Some oscillators are driven directly by the application instead of by an
+ * AMY instrument (the MD-7 Turntable deck, the Beat & Sampler WAV voices).
+ * They are invisible to osc_to_voice[], so the patch allocator in patches.c
+ * treated them as free: a 25-osc/voice patch such as #256 (dpwe piano) found
+ * a run that covered the deck's oscillators, claimed them and posted
+ * RESET_OSC for each — which wiped the deck mid-playback.  Anything flagged
+ * here is never handed to a patch. */
+#define AMY_MAX_OSC_INDEX 256
+static uint8_t s_osc_reserved[AMY_MAX_OSC_INDEX];
+
+void amy_reserve_osc(uint16_t osc, bool reserved) {
+    if (osc < AMY_MAX_OSC_INDEX) s_osc_reserved[osc] = reserved ? 1 : 0;
+}
+
+bool amy_osc_is_reserved(uint16_t osc) {
+    return osc < AMY_MAX_OSC_INDEX && s_osc_reserved[osc] != 0;
+}
+
+/* Output-stage clipping census.  AMY's soft clipper is a last-resort guard:
+ * its knee is only 0.9 -> 1.05 of full scale (1.3 dB) and everything beyond
+ * is a flat clamp, so a mix that sums above full scale is audibly cracked
+ * rather than gently compressed.  Counting how many samples enter the knee,
+ * and how many reach the flat clamp, is the only way to tell "the mix is
+ * over full scale" apart from "the engine is starving" or "a patch is
+ * broken" — both of which sound similar.  Reported by amy_bridge (Board C)
+ * once a second; not used by the engine itself. */
+static volatile uint32_t s_clip_soft, s_clip_hard;
+
+uint32_t amy_get_clip_counts(uint32_t *hard) {
+    if (hard) *hard = s_clip_hard;
+    return s_clip_soft;
+}
+
+void amy_reset_clip_counts(void) {
+    s_clip_soft = 0;
+    s_clip_hard = 0;
+}
+
 void alloc_osc(int osc, uint8_t *max_num_breakpoints) {
     peek_stack("alloc_osc");
     uint8_t default_num_breakpoints[MAX_BREAKPOINT_SETS] = {DEFAULT_NUM_BREAKPOINTS, DEFAULT_NUM_BREAKPOINTS};
@@ -1988,8 +2027,10 @@ int16_t * amy_fill_buffer() {
 
             int32_t uintval = S2L(fsample);
             if (uintval >= FIRST_NONLIN) {
+                ++s_clip_soft;
                 if (uintval >= FIRST_HARDCLIP) {
                     uintval = SAMPLE_MAX;
+                    ++s_clip_hard;
                 } else {
                     uintval = clipping_lookup_table[uintval - FIRST_NONLIN];
                 }
