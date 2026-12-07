@@ -1,0 +1,152 @@
+# MD-7 MIDI implementation (proposed)
+
+Status: proposal for discussion, 2026-12-07. Board C receives MIDI from USB and BLE and
+passes each message to Board A as `CMD_MIDI_IN` (`main/midi_in.c`, added in PR #4). This page suggests what Board A does
+with those messages, so a DAW, a hardware controller or a web editor can play the MD-7 and
+set its sound. Nothing here changes Board B or Board C beyond what #4 already does.
+
+The guiding rule: **a MIDI message does exactly what the matching knob, key or button on the
+device does.** Board A applies it through the same code path, so the screen, the LEDs and
+Board C stay in step, and nothing new needs storing.
+
+## 1. What Board C does (PR #4)
+
+| Message                                | Board C                                                           |
+| -------------------------------------- | ----------------------------------------------------------------- |
+| Channel messages (all channels)        | Forwarded to A: `CMD_MIDI_IN` + source (0 USB, 1 BLE) + 1–3 bytes |
+| System common, real-time               | Forwarded to A                                                    |
+| Active Sensing (`FE`)                  | Dropped                                                           |
+| Device Inquiry (`F0 7E <id> 06 01 F7`) | Answered by C: Identity Reply with Board C's firmware version     |
+| Other SysEx                            | Dropped                                                           |
+
+Running status, SysEx and real-time bytes inside other messages are already resolved: every
+`CMD_MIDI_IN` holds one complete, valid message. Note on with velocity 0 arrives as sent;
+Board A treats it as note off.
+
+## 2. Channel
+
+Board A acts on messages on the MIDI channel set on the MIDI / USB page (the one MIDI out
+already uses, `md7midi/ch`) and ignores the other fifteen. An "Omni" choice on that page
+would be a cheap later addition.
+
+## 3. Phase 1: Free Play
+
+Applied while Free Play is the active mode, ignored in the other modes for now (§6). Values
+are the raw 0–127 Board A already uses, so a CC lands exactly where the disc would put it.
+
+### 3.1 Notes, bend, sustain
+
+| Message                            | Does                                                    | Board A path today                            |
+| ---------------------------------- | ------------------------------------------------------- | --------------------------------------------- |
+| Note on `9n kk vv`                 | Plays note `kk` with velocity `vv` on the current patch | `CMD_NOTE_ON` (keys always send velocity 100) |
+| Note off `8n kk vv`, or `9n kk 00` | Releases it                                             | `CMD_NOTE_OFF`                                |
+| Pitch bend `En ll mm`              | Bends, 14-bit, centre 8192: passed through unchanged    | `CMD_PITCH_BEND`, as the BEND role sends      |
+| CC64 Sustain                       | ≥ 64 on, < 64 off                                       | `sound_comm_set_sustain()`                    |
+
+MIDI notes are absolute: the device's octave shift (M0) does not move them.
+
+### 3.2 Patch select: Bank Select + Program Change
+
+The 360 patch slots are split into three banks of 128, which keeps the Juno-106 and DX7 sets
+on their own banks:
+
+| CC0 (Bank MSB) | Program 0–127 selects | Contents                                                             |
+| -------------- | --------------------- | -------------------------------------------------------------------- |
+| 0 (default)    | patch 0–127           | Juno-106                                                             |
+| 1              | patch 128–255         | DX7                                                                  |
+| 2              | patch 256–359         | 256 dpwe piano, 257 amyboard, 258–359 user WAV slots (program 2–103) |
+
+`patch = bank × 128 + program`. A result above 359 is ignored. CC32 (Bank LSB) is accepted
+and ignored. The bank is remembered until the next CC0, as MIDI expects, and starts at 0.
+Selecting a patch goes through `freeplay_set_patch()`, so user slots arm the same way the SFX
+browser arms them (`CMD_SLOT_PATCH_ARM`). Saving it to `synth/sound_fx`, as the browser does
+when it closes (`mode_sfx.c`), keeps the choice over a reboot; a short delay after the last
+Program Change would avoid an NVS write for every message while a controller scrolls.
+
+### 3.3 Sound parameters (the 12 AUX3 roles)
+
+Standard MIDI numbers where one exists (GM2 sound controllers), so most controllers and DAW
+instruments work without mapping. The rest use CCs MIDI leaves undefined (102–119).
+
+| CC  | Role (AUX3) | Device param          | Value                                                            | Why this number                |
+| --- | ----------- | --------------------- | ---------------------------------------------------------------- | ------------------------------ |
+| 1   | MOD         | `PARAM_FILTER_MOD`    | 0–127                                                            | Mod wheel                      |
+| 74  | FILT        | `PARAM_FILTER_CUTOFF` | 0–127                                                            | GM2 Brightness (cutoff)        |
+| 71  | RES         | `PARAM_FILTER_RES`    | 0–127                                                            | GM2 Timbre / resonance         |
+| 102 | ENV         | `PARAM_FILTER_ENV`    | 0–127                                                            | undefined                      |
+| 103 | KBD         | `PARAM_FILTER_KBD`    | 0–127                                                            | undefined                      |
+| 104 | TYPE        | `PARAM_FILTER_TYPE`   | 0–31 LP12, 32–63 LP24, 64–95 BP, 96–127 HP (the zones TYPE uses) | undefined                      |
+| 77  | VIB         | `PARAM_VIBRATO`       | 0 off, 1–127 depth                                               | GM2 Vibrato depth              |
+| 73  | ATK         | `PARAM_ADSR_ATTACK`   | 0–127                                                            | GM2 Attack time                |
+| 75  | DEC         | `PARAM_ADSR_DECAY`    | 0–127                                                            | GM2 Decay time                 |
+| 79  | SUS         | `PARAM_ADSR_SUSTAIN`  | 0–127                                                            | GM2 sound controller 10 (free) |
+| 72  | REL         | `PARAM_ADSR_RELEASE`  | 0–127                                                            | GM2 Release time               |
+| —   | BEND        | pitch bend            | see §3.1                                                         | Pitch bend message             |
+
+Each CC sets the role's value (`s_pval`) and sends it to Board C through the same function
+the disc uses, so the display follows. It should not change which role AUX3 has selected, and
+it should share the disc's 50 Hz send limit so a fast controller cannot flood the UART.
+
+### 3.4 Channel mode messages
+
+| CC                        | Does                                                                     |
+| ------------------------- | ------------------------------------------------------------------------ |
+| 120 All Sound Off         | `CMD_ALL_NOTES_OFF`                                                      |
+| 121 Reset All Controllers | Bend to centre, sustain off, MOD to 0 (the spring roles' rest positions) |
+| 123 All Notes Off         | `CMD_ALL_NOTES_OFF`                                                      |
+
+## 4. Phase 2: reading the state back
+
+An editor has to show the device's real values, and today they exist only in Board A's RAM.
+This needs no SysEx:
+
+- **State dump: CC119 (any value).** Board A answers by sending its current Free Play state
+  out as the same messages it accepts: CC0 + Program Change for the patch, then the eleven CCs
+  of §3.3, through the existing `CMD_MIDI_CC` path. (A Program Change out needs a small
+  addition next to `CMD_MIDI_CC`.)
+- **Live echo.** When a value changes on the device (disc, SFX browser), Board A sends the
+  same CC out, rate-limited like the CC7 knob feature (100 ms). An editor then follows the
+  hardware as it is played. Echoed back by a DAW, it sets the same value again, which is
+  harmless.
+
+**One clash to settle first:** Board C sends `Bn 01 vel` (CC1) after every note on and
+`Bn 01 00` after every note off, as a velocity mirror. With MOD on CC1, an editor would see
+MOD jump with every note, and a DAW that echoes MIDI back would move MOD in time with the
+playing. Suggestion: once Phase 2 lands, make the mirror a MIDI-page option, off by default,
+or move it to an undefined CC such as 105.
+
+## 5. Phase 3: when the features exist
+
+| Message                                             | Use                                                                           | Waits for                                                  |
+| --------------------------------------------------- | ----------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| CC91 Reverb, CC93 Chorus, CC94 Effects 4 (as delay) | `PARAM_FX_MIX` / `PARAM_FX_RATE` / `PARAM_FX_TIME` (the GM2 effect-depth CCs) | Board C implementing `PARAM_FX_*` (they are dropped today) |
+| Clock `F8`, Start `FA`, Continue `FB`, Stop `FC`    | Sync Drum Looper, Sequencer and the Free Play arp to a DAW                    | A tempo follower on Board A                                |
+| Song Position `F2`                                  | Locate the Sequencer                                                          | Same                                                       |
+
+## 6. Other modes (later)
+
+Ignoring MIDI outside Free Play keeps Phase 1 small and predictable. Natural next steps:
+
+- **Beat & Sampler:** notes 60–72 play the 13 kit keys (C to C-HIGH), as the keys do.
+- **Sequencer:** notes record into the selected track, like the keys in REC.
+- **Chord mode:** the same as Free Play, once it is reachable again.
+
+## 7. NRPN (reserved)
+
+Every Phase 1 value is 0–127, so CCs are enough and NRPN is not needed yet. If 14-bit or
+out-of-range values come along (arp BPM 40–240, user-slot tune −24..+24 semitones ±100
+cents, octave −2..+2), the suggestion is NRPN with MSB 1 for Free Play, LSB as the parameter
+number, and Data Entry MSB/LSB (CC6/CC38) for the value, rather than more CCs.
+
+## 8. Summary chart
+
+| Function         | Received (proposed)                                  | Transmitted today                          |
+| ---------------- | ---------------------------------------------------- | ------------------------------------------ |
+| Channel          | MIDI page channel                                    | MIDI page channel                          |
+| Note on / off    | Yes (Free Play), velocity used                       | Yes, every note the engine plays           |
+| Pitch bend       | Yes, 14-bit                                          | No                                         |
+| Program Change   | Yes, with CC0 bank 0–2                               | No (Phase 2 dump)                          |
+| Control Change   | 0, 1, 64, 71–75, 77, 79, 102–104, 119, 120, 121, 123 | 1 (velocity mirror), 7 (knob feature), 123 |
+| Aftertouch       | No                                                   | No                                         |
+| System real-time | Forwarded to A, unused (Phase 3)                     | No                                         |
+| SysEx            | Device Inquiry only (Board C)                        | Identity Reply                             |
