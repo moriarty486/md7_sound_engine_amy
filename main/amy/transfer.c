@@ -772,12 +772,26 @@ int wave_parse_header(uint32_t handle, wave_info_t *info, uint32_t *data_bytes,
             tmp_info.channels = read_u16_le(fmt_chunk + 2);
             tmp_info.sample_rate = read_u32_le(fmt_chunk + 4);
             uint16_t bits_per_sample = read_u16_le(fmt_chunk + 14);
+            uint32_t fmt_read = sizeof(fmt_chunk);
+            if (audio_format == 0xFFFE) {
+                /* WAVE_FORMAT_EXTENSIBLE, which many editors and DAWs
+                 * write: cbSize(2) + validBits(2) + channelMask(4) +
+                 * SubFormat GUID(16), whose first two bytes are the real
+                 * format tag (1 = PCM). */
+                uint8_t ext[24];
+                if (chunk_size < sizeof(fmt_chunk) + sizeof(ext) ||
+                    !read_exact(handle, ext, sizeof(ext))) {
+                    return 0;
+                }
+                fmt_read += sizeof(ext);
+                audio_format = read_u16_le(ext + 8);
+            }
             if (audio_format != 1 || bits_per_sample != 16 ||
                 tmp_info.sample_rate == 0 ||
                 tmp_info.channels == 0 || tmp_info.channels > 2) {
                 return 0;
             }
-            if (!skip_bytes(handle, chunk_size - sizeof(fmt_chunk))) {
+            if (!skip_bytes(handle, chunk_size - fmt_read)) {
                 return 0;
             }
             offset += chunk_size;

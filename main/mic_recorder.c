@@ -26,7 +26,7 @@ static const char *TAG = "MIC_REC";
 #define RING_FRAMES    (MIC_REC_RATE * RING_SECONDS)
 
 /* ── capture state (audio → rec task) ── */
-static uint8_t       *s_ring;                  /* int16 frames, PSRAM */
+static int16_t       *s_ring;                  /* int16 frames, PSRAM */
 static uint32_t       s_ring_cap;
 static _Atomic uint32_t s_head, s_tail;        /* monotonic frame counters */
 static _Atomic uint8_t  s_level;               /* fast level 0-100 */

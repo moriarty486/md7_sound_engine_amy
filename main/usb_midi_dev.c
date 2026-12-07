@@ -12,12 +12,14 @@
 #include "usb_midi_dev.h"
 
 #include <stdatomic.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "class/hid/hid_device.h"
 #include "hid_mouse_desc.h"
 #include "class/midi/midi_device.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
 
@@ -73,12 +75,28 @@ static const tusb_desc_device_t s_device_desc = {
     .bNumConfigurations = 0x01,
 };
 
+/* "MD7-" + the factory base MAC in hex, filled in by usb_midi_dev_start()
+ * so two units on one host get different serials (hosts and DAWs tell
+ * same-named ports apart by it). */
+static char s_serial[sizeof("MD7-") + 12];
+
 static const char *s_string_desc[] = {
     (char[]){ 0x09, 0x04 },   /* 0: language = English (US) */
     "MD-7",                   /* 1: manufacturer */
     "MD-7 MIDI + HID",        /* 2: product */
-    "MD7-0001",               /* 3: serial */
+    s_serial,                 /* 3: serial */
 };
+
+static void fill_serial(void)
+{
+    uint8_t mac[6];
+    if (esp_efuse_mac_get_default(mac) != ESP_OK) {
+        strcpy(s_serial, "MD7-0001");   /* the old fixed serial */
+        return;
+    }
+    snprintf(s_serial, sizeof(s_serial), "MD7-%02X%02X%02X%02X%02X%02X",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
 
 /* ── TinyUSB HID callbacks ─────────────────────── */
 uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance)
@@ -126,6 +144,8 @@ static void device_event_cb(tinyusb_event_t *event, void *arg)
 esp_err_t usb_midi_dev_start(void)
 {
     if (atomic_load(&s_installed)) return ESP_OK;
+
+    fill_serial();
 
     tinyusb_config_t cfg = TINYUSB_DEFAULT_CONFIG(device_event_cb);
     cfg.descriptor.device = &s_device_desc;
