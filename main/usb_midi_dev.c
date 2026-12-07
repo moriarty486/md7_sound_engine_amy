@@ -181,12 +181,11 @@ bool usb_midi_dev_is_mounted(void)   { return atomic_load(&s_mounted); }
 void usb_midi_dev_write(const uint8_t *packets, size_t len)
 {
     if (!atomic_load(&s_installed) || !tud_midi_mounted()) return;
-    /* tud_midi_stream_write() drops what the FIFO cannot take; keep the
-     * packet grid (4 bytes) so the host never sees a torn event. */
-    size_t off = 0;
-    while (off + 4 <= len) {
-        if (tud_midi_stream_write(0, packets + off, 4) != 4) break;
-        off += 4;
+    /* Whole 4-byte event packets. (tud_midi_stream_write() takes raw MIDI
+     * bytes, so it sent each packet's CIN byte as a stray byte of its own.)
+     * Stop at the first packet the FIFO cannot take. */
+    for (size_t off = 0; off + 4 <= len; off += 4) {
+        if (!tud_midi_packet_write(packets + off)) break;
     }
 }
 
