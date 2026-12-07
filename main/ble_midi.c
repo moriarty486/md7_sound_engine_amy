@@ -18,6 +18,8 @@
 #include "ble_midi.h"
 #include "bt_antenna_test.h"
 #include "hid_mouse_desc.h"
+#include "midi_in.h"
+#include "midi_in_parse.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -385,7 +387,10 @@ static void gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
 
     case ESP_GATTS_WRITE_EVT: {
         uint16_t h = param->write.handle;
-        if (h == s_midi_handles[IDX_MIDI_CCCD] && param->write.len == 2) {
+        if (h == s_midi_handles[IDX_MIDI_VAL]) {
+            /* MIDI from the host (BLE-MIDI packet); midi_in parses it. */
+            midi_in_ble_packet(param->write.value, param->write.len);
+        } else if (h == s_midi_handles[IDX_MIDI_CCCD] && param->write.len == 2) {
             s_midi_cccd[0] = param->write.value[0];
             s_midi_cccd[1] = param->write.value[1];
         } else if (h == s_hid_handles[IDX_HID_REPORT_CCCD] &&
@@ -473,6 +478,14 @@ void ble_midi_send(const uint8_t *msg, size_t len)
     pkt[1] = 0x80 | (uint8_t)(ts & 0x7F);          /* timestamp low          */
     memcpy(&pkt[2], msg, len);
     send_midi_notify(pkt, len + 2);
+}
+
+void ble_midi_send_bytes(const uint8_t *msg, size_t len)
+{
+    if (!atomic_load(&s_midi_on)) return;
+    uint8_t pkt[20];   /* fits the default 23-byte ATT MTU */
+    size_t n = ble_midi_pack(ble_midi_ts(), msg, len, pkt, sizeof(pkt));
+    if (n) send_midi_notify(pkt, n);
 }
 
 bool ble_hid_send_report(uint8_t buttons, int8_t x, int8_t y, int8_t wheel,

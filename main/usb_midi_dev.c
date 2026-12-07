@@ -10,6 +10,7 @@
  * the two may be installed, which is why the role is chosen at boot.
  */
 #include "usb_midi_dev.h"
+#include "midi_in.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -187,6 +188,27 @@ void usb_midi_dev_write(const uint8_t *packets, size_t len)
     for (size_t off = 0; off + 4 <= len; off += 4) {
         if (!tud_midi_packet_write(packets + off)) break;
     }
+}
+
+void usb_midi_dev_write_bytes(const uint8_t *msg, size_t len)
+{
+    if (!atomic_load(&s_installed) || !tud_midi_mounted() || !msg) return;
+    tud_midi_stream_write(0, msg, (uint32_t)len);
+}
+
+size_t usb_midi_dev_read(uint8_t *buf, size_t cap)
+{
+    if (!atomic_load(&s_installed) || !tud_midi_mounted() || !buf || !cap) {
+        return 0;
+    }
+    return tud_midi_stream_read(buf, (uint32_t)cap);
+}
+
+/* TinyUSB calls this (from its own task) when the host has sent MIDI. */
+void tud_midi_rx_cb(uint8_t itf)
+{
+    (void)itf;
+    midi_in_notify_usb();
 }
 
 bool usb_midi_dev_hid_report(uint8_t buttons, int8_t x, int8_t y,
