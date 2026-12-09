@@ -16,6 +16,7 @@
 #include "bt_antenna_test.h"
 #include "usb_audio_host.h"
 #include "midi_out.h"
+#include "midi_in.h"
 
 #include <stdio.h>
 #include "esp_timer.h"
@@ -189,6 +190,8 @@ extern "C" void app_main(void)
                      esp_err_to_name(usb_ret));
         }
     }
+    /* MIDI input first, so it is ready when the transports start. */
+    midi_in_init();
     /* BLE-MIDI / BLE-HID services + (when enabled) the USB device stack. */
     midi_out_init();
 

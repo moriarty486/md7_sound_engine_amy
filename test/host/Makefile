@@ -1,0 +1,30 @@
+# Host tests for Board C code that has no ESP-IDF dependencies.
+# Run from the repository root with: make -C test/host
+#
+# Built with AddressSanitizer and UndefinedBehaviorSanitizer, so an
+# out-of-bounds read or write fails the run rather than passing silently.
+
+CC ?= cc
+CFLAGS ?= -std=c11 -O1 -g -Wall -Wextra -Werror \
+          -fsanitize=address,undefined -fno-omit-frame-pointer
+MAIN := ../../main
+BUILD := build
+
+TESTS := $(BUILD)/test_midi_in_parse
+
+all: test
+
+test: $(TESTS)
+	@for t in $(TESTS); do ./$$t || exit 1; done
+
+$(BUILD)/test_midi_in_parse: test_midi_in_parse.c $(MAIN)/midi_in_parse.c \
+		$(MAIN)/midi_in_parse.h | $(BUILD)
+	$(CC) $(CFLAGS) -I$(MAIN) -o $@ test_midi_in_parse.c $(MAIN)/midi_in_parse.c
+
+$(BUILD):
+	mkdir -p $@
+
+clean:
+	rm -rf $(BUILD)
+
+.PHONY: all test clean

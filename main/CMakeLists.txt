@@ -17,6 +17,8 @@ idf_component_register(
         "usb_midi_dev.c"       # USB MIDI + HID device (composite)
         "ble_midi.c"           # BLE-MIDI + BLE-HID GATT services
         "midi_out.c"           # MIDI/HID fan-out + persisted role
+        "midi_in.c"            # MIDI input from USB/BLE → Board A
+        "midi_in_parse.c"      # MIDI byte parsing (host-tested: test/host)
         "es8388_driver.c"
         "es8388_bridge.cpp"
         # AMY synth engine (MIT, github.com/shorepine/amy)

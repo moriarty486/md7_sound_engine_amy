@@ -5,6 +5,7 @@
  * Receives framed audio commands from Board A over UART.
  */
 #pragma once
+#include <stdint.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -23,6 +24,11 @@ esp_err_t uart_slave_c_send_beat(uint8_t step, uint8_t total_steps);
 /** Send headphone-detect status to Board A (CMD_HP_STATUS).
  *  plugged: 1 = headphones plugged, 0 = speaker. */
 esp_err_t uart_slave_c_send_hp_status(uint8_t plugged);
+
+/** Forward one MIDI message (1-3 bytes) received from a host to Board A
+ *  (CMD_MIDI_IN). source: MIDI_IN_SRC_USB or MIDI_IN_SRC_BLE. */
+esp_err_t uart_slave_c_send_midi_in(uint8_t source, const uint8_t *msg,
+                                    uint8_t len);
 
 /** Send one raw inline-headset HID report and resulting USB volume to Board A. */
 esp_err_t uart_slave_c_send_usb_headset_report(const uint8_t *report,

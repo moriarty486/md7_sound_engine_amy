@@ -35,6 +35,10 @@ bool ble_midi_is_advertising(void);
  *  framing and timestamps are added here. */
 void ble_midi_send(const uint8_t *msg, size_t len);
 
+/** Send one MIDI message of any length that fits a single BLE-MIDI packet
+ *  (a short SysEx such as the Device Inquiry reply). */
+void ble_midi_send_bytes(const uint8_t *msg, size_t len);
+
 /** BLE HID input report: buttons bitmask, relative X/Y, wheel, AC Pan. */
 bool ble_hid_send_report(uint8_t buttons, int8_t x, int8_t y, int8_t wheel,
                          int8_t pan);

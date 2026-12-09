@@ -30,6 +30,14 @@ bool usb_midi_dev_is_mounted(void);
  *  Ignored unless the host has the MIDI interface open. */
 void usb_midi_dev_write(const uint8_t *packets, size_t len);
 
+/** Send raw MIDI bytes, one or more whole messages including SysEx;
+ *  TinyUSB packs them into event packets. Ignored when not mounted. */
+void usb_midi_dev_write_bytes(const uint8_t *msg, size_t len);
+
+/** Read up to cap bytes of MIDI the host has sent, as a raw byte stream.
+ *  Returns 0 when there is none or the device is not mounted. */
+size_t usb_midi_dev_read(uint8_t *buf, size_t cap);
+
 /** HID mouse report: relative motion, wheel and horizontal pan (-127..127).
  *  Returned false when the host has not requested a report yet. */
 bool usb_midi_dev_hid_report(uint8_t buttons, int8_t x, int8_t y,

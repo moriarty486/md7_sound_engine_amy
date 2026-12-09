@@ -115,7 +115,7 @@ esp_err_t uart_slave_send_framed_response(uint8_t cmd,
     /* Hex dump only for low-rate frames — building it costs ~133
      * snprintf() for every 30 Hz waveform frame otherwise. */
     if (cmd != CMD_PONG && cmd != CMD_BTN_EVENT && cmd != CMD_VU_LEVEL &&
-        cmd != CMD_WAVE_DATA) {
+        cmd != CMD_WAVE_DATA && cmd != CMD_MIDI_IN) {
         char hex_buf[256];
         size_t off = 0;
         for (uint8_t i = 0; i < pos && off < sizeof(hex_buf) - 4; i++) {
@@ -252,6 +252,16 @@ esp_err_t uart_slave_c_send_beat(uint8_t step, uint8_t total_steps)
 {
     uint8_t data[2] = { step, total_steps };
     return uart_slave_send_framed_response(CMD_BEAT_PULSE, data, 2);
+}
+
+/* ── MIDI received from a host, to Board A ────────────────── */
+esp_err_t uart_slave_c_send_midi_in(uint8_t source, const uint8_t *msg,
+                                    uint8_t len)
+{
+    if (!msg || len == 0 || len > 3) return ESP_ERR_INVALID_ARG;
+    uint8_t data[4] = { source };
+    memcpy(&data[1], msg, len);
+    return uart_slave_send_framed_response(CMD_MIDI_IN, data, (uint8_t)(1 + len));
 }
 
 /* ── Headphone detect status to Board A ───────────────────── */
