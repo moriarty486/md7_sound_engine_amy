@@ -68,7 +68,8 @@ static const uint16_t s_chr_hid_report     = ESP_GATT_UUID_HID_REPORT;
  * 16-bit ones. A 1-byte buffer makes create_attr_tab() fail with
  * ESP_GATT_ERROR. */
 static uint8_t s_decl_128[19] = { ESP_GATT_CHAR_PROP_BIT_READ |
-                                  ESP_GATT_CHAR_PROP_BIT_WRITE_NR };
+                                  ESP_GATT_CHAR_PROP_BIT_WRITE_NR |
+                                  ESP_GATT_CHAR_PROP_BIT_NOTIFY };
 static uint8_t s_decl_read[5] = { ESP_GATT_CHAR_PROP_BIT_READ };
 static uint8_t s_decl_wn[5]   = { ESP_GATT_CHAR_PROP_BIT_WRITE_NR };
 static uint8_t s_decl_rwn[5]  = { ESP_GATT_CHAR_PROP_BIT_READ |
