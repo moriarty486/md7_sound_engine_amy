@@ -1433,6 +1433,16 @@ static bool     s_adsr_active;
 #define VIB_TICK_US    4000
 #define VIB_MAX_SEMI   0.5f          /* +/-50 cents at depth 127 */
 
+/* AMY's pitch_bend is in octaves (it adds straight into the log2 frequency);
+ * everything here is kept in semitones and converted only on the way out. */
+static void bend_send(float semi)
+{
+    amy_event e = amy_default_event();
+    e.synth      = s_active_synth;
+    e.pitch_bend = semi / 12.0f;
+    amy_add_event(&e);
+}
+
 /* Vibrato rides the global pitch bend (drums & DJ decks zero their
  * COEF_BEND, so only the melodic synth is modulated). */
 static void vib_timer_cb(void *arg)
@@ -1442,10 +1452,7 @@ static void vib_timer_cb(void *arg)
     s_vib_phase += 2.0f * (float)M_PI * VIB_LFO_HZ * (VIB_TICK_US / 1000000.0f);
     if (s_vib_phase > 2.0f * (float)M_PI) s_vib_phase -= 2.0f * (float)M_PI;
     float depth = (s_vib_depth / 127.0f) * VIB_MAX_SEMI;
-    amy_event e = amy_default_event();
-    e.synth      = s_active_synth;
-    e.pitch_bend = s_vib_base_semi + depth * sinf(s_vib_phase);
-    amy_add_event(&e);
+    bend_send(s_vib_base_semi + depth * sinf(s_vib_phase));
 }
 
 void amy_bridge_set_vibrato(uint8_t depth)
@@ -1455,10 +1462,7 @@ void amy_bridge_set_vibrato(uint8_t depth)
     if (depth == 0) {
         if (s_vib_timer) esp_timer_stop(s_vib_timer);
         s_vib_phase = 0.0f;
-        amy_event e = amy_default_event();
-        e.synth      = s_active_synth;
-        e.pitch_bend = s_vib_base_semi;      /* restore the unmodulated bend */
-        amy_add_event(&e);
+        bend_send(s_vib_base_semi);          /* restore the unmodulated bend */
         printf("[AMY_BRIDGE] Vibrato off\n");
         return;
     }
@@ -2543,10 +2547,7 @@ void amy_bridge_set_octave(int8_t octave)
     float bend = (float)octave * 12.0f;
     s_vib_oct_semi  = bend;                       /* vibrato rides on top */
     s_vib_base_semi = s_vib_oct_semi + s_vib_man_semi;
-    amy_event e = amy_default_event();
-    e.synth      = s_active_synth;
-    e.pitch_bend = bend;  /* in semitones — sets the GLOBAL bend */
-    amy_add_event(&e);
+    bend_send(s_vib_base_semi);                   /* keeps the wheel's bend */
     printf("[AMY_BRIDGE] global pitch bend → %+.0f st (%d oct)\n",
            (double)bend, (int)octave);
 }
@@ -2558,10 +2559,7 @@ void amy_bridge_pitch_bend(uint8_t lo, uint8_t hi)
     float   bend = (float)(raw - 8192) / 4096.0f;
     s_vib_man_semi  = bend;                       /* vibrato rides on top */
     s_vib_base_semi = s_vib_oct_semi + s_vib_man_semi;
-    amy_event e = amy_default_event();
-    e.synth      = s_active_synth;
-    e.pitch_bend = bend;
-    amy_add_event(&e);
+    bend_send(s_vib_base_semi);                   /* keeps the octave shift */
 }
 
 esp_err_t amy_bridge_dj_load(uint8_t deck, const char *filename)
