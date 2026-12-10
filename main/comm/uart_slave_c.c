@@ -69,11 +69,12 @@ static bool s_muted = false;  /* Phase 1.1: mute local notes */
 static bool s_vu_stream_enabled = false;
 static int64_t s_vu_last_send_us = 0;
 #define VU_SEND_PERIOD_US 20000     /* ~50 Hz */
-/* AMY's output is conservative: full-loudness material peaks around
- * 5k-8k of int16.  Treat ~5120 (-16 dBFS) as the meter's 100% mark so
- * loud content lights all eight bars; the sqrt curve below keeps good
- * resolution for softer playing. */
-#define VU_PEAK_REF       5120.0f
+/* The meter's 100% mark is digital full scale.  It used to be 5120 (-16
+ * dBFS), calibrated when AMY's output was much quieter; after the bus
+ * calibration went up, a SINGLE piano voice measures 8444 and a five-note
+ * chord 14536 of 32767, so every note pegged the meter at 100 and it read
+ * full all the time.  The sqrt curve keeps the low end readable. */
+#define VU_PEAK_REF       32767.0f
 
 /* ── Waveform feed — 128 trigger-aligned samples per 30 Hz tick ── */
 static bool s_wave_stream_enabled = false;
