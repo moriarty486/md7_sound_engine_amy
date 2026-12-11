@@ -97,23 +97,20 @@ it should share the disc's 50 Hz send limit so a fast controller cannot flood th
 
 ## 4. Phase 2: reading the state back
 
-An editor has to show the device's real values, and today they exist only in Board A's RAM.
-This needs no SysEx:
+An editor has to show the device's real values, which exist only in Board A's RAM. This needs
+no SysEx:
 
-- **State dump: CC119 (any value).** Board A answers by sending its current Free Play state
+- **State dump: CC119 (any value).** In Free Play, Board A answers by sending its current state
   out as the same messages it accepts: CC0 + Program Change for the patch, then the eleven CCs
-  of §3.3, through the existing `CMD_MIDI_CC` path. (A Program Change out needs a small
-  addition next to `CMD_MIDI_CC`.)
-- **Live echo.** When a value changes on the device (disc, SFX browser), Board A sends the
-  same CC out, rate-limited like the CC7 knob feature (100 ms). An editor then follows the
-  hardware as it is played. Echoed back by a DAW, it sets the same value again, which is
-  harmless.
+  of §3.3, one message every 20 ms. Pitch bend is not sent: it springs back to centre.
+  Outside Free Play there is no answer.
+- **Live echo.** When the patch or a value changes on the device (disc, SFX browser), Board A
+  sends the same message out. Values a host has just set are not sent back to it.
 
-**One clash to settle first:** Board C sends `Bn 01 vel` (CC1) after every note on and
-`Bn 01 00` after every note off, as a velocity mirror. With MOD on CC1, an editor would see
-MOD jump with every note, and a DAW that echoes MIDI back would move MOD in time with the
-playing. Suggestion: once Phase 2 lands, make the mirror a MIDI-page option, off by default,
-or move it to an undefined CC such as 105.
+Program Change out is `CMD_MIDI_PC` (`0x90`) from Board A to Board C.
+
+Board C also sends a CC after every note on and off as a velocity mirror. It used CC1, which
+is MOD, so it now uses CC105.
 
 ## 5. Phase 3: when the features exist
 
@@ -145,8 +142,8 @@ number, and Data Entry MSB/LSB (CC6/CC38) for the value, rather than more CCs.
 | Channel          | MIDI page channel                                    | MIDI page channel                          |
 | Note on / off    | Yes (Free Play), velocity used                       | Yes, every note the engine plays           |
 | Pitch bend       | Yes, 14-bit                                          | No                                         |
-| Program Change   | Yes, with CC0 bank 0–2                               | No (Phase 2 dump)                          |
-| Control Change   | 0, 1, 64, 71–75, 77, 79, 102–104, 119, 120, 121, 123 | 1 (velocity mirror), 7 (knob feature), 123 |
+| Program Change   | Yes, with CC0 bank 0–2                               | Yes (Phase 2), with CC0 bank               |
+| Control Change   | 0, 1, 64, 71–75, 77, 79, 102–104, 119, 120, 121, 123 | 105 (velocity mirror), 7, 123, Phase 2     |
 | Aftertouch       | No                                                   | No                                         |
 | System real-time | Forwarded to A, unused (Phase 3)                     | No                                         |
 | SysEx            | Device Inquiry only (Board C)                        | Identity Reply                             |

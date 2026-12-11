@@ -210,6 +210,12 @@ void midi_out_cc(uint8_t cc, uint8_t value)
     send_message(msg, sizeof(msg));
 }
 
+void midi_out_program_change(uint8_t program)
+{
+    uint8_t msg[2] = { (uint8_t)(0xC0 | (atomic_load(&s_channel) - 1)), program };
+    send_message(msg, sizeof(msg));
+}
+
 void midi_out_all_notes_off(void)
 {
     /* CC 123 = All Notes Off, on the configured channel. */
