@@ -1393,6 +1393,12 @@ static void handle_command(const uint8_t *buf, int len)
         }
         break;
 
+    case CMD_MIDI_PC:
+        if (len >= 2) {
+            midi_out_program_change(buf[1] & 0x7F);
+        }
+        break;
+
     case CMD_MIDI_CFG:
         if (len >= 3) {
             bool ble_on = (buf[1] & 0x01) != 0;

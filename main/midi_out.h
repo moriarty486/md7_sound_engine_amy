@@ -16,7 +16,9 @@
 extern "C" {
 #endif
 
-#define MIDI_OUT_CC_MIRROR 1   /* CC sent alongside every note (Modulation) */
+/* CC sent alongside every note.  An undefined controller: CC1 is MOD in
+ * doc/midi_implementation.md, and the mirror would move it with every note. */
+#define MIDI_OUT_CC_MIRROR 105
 
 typedef struct {
     bool ble_enabled;
@@ -49,6 +51,7 @@ void midi_out_get_status(midi_out_status_t *status);
 void midi_out_note_on(uint8_t note, uint8_t velocity);
 void midi_out_note_off(uint8_t note, uint8_t velocity);
 void midi_out_cc(uint8_t cc, uint8_t value);
+void midi_out_program_change(uint8_t program);
 void midi_out_all_notes_off(void);
 
 /* ── HID out (M0/M1 as scroll wheel / trackpad) ── */
