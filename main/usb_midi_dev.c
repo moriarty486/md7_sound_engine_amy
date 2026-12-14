@@ -22,6 +22,8 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "tinyusb.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "tinyusb_default_config.h"
 
 static const char *TAG = "USB_MIDI_DEV";
@@ -194,6 +196,25 @@ void usb_midi_dev_write_bytes(const uint8_t *msg, size_t len)
 {
     if (!atomic_load(&s_installed) || !tud_midi_mounted() || !msg) return;
     tud_midi_stream_write(0, msg, (uint32_t)len);
+}
+
+bool usb_midi_dev_write_all(const uint8_t *msg, size_t len, uint32_t timeout_ms)
+{
+    if (!atomic_load(&s_installed) || !tud_midi_mounted() || !msg) return false;
+    /* The TX FIFO holds 16 event packets; wait for the host to take them.
+     * TinyUSB keeps its place inside a SysEx between calls. */
+    TickType_t start = xTaskGetTickCount();
+    size_t off = 0;
+    while (off < len) {
+        off += tud_midi_stream_write(0, msg + off, (uint32_t)(len - off));
+        if (off == len) break;
+        if (!tud_midi_mounted() ||
+            (xTaskGetTickCount() - start) > pdMS_TO_TICKS(timeout_ms)) {
+            return false;
+        }
+        vTaskDelay(1);
+    }
+    return true;
 }
 
 size_t usb_midi_dev_read(uint8_t *buf, size_t cap)

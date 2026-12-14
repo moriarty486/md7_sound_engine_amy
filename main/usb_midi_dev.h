@@ -36,6 +36,11 @@ void usb_midi_dev_write_bytes(const uint8_t *msg, size_t len);
 
 /** Read up to cap bytes of MIDI the host has sent, as a raw byte stream.
  *  Returns 0 when there is none or the device is not mounted. */
+/** Sends raw MIDI bytes, waiting for FIFO space up to timeout_ms. False if
+ *  not mounted or the host stopped reading. For SysEx replies longer than
+ *  the 64-byte FIFO, which usb_midi_dev_write_bytes() would cut short. */
+bool usb_midi_dev_write_all(const uint8_t *msg, size_t len, uint32_t timeout_ms);
+
 size_t usb_midi_dev_read(uint8_t *buf, size_t cap);
 
 /** HID mouse report: relative motion, wheel and horizontal pan (-127..127).
