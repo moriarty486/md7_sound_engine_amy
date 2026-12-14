@@ -60,14 +60,21 @@ sdmmc_card_t *sd_card_handle(void);
  * Returns subdirectories (is_dir) plus .wav and .sf2 files.  rel_path is
  * a RELATIVE path like "samples/drums" — no leading '/', no "..".
  *
+ * Entries are numbered in directory order after filtering; the call fills
+ * up to max_entries of them from number `start`, and reports how many the
+ * whole folder has, so a caller can page through a folder of any size.
+ *
  * @param rel_path  Relative directory path ("" or NULL = card root)
+ * @param start     First entry to return (0 = from the beginning)
  * @param entries   Output array, caller-allocated (SD_LIST_MAX_ENTRIES)
  * @param max_entries  Size of entries array
  * @param out_count    Number of entries actually filled
+ * @param out_total    Entries in the whole folder (may be NULL)
  * @return ESP_OK on success
  */
-esp_err_t sd_card_list_dir(const char *rel_path, sd_file_entry_t *entries,
-                           int max_entries, int *out_count);
+esp_err_t sd_card_list_dir(const char *rel_path, int start,
+                           sd_file_entry_t *entries, int max_entries,
+                           int *out_count, int *out_total);
 
 /** Debug helper: create /sdcard/testdir (+ an empty subdir) and two small
  *  test WAVs (root_tone.wav, testdir/sub_tone.wav) to exercise the

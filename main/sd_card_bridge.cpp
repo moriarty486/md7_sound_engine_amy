@@ -263,11 +263,14 @@ static bool rel_path_ok(const char *p)
     return strlen(p) < 96;
 }
 
-esp_err_t sd_card_list_dir(const char *rel_path, sd_file_entry_t *entries,
-                           int max_entries, int *out_count)
+esp_err_t sd_card_list_dir(const char *rel_path, int start,
+                           sd_file_entry_t *entries, int max_entries,
+                           int *out_count, int *out_total)
 {
     if (!s_sd_mounted || !out_count) return ESP_FAIL;
     *out_count = 0;
+    if (out_total) *out_total = 0;
+    if (start < 0) start = 0;
 
     /* Build the directory path: "" = card root, else /sdcard/<rel>. */
     char base[128];
@@ -283,8 +286,13 @@ esp_err_t sd_card_list_dir(const char *rel_path, sd_file_entry_t *entries,
     DIR *dir = opendir(base);
     if (!dir) return ESP_FAIL;
 
+    /* Every page reads the whole folder, so that the total is known and the
+     * same filter numbers the entries the same way on every page. Only the
+     * entries returned are stat()ed; the rest use the directory entry's type,
+     * as stat() on FAT is slow. */
+    int index = 0;
     struct dirent *de;
-    while ((de = readdir(dir)) && *out_count < max_entries) {
+    while ((de = readdir(dir))) {
         const char *name = de->d_name;
         if (name[0] == '.') continue;  /* ._ AppleDouble and other hidden metadata */
         if (strlen(name) >= SD_MAX_FILENAME) {
@@ -295,21 +303,33 @@ esp_err_t sd_card_list_dir(const char *rel_path, sd_file_entry_t *entries,
         char full[256];
         snprintf(full, sizeof(full), "%s/%s", base, name);
         struct stat st;
-        if (stat(full, &st) != 0) continue;
-        bool isdir = S_ISDIR(st.st_mode);
+        bool have_stat = false;
+        bool isdir;
+        if (de->d_type == DT_DIR || de->d_type == DT_REG) {
+            isdir = de->d_type == DT_DIR;
+        } else {
+            if (stat(full, &st) != 0) continue;
+            have_stat = true;
+            isdir = S_ISDIR(st.st_mode);
+        }
         /* Directories always list; files only when WAV/SF2 */
         if (!isdir && !is_wav_ext(name) && !is_sf2_ext(name)) continue;
 
-        sd_file_entry_t *e = &entries[*out_count];
-        strncpy(e->name, name, SD_MAX_FILENAME - 1);
-        e->name[SD_MAX_FILENAME - 1] = '\0';
-        e->size = isdir ? 0 : st.st_size;
-        e->is_dir = isdir;
-        e->is_wav = !isdir && is_wav_ext(name);
-        e->is_sf2 = !isdir && is_sf2_ext(name);
-        (*out_count)++;
+        if (index >= start && *out_count < max_entries) {
+            if (!isdir && !have_stat && stat(full, &st) == 0) have_stat = true;
+            sd_file_entry_t *e = &entries[*out_count];
+            strncpy(e->name, name, SD_MAX_FILENAME - 1);
+            e->name[SD_MAX_FILENAME - 1] = '\0';
+            e->size = (isdir || !have_stat) ? 0 : st.st_size;
+            e->is_dir = isdir;
+            e->is_wav = !isdir && is_wav_ext(name);
+            e->is_sf2 = !isdir && is_sf2_ext(name);
+            (*out_count)++;
+        }
+        index++;
     }
     closedir(dir);
+    if (out_total) *out_total = index;
     return ESP_OK;
 }
 
