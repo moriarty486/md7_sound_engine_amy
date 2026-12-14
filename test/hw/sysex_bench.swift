@@ -195,6 +195,10 @@ func run(_ label: String, cmd: UInt8, window: Int, make: (Int) -> [UInt8],
         guard let r = link.next(timeout: 3) else { print("\(label): timed out at \(done)"); return }
         if !(r.count >= 9 && r[5] == seqs[done] && r[7] == 0 && check(done, r)) {
             let status = r.count > 7 ? r[7] : 0xFF
+            if status == 0x0D {
+                print("\(label): cancelled on the device after \(done) chunks")
+                exit(2)
+            }
             statuses[status, default: 0] += 1
             if window == 1 && retries < 3 * count {
                 retries += 1
@@ -231,7 +235,9 @@ let chunkPayloads = (0..<(total / chunk)).map { i -> [UInt8] in
 
 /// A request that must succeed for the run to mean anything.
 func must(_ label: String, _ cmd: UInt8, _ payload: [UInt8]) {
-    guard let r = request(cmd, payload), r[7] == 0 else {
+    let r = request(cmd, payload)
+    guard let r = r, r[7] == 0 else {
+        if let r = r, r[7] == 0x0D { print("\(label): cancelled on the device"); exit(2) }
         print("\(label) failed")
         _ = request(0x2B, [])
         exit(1)
