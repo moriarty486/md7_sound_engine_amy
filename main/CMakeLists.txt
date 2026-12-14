@@ -22,6 +22,7 @@ idf_component_register(
         "md7_sysex.c"          # MD-7 SysEx protocol (host-tested: test/host)
         "md7_card.c"           # its SD card commands (host-tested: test/host)
         "md7_card_esp.c"       # their FatFs, SHA and sync hooks
+        "md7_tunnel.c"         # SysEx requests for Board A (host-tested)
         "es8388_driver.c"
         "es8388_bridge.cpp"
         # AMY synth engine (MIT, github.com/shorepine/amy)

@@ -88,6 +88,8 @@ uint32_t md7_crc32(const uint8_t *data, size_t n);
 
 /* ── Device hooks ─────────────────────────────────────────────────────── */
 
+typedef struct md7_sysex_session md7_sysex_session_t;
+
 typedef struct {
     void *ctx;
     /* Firmware versions; 0x7F 0x7F 0x7F where unknown. */
@@ -98,17 +100,22 @@ typedef struct {
     /* The card commands (md7_card.h); NULL = MD7_ERR_NOT_SUPPORTED. */
     struct md7_card *card;
     uint8_t host;                  /* which connection sent the message */
+    /* A request for Board A (spec §1): body is <seq> <cmd> <payload…>, all
+     * 7-bit. The reply is sent later, not by md7_sysex_handle().
+     * NULL = answered MD7_ERR_UNKNOWN_CMD. */
+    void (*forward)(void *ctx, md7_sysex_session_t *s, const uint8_t *body,
+                    size_t n);
 } md7_sysex_device_t;
 
 /* Per-connection state, for the repeat rule (spec §2): a request repeated
  * with the same seq and bytes gets the same reply, without acting twice. */
-typedef struct {
+struct md7_sysex_session {
     uint8_t last_seq;              /* 0 = none */
     uint8_t last_cmd;
     uint32_t last_req_crc;
     uint16_t last_reply_len;
     uint8_t last_reply[MD7_SYSEX_MAX_MSG];
-} md7_sysex_session_t;
+};
 
 void md7_sysex_session_reset(md7_sysex_session_t *s);
 
@@ -118,7 +125,7 @@ bool md7_sysex_is_ours(const uint8_t *msg, size_t len);
 /**
  * Handles one complete message (F0 … F7). Writes the reply into reply
  * (MD7_SYSEX_MAX_MSG bytes) and returns its length, or 0 when nothing should
- * be sent (not ours, a notice, or seq 0).
+ * be sent now (not ours, a notice, seq 0, or passed to Board A).
  */
 size_t md7_sysex_handle(md7_sysex_session_t *s, const md7_sysex_device_t *dev,
                         const uint8_t *msg, size_t len, uint8_t *reply);

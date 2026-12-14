@@ -9,6 +9,7 @@
  */
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "esp_err.h"
@@ -32,9 +33,25 @@ void midi_in_ble_packet(const uint8_t *pkt, size_t len);
  *  (CARD_CHANGED). Safe to call from any task. */
 void midi_in_card_changed(const char *path);
 
-/** The user cancelled a sync on the device: end it and tell the host
- *  (SYNC_STATE 2). Safe to call from any task. */
+/** CMD_HOST_RSP from Board A: its reply to a host request, or a notice.
+ *  Copied; safe to call from the UART task. */
+void midi_in_host_rsp(const uint8_t *data, size_t len);
+
+/** Board A's user cancelled the card sync. Safe to call from the UART task;
+ *  md7_host_sync_cancelled() then runs on the MIDI input task. */
 void midi_in_sync_cancel(void);
+
+/* ── Card sync hooks, for the SD card commands ──────────────────────── */
+
+/** Call with true at SYNC_BEGIN (Board A shows "Syncing...") and with false
+ *  whenever the session ends: SYNC_END, host gone quiet or cancel. Call it
+ *  with false only after load_info.json has been re-read, as Board A then
+ *  asks for the slot names and kit. */
+void md7_host_sync(bool active);
+
+/** A key was pressed on Board A during a sync. Does nothing by default:
+ *  define it to end the session and send SYNC_STATE 2. */
+void md7_host_sync_cancelled(void);
 
 #ifdef __cplusplus
 }

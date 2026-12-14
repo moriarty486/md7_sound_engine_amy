@@ -10,7 +10,8 @@ CFLAGS ?= -std=c11 -D_DEFAULT_SOURCE -O1 -g -Wall -Wextra -Werror \
 MAIN := ../../main
 BUILD := build
 
-TESTS := $(BUILD)/test_midi_in_parse $(BUILD)/test_md7_sysex $(BUILD)/test_md7_card
+TESTS := $(BUILD)/test_midi_in_parse $(BUILD)/test_md7_sysex $(BUILD)/test_md7_card \
+         $(BUILD)/test_md7_tunnel
 SYSEX := $(MAIN)/md7_sysex.c $(MAIN)/md7_card.c
 SYSEX_H := $(MAIN)/md7_sysex.h $(MAIN)/md7_card.h $(MAIN)/md7_wire.h
 
@@ -28,6 +29,10 @@ $(BUILD)/test_md7_sysex: test_md7_sysex.c $(SYSEX) $(SYSEX_H) | $(BUILD)
 
 $(BUILD)/test_md7_card: test_md7_card.c $(SYSEX) $(SYSEX_H) | $(BUILD)
 	$(CC) $(CFLAGS) -I$(MAIN) -o $@ test_md7_card.c $(SYSEX)
+
+$(BUILD)/test_md7_tunnel: test_md7_tunnel.c $(MAIN)/md7_tunnel.c $(MAIN)/md7_tunnel.h \
+		$(SYSEX) $(SYSEX_H) | $(BUILD)
+	$(CC) $(CFLAGS) -I$(MAIN) -o $@ test_md7_tunnel.c $(MAIN)/md7_tunnel.c $(SYSEX)
 
 $(BUILD):
 	mkdir -p $@

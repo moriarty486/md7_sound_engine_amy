@@ -4,6 +4,7 @@
  * resumes around a sync (spec §6.3).
  */
 #include "md7_card_esp.h"
+#include "midi_in.h"
 
 #include <string.h>
 
@@ -75,6 +76,7 @@ static bool sync_begin(void *ctx)
     amy_bridge_stop_samples();
     vTaskDelay(pdMS_TO_TICKS(50));     /* let the audio task act on it */
     sd_card_sync_begin();
+    md7_host_sync(true);               /* Board A shows "Syncing…" */
     return true;
 }
 
@@ -86,8 +88,11 @@ static void sync_end(void *ctx)
     md7_card_board_a_reload();
 }
 
+/* Board A leaves "Syncing…" and reloads the slots and kit; load_info.json
+ * has been re-read by now, as md7_host_sync() requires. */
 void md7_card_board_a_reload(void)
 {
+    md7_host_sync(false);
 }
 
 const md7_card_ops_t md7_card_esp_ops = {
