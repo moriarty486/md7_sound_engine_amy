@@ -29,6 +29,7 @@ extern "C" {
 #define MD7_CMD_PING         0x02
 #define MD7_CMD_SPIKE_SINK   0x2C   /* F1 only: host → device chunk */
 #define MD7_CMD_SPIKE_SOURCE 0x2D   /* F1 only: device → host chunk */
+#define MD7_CMD_SPIKE_DEBUG  0x2E   /* F1 only: the last bad-format request */
 #define MD7_REPLY(cmd)       ((uint8_t)((cmd) + 0x40))
 
 /* SPIKE_SINK flags */
@@ -89,6 +90,8 @@ typedef struct {
     uint16_t last_reply_len;
     uint8_t last_reply[MD7_SYSEX_MAX_MSG];
     uint32_t sink_next;            /* SPIKE_SINK: the next offset expected */
+    uint16_t last_bad_len;         /* SPIKE_DEBUG: the last request answered */
+    uint8_t last_bad[MD7_SYSEX_MAX_MSG];   /* bad-format, as received */
 } md7_sysex_session_t;
 
 void md7_sysex_session_reset(md7_sysex_session_t *s);

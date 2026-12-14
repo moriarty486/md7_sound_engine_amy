@@ -122,6 +122,12 @@ final class Link {
         MIDISend(outPort, dest, list)
     }
 
+    /// Waits briefly, then drops any replies still queued.
+    func drain() {
+        Thread.sleep(forTimeInterval: 0.3)
+        lock.lock(); replies.removeAll(); partial.removeAll(); lock.unlock()
+    }
+
     func next(timeout: TimeInterval = 2) -> [UInt8]? {
         lock.lock()
         defer { lock.unlock() }
@@ -146,7 +152,7 @@ func request(_ cmd: UInt8, _ payload: [UInt8]) -> [UInt8]? {
 
 guard let hello = request(0x01, [0x01] + u14(512)) else { print("No HELLO reply"); exit(1) }
 print("HELLO reply: \(hello.map { String(format: "%02X", $0) }.joined(separator: " "))")
-print("  Board C firmware \(hello[9]).\(hello[10]).\(hello[11]), max message \(Int(hello[21]) | Int(hello[22]) << 7), max chunk \(Int(hello[23]) | Int(hello[24]) << 7)")
+print("  Board C firmware \(hello[9]).\(hello[10]).\(hello[11]), max message \(Int(hello[20]) | Int(hello[21]) << 7), max chunk \(Int(hello[22]) | Int(hello[23]) << 7)")
 
 var times: [Double] = []
 for _ in 0..<200 {
@@ -162,31 +168,66 @@ let chunk = 384
 let megabytes = Double(CommandLine.arguments.dropFirst().first ?? "") ?? 0.5
 let total = Int(megabytes * 1_048_576) / chunk * chunk
 
+/// Fetches the device's copy of the last bad-format request (SPIKE_DEBUG) and
+/// says where it differs from what was sent.
+func explainBad(sent: [UInt8]) {
+    var got: [UInt8] = []
+    var total = -1
+    while total < 0 || got.count < total {
+        guard let r = request(0x2E, u14(got.count) + u14(384)), r[7] == 0 else { print("    no debug reply"); return }
+        total = Int(r[8]) | Int(r[9]) << 7
+        let n = Int(r[10]) | Int(r[11]) << 7
+        let part = unpack(r[12..<(12 + n + (n + 6) / 7)])
+        if part.isEmpty { break }
+        got += part
+    }
+    let first = zip(sent, got).enumerated().first { $0.element.0 != $0.element.1 }?.offset ?? min(sent.count, got.count)
+    func hexs(_ b: ArraySlice<UInt8>) -> String { b.map { String(format: "%02X", $0) }.joined(separator: " ") }
+    let lo = max(0, first - 4)
+    print("    sent \(sent.count) bytes, device got \(got.count); first difference at byte \(first)")
+    print("    sent: \(hexs(sent[lo..<min(sent.count, first + 8)]))")
+    print("    got:  \(hexs(got[lo..<min(got.count, first + 8)]))")
+}
+
 /// Runs `count` requests with up to `window` in flight. `make(i)` builds request i's
-/// payload; `check(i, reply)` validates its reply.
+/// payload; `check(i, reply)` validates its reply. With window 1 a failed request is
+/// retried (up to 3 times), as a real transfer would; larger windows count failures.
 func run(_ label: String, cmd: UInt8, window: Int, make: (Int) -> [UInt8],
          check: (Int, [UInt8]) -> Bool) {
+    link.drain()
     let count = total / chunk
-    var sent = 0, done = 0
+    var sent = 0, done = 0, failed = 0, retries = 0, explained = 0
+    var statuses: [UInt8: Int] = [:]
     var seqs: [UInt8] = []
+    var lastSent: [UInt8] = []
     let start = Date()
     while done < count {
         while sent < count && sent - done < window {
             let s = nextSeq()
             seqs.append(s)
-            link.send(message(seq: s, cmd: cmd, make(sent)))
+            lastSent = message(seq: s, cmd: cmd, make(sent))
+            link.send(lastSent)
             sent += 1
         }
         guard let r = link.next(timeout: 3) else { print("\(label): timed out at \(done)"); return }
-        guard r.count >= 9, r[5] == seqs[done], r[7] == 0, check(done, r) else {
-            print("\(label): bad reply at \(done): status \(r.count > 7 ? r[7] : 0xFF)")
-            return
+        if !(r.count >= 9 && r[5] == seqs[done] && r[7] == 0 && check(done, r)) {
+            let status = r.count > 7 ? r[7] : 0xFF
+            statuses[status, default: 0] += 1
+            if window == 1 && retries < 3 * count {
+                if status == 2 && explained < 3 { explained += 1; explainBad(sent: lastSent) }
+                retries += 1
+                sent -= 1
+                seqs.removeLast()
+                continue
+            }
+            failed += 1
         }
         done += 1
     }
     let secs = Date().timeIntervalSince(start)
-    print(String(format: "%@: %d KB in %.2f s = %.1f KB/s", label, total / 1024, secs,
-                 Double(total) / 1024 / secs))
+    let errors = statuses.isEmpty ? "no errors" : "\(retries) retried, \(failed) failed \(statuses)"
+    print(String(format: "%@: %d KB in %.2f s = %.1f KB/s, %@", label, total / 1024, secs,
+                 Double(total) / 1024 / secs, errors))
 }
 
 func sourcePayload(_ i: Int) -> [UInt8] { u35(UInt32(i * chunk)) + u14(chunk) }
@@ -210,8 +251,15 @@ func sinkPayload(flags: UInt8) -> (Int) -> [UInt8] {
 }
 
 print("Moving \(total / 1024) KB per run, \(chunk)-byte chunks")
-for window in [1, 4] {
-    run("Device → host, window \(window)", cmd: 0x2D, window: window, make: sourcePayload, check: sourceCheck)
-    run("Host → device RAM, window \(window)", cmd: 0x2C, window: window, make: sinkPayload(flags: 0)) { _, _ in true }
-    run("Host → device SD, window \(window)", cmd: 0x2C, window: window, make: sinkPayload(flags: 0x01)) { _, _ in true }
+let only = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "all"
+for window in [1, 2, 4] {
+    if only == "all" || only == "source" {
+        run("Device → host, window \(window)", cmd: 0x2D, window: window, make: sourcePayload, check: sourceCheck)
+    }
+    if only == "all" || only == "ram" {
+        run("Host → device RAM, window \(window)", cmd: 0x2C, window: window, make: sinkPayload(flags: 0)) { _, _ in true }
+    }
+    if only == "all" || only == "sd" {
+        run("Host → device SD, window \(window)", cmd: 0x2C, window: window, make: sinkPayload(flags: 0x01)) { _, _ in true }
+    }
 }

@@ -209,6 +209,17 @@ static size_t handle_request(md7_sysex_session_t *s, const md7_sysex_device_t *d
         put_u35(&w, md7_crc32(chunk, n));
         return end_reply(&w);
     }
+    case MD7_CMD_SPIKE_DEBUG: {
+        uint16_t offset = get_u14(r);
+        uint16_t n = get_u14(r);
+        if (r->bad || r->at != r->n || n > MD7_SYSEX_MAX_CHUNK) break;
+        if (offset > s->last_bad_len) offset = s->last_bad_len;
+        if (n > s->last_bad_len - offset) n = (uint16_t)(s->last_bad_len - offset);
+        begin_reply(&w, seq, MD7_REPLY(cmd), MD7_OK);
+        put_u14(&w, s->last_bad_len);
+        put_blob(&w, s->last_bad + offset, n);
+        return end_reply(&w);
+    }
     default:
         begin_reply(&w, seq, MD7_REPLY(cmd), MD7_ERR_UNKNOWN_CMD);
         return end_reply(&w);
@@ -244,6 +255,8 @@ size_t md7_sysex_handle(md7_sysex_session_t *s, const md7_sysex_device_t *dev,
     const uint8_t *body = msg + MD7_SYSEX_HEADER_LEN;
     for (size_t i = 0; i < len - MD7_SYSEX_HEADER_LEN - 1; i++) {
         if (body[i] & 0x80) {
+            memcpy(s->last_bad, msg, len);
+            s->last_bad_len = (uint16_t)len;
             writer_t w = { reply, 0 };
             begin_reply(&w, seq, MD7_REPLY(cmd), MD7_ERR_BAD_FORMAT);
             return end_reply(&w);
@@ -251,6 +264,10 @@ size_t md7_sysex_handle(md7_sysex_session_t *s, const md7_sysex_device_t *dev,
     }
     reader_t r = { body, len - MD7_SYSEX_HEADER_LEN - 1, 0, false };
     size_t n = handle_request(s, dev, seq, cmd, &r, reply);
+    if (n > 7 && reply[7] == MD7_ERR_BAD_FORMAT) {
+        memcpy(s->last_bad, msg, len);
+        s->last_bad_len = (uint16_t)len;
+    }
 
     s->last_seq = seq;
     s->last_cmd = cmd;
