@@ -262,6 +262,14 @@ size_t md7_sysex_handle(md7_sysex_session_t *s, const md7_sysex_device_t *dev,
             return end_reply(&w);
         }
     }
+    if (dev->forward && cmd > MD7_CMD_PING && cmd < MD7_CMD_CARD_FIRST) {
+        s->last_seq = seq;
+        s->last_cmd = cmd;
+        s->last_req_crc = req_crc;
+        s->last_reply_len = 0;              /* filled in when A answers */
+        dev->forward(dev->ctx, s, msg + 5, len - 6);    /* from <seq> */
+        return 0;
+    }
     reader_t r = { body, len - MD7_SYSEX_HEADER_LEN - 1, 0, false };
     size_t n = handle_request(s, dev, seq, cmd, &r, reply);
     if (n > 7 && reply[7] == MD7_ERR_BAD_FORMAT) {
