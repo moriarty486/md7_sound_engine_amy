@@ -85,6 +85,12 @@ esp_err_t sd_card_make_test_files(void);
  */
 esp_err_t sd_card_load_wav(const char *filename, uint8_t bank);
 
+/** A SysEx sync session: close every bank and refuse loads, so card writes
+ *  never fight streaming; then reopen the banks that were open. */
+void sd_card_sync_begin(void);
+void sd_card_sync_end(void);
+bool sd_card_syncing(void);
+
 /** Unload a WAV bank: closes its file handle and frees its stream buffers. */
 esp_err_t sd_card_unload_wav(uint8_t bank);
 

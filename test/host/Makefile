@@ -5,12 +5,14 @@
 # out-of-bounds read or write fails the run rather than passing silently.
 
 CC ?= cc
-CFLAGS ?= -std=c11 -O1 -g -Wall -Wextra -Werror \
+CFLAGS ?= -std=c11 -D_DEFAULT_SOURCE -O1 -g -Wall -Wextra -Werror \
           -fsanitize=address,undefined -fno-omit-frame-pointer
 MAIN := ../../main
 BUILD := build
 
-TESTS := $(BUILD)/test_midi_in_parse $(BUILD)/test_md7_sysex
+TESTS := $(BUILD)/test_midi_in_parse $(BUILD)/test_md7_sysex $(BUILD)/test_md7_card
+SYSEX := $(MAIN)/md7_sysex.c $(MAIN)/md7_card.c
+SYSEX_H := $(MAIN)/md7_sysex.h $(MAIN)/md7_card.h $(MAIN)/md7_wire.h
 
 all: test
 
@@ -21,8 +23,11 @@ $(BUILD)/test_midi_in_parse: test_midi_in_parse.c $(MAIN)/midi_in_parse.c \
 		$(MAIN)/midi_in_parse.h | $(BUILD)
 	$(CC) $(CFLAGS) -I$(MAIN) -o $@ test_midi_in_parse.c $(MAIN)/midi_in_parse.c
 
-$(BUILD)/test_md7_sysex: test_md7_sysex.c $(MAIN)/md7_sysex.c $(MAIN)/md7_sysex.h | $(BUILD)
-	$(CC) $(CFLAGS) -I$(MAIN) -o $@ test_md7_sysex.c $(MAIN)/md7_sysex.c
+$(BUILD)/test_md7_sysex: test_md7_sysex.c $(SYSEX) $(SYSEX_H) | $(BUILD)
+	$(CC) $(CFLAGS) -I$(MAIN) -o $@ test_md7_sysex.c $(SYSEX)
+
+$(BUILD)/test_md7_card: test_md7_card.c $(SYSEX) $(SYSEX_H) | $(BUILD)
+	$(CC) $(CFLAGS) -I$(MAIN) -o $@ test_md7_card.c $(SYSEX)
 
 $(BUILD):
 	mkdir -p $@

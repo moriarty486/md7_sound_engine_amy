@@ -1,13 +1,18 @@
-// sysex_bench.swift — times the MD-7 SysEx protocol over USB MIDI (F1 spike).
+// sysex_bench.swift — times the MD-7 SysEx protocol over USB MIDI (card commands).
 //
 // macOS only (CoreMIDI). Build and run with the MD-7 connected, USB MIDI on:
 //   swiftc -O test/hw/sysex_bench.swift -o /tmp/sysex_bench && /tmp/sysex_bench [MB]
 //
-// Measures HELLO, PING round trips, then SPIKE_SOURCE (device → host) and
-// SPIKE_SINK (host → device, to RAM and to the SD card) with 1 and 4 requests
-// in flight. Rates are raw payload bytes per second, before SysEx packing.
+// Measures HELLO, PING round trips, then READ (device → host) and WRITE_CHUNK
+// (host → device, to the SD card) with 1, 2 and 4 requests in flight. Rates are
+// raw payload bytes per second, before SysEx packing. It writes BENCH.TMP in
+// the card's root and deletes it again, inside one sync session, so sample
+// playback stops for the run.
+//
+//   sysex_bench [MB] [read|write|all]
 
 import CoreMIDI
+import CryptoKit
 import Foundation
 
 // MARK: - Encodings (doc/sysex_implementation.md §3)
@@ -104,7 +109,8 @@ final class Link {
                 if b == 0xF0 { partial = [b] } else if !partial.isEmpty {
                     if b >= 0x80 && b != 0xF7 { if b < 0xF8 { partial = [] }; continue }
                     partial.append(b)
-                    if b == 0xF7 { replies.append(partial); partial = [] }
+                    // Notices (seq 0) are not replies.
+                    if b == 0xF7 { if partial.count > 5 && partial[5] != 0 { replies.append(partial) }; partial = [] }
                 }
             }
         }
@@ -168,27 +174,6 @@ let chunk = 384
 let megabytes = Double(CommandLine.arguments.dropFirst().first ?? "") ?? 0.5
 let total = Int(megabytes * 1_048_576) / chunk * chunk
 
-/// Fetches the device's copy of the last bad-format request (SPIKE_DEBUG) and
-/// says where it differs from what was sent.
-func explainBad(sent: [UInt8]) {
-    var got: [UInt8] = []
-    var total = -1
-    while total < 0 || got.count < total {
-        guard let r = request(0x2E, u14(got.count) + u14(384)), r[7] == 0 else { print("    no debug reply"); return }
-        total = Int(r[8]) | Int(r[9]) << 7
-        let n = Int(r[10]) | Int(r[11]) << 7
-        let part = unpack(r[12..<(12 + n + (n + 6) / 7)])
-        if part.isEmpty { break }
-        got += part
-    }
-    let first = zip(sent, got).enumerated().first { $0.element.0 != $0.element.1 }?.offset ?? min(sent.count, got.count)
-    func hexs(_ b: ArraySlice<UInt8>) -> String { b.map { String(format: "%02X", $0) }.joined(separator: " ") }
-    let lo = max(0, first - 4)
-    print("    sent \(sent.count) bytes, device got \(got.count); first difference at byte \(first)")
-    print("    sent: \(hexs(sent[lo..<min(sent.count, first + 8)]))")
-    print("    got:  \(hexs(got[lo..<min(got.count, first + 8)]))")
-}
-
 /// Runs `count` requests with up to `window` in flight. `make(i)` builds request i's
 /// payload; `check(i, reply)` validates its reply. With window 1 a failed request is
 /// retried (up to 3 times), as a real transfer would; larger windows count failures.
@@ -196,17 +181,15 @@ func run(_ label: String, cmd: UInt8, window: Int, make: (Int) -> [UInt8],
          check: (Int, [UInt8]) -> Bool) {
     link.drain()
     let count = total / chunk
-    var sent = 0, done = 0, failed = 0, retries = 0, explained = 0
+    var sent = 0, done = 0, failed = 0, retries = 0
     var statuses: [UInt8: Int] = [:]
     var seqs: [UInt8] = []
-    var lastSent: [UInt8] = []
     let start = Date()
     while done < count {
         while sent < count && sent - done < window {
             let s = nextSeq()
             seqs.append(s)
-            lastSent = message(seq: s, cmd: cmd, make(sent))
-            link.send(lastSent)
+            link.send(message(seq: s, cmd: cmd, make(sent)))
             sent += 1
         }
         guard let r = link.next(timeout: 3) else { print("\(label): timed out at \(done)"); return }
@@ -214,7 +197,6 @@ func run(_ label: String, cmd: UInt8, window: Int, make: (Int) -> [UInt8],
             let status = r.count > 7 ? r[7] : 0xFF
             statuses[status, default: 0] += 1
             if window == 1 && retries < 3 * count {
-                if status == 2 && explained < 3 { explained += 1; explainBad(sent: lastSent) }
                 retries += 1
                 sent -= 1
                 seqs.removeLast()
@@ -230,36 +212,55 @@ func run(_ label: String, cmd: UInt8, window: Int, make: (Int) -> [UInt8],
                  Double(total) / 1024 / secs, errors))
 }
 
-func sourcePayload(_ i: Int) -> [UInt8] { u35(UInt32(i * chunk)) + u14(chunk) }
-func sourceCheck(_ i: Int, _ r: [UInt8]) -> Bool {
+let file = Array("BENCH.TMP".utf8) + [0]
+let fileData = (0..<total).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ $0 >> 8) }
+let fileHash = [UInt8](SHA256.hash(data: fileData))
+
+func part(_ i: Int) -> [UInt8] { Array(fileData[(i * chunk)..<((i + 1) * chunk)]) }
+func readPayload(_ i: Int) -> [UInt8] { file + u35(UInt32(i * chunk)) + u14(chunk) }
+func readCheck(_ i: Int, _ r: [UInt8]) -> Bool {
     let n = Int(r[13]) | Int(r[14]) << 7
     let data = unpack(r[15..<(15 + n + (n + 6) / 7)])
     let crc = readU35(r[(15 + n + (n + 6) / 7)...])
-    let offset = i * chunk
-    return data.count == n && crc == crc32(data) &&
-        data.enumerated().allSatisfy { $0.element == UInt8(truncatingIfNeeded: (offset + $0.offset) &* 31) }
+    return data == part(i) && crc == crc32(data)
+}
+let chunkPayloads = (0..<(total / chunk)).map { i -> [UInt8] in
+    let data = part(i)
+    return u35(UInt32(i * chunk)) + u14(chunk) + pack(data) + u35(crc32(data))
 }
 
-var sinkData = (0..<chunk).map { UInt8(truncatingIfNeeded: $0 &* 7) }
-let sinkCrc = crc32(sinkData)
-let sinkPacked = pack(sinkData)
-func sinkPayload(flags: UInt8) -> (Int) -> [UInt8] {
-    return { i in
-        let last = i == total / chunk - 1 ? UInt8(0x02) : 0
-        return [flags | last] + u35(UInt32(i * chunk)) + u14(chunk) + sinkPacked + u35(sinkCrc)
+/// A request that must succeed for the run to mean anything.
+func must(_ label: String, _ cmd: UInt8, _ payload: [UInt8]) {
+    guard let r = request(cmd, payload), r[7] == 0 else {
+        print("\(label) failed")
+        _ = request(0x2B, [])
+        exit(1)
     }
+}
+
+/// Writes the file, timing the chunks under `label` (nil: not timed).
+func write(_ label: String?, window: Int) {
+    must("WRITE_BEGIN", 0x24, file + u35(UInt32(total)) + pack(fileHash))
+    if let label = label {
+        run(label, cmd: 0x25, window: window, make: { chunkPayloads[$0] }) { _, _ in true }
+    } else {
+        for payload in chunkPayloads { must("WRITE_CHUNK", 0x25, payload) }
+    }
+    must("WRITE_END", 0x26, [])
 }
 
 print("Moving \(total / 1024) KB per run, \(chunk)-byte chunks")
 let only = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "all"
+must("SYNC_BEGIN", 0x2A, [])
+if only == "read" { write(nil, window: 1) }
 for window in [1, 2, 4] {
-    if only == "all" || only == "source" {
-        run("Device → host, window \(window)", cmd: 0x2D, window: window, make: sourcePayload, check: sourceCheck)
+    if only == "all" || only == "write" {
+        write("Host → device SD, window \(window)", window: window)
     }
-    if only == "all" || only == "ram" {
-        run("Host → device RAM, window \(window)", cmd: 0x2C, window: window, make: sinkPayload(flags: 0)) { _, _ in true }
-    }
-    if only == "all" || only == "sd" {
-        run("Host → device SD, window \(window)", cmd: 0x2C, window: window, make: sinkPayload(flags: 0x01)) { _, _ in true }
+    if only == "all" || only == "read" {
+        run("Device → host, window \(window)", cmd: 0x23, window: window, make: readPayload, check: readCheck)
     }
 }
+link.drain()
+must("DELETE", 0x28, file)
+must("SYNC_END", 0x2B, [])

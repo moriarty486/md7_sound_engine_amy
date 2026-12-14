@@ -9,6 +9,7 @@
  * See load_info.h for the schema and slot<->bank mapping.
  */
 #include "load_info.h"
+#include "midi_in.h"
 #include "sd_card_bridge.h"
 #include "esp_log.h"
 #include "cJSON.h"
@@ -177,6 +178,10 @@ static esp_err_t load_info_read_json(void)
  * never leave a half-written manifest behind. */
 static esp_err_t load_info_write_json(void)
 {
+    /* The host owns the manifest during a sync: don't overwrite its copy
+     * with our table, which is re-read when the sync ends. */
+    if (sd_card_syncing()) return ESP_ERR_INVALID_STATE;
+
     cJSON *root = cJSON_CreateObject();
     if (!root) return ESP_ERR_NO_MEM;
     cJSON_AddNumberToObject(root, "version", 3);
@@ -233,6 +238,7 @@ static esp_err_t load_info_write_json(void)
             }
         }
         if (ret != ESP_OK) remove(LOAD_INFO_TMP);
+        else midi_in_card_changed("load_info.json");
     } else {
         ESP_LOGW(TAG, "cannot open %s for write", LOAD_INFO_TMP);
     }

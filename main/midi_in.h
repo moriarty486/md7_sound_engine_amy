@@ -28,6 +28,14 @@ void midi_in_notify_usb(void);
  *  the Bluetooth task. */
 void midi_in_ble_packet(const uint8_t *pkt, size_t len);
 
+/** The device itself wrote the card ("" for several files): tell editors
+ *  (CARD_CHANGED). Safe to call from any task. */
+void midi_in_card_changed(const char *path);
+
+/** The user cancelled a sync on the device: end it and tell the host
+ *  (SYNC_STATE 2). Safe to call from any task. */
+void midi_in_sync_cancel(void);
+
 #ifdef __cplusplus
 }
 #endif

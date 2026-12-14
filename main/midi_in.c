@@ -9,20 +9,20 @@
 #include "midi_in.h"
 
 #include <stdatomic.h>
-#include <stdio.h>
 #include <string.h>
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
 #include "ble_midi.h"
 #include "fw_version.h"
+#include "md7_card_esp.h"
 #include "md7_protocol.h"
 #include "md7_sysex.h"
 #include "midi_in_parse.h"
-#include "sd_card_bridge.h"
 #include "midi_out.h"
 #include "uart_slave_c.h"
 #include "usb_midi_dev.h"
@@ -35,8 +35,12 @@ static const char *TAG = "MIDI_IN";
 #define QUEUE_DEPTH   8
 #define USB_READ_CHUNK 64
 
+/* Queue items that are not MIDI input. */
+#define ITEM_CARD_CHANGED 0x80   /* bytes: the path */
+#define ITEM_SYNC_CANCEL  0x81
+
 typedef struct {
-    uint8_t source;   /* MIDI_IN_SRC_*; a USB item only wakes the task */
+    uint8_t source;   /* MIDI_IN_SRC_* or ITEM_*; a USB item only wakes the task */
     uint8_t len;
     uint8_t bytes[BLE_PKT_MAX];
 } midi_in_item_t;
@@ -61,51 +65,43 @@ static void reply(uint8_t source, const uint8_t *msg, size_t len)
 
 /* ── MD-7 SysEx protocol (md7_sysex.h) ──────────────────────────────── */
 
-/* F1 spike: SPIKE_SINK with MD7_SINK_TO_SD writes here, then deletes it. */
-#define SPIKE_FILE "/sdcard/SPIKE.TMP"
-static FILE *s_spike_file;
+static md7_sysex_session_t s_sysex_session[2];   /* per MIDI_IN_SRC_* */
+static md7_card_t s_card;
+static bool s_editor[2];   /* said HELLO since boot: wants card notices */
 
-static uint8_t spike_sink_sd(void *ctx, uint32_t offset, const uint8_t *data,
-                             size_t n, bool last)
+static uint32_t now_ms(void)
 {
-    (void)ctx;
-    if (!sd_card_is_mounted()) return MD7_ERR_NO_CARD;
-    if (offset == 0) {
-        if (s_spike_file) fclose(s_spike_file);
-        s_spike_file = fopen(SPIKE_FILE, "wb");
-    }
-    if (!s_spike_file) return MD7_ERR_IO;
-    bool ok = fwrite(data, 1, n, s_spike_file) == n;
-    if (last || !ok) {
-        fclose(s_spike_file);
-        s_spike_file = NULL;
-        remove(SPIKE_FILE);
-    }
-    return ok ? MD7_OK : MD7_ERR_IO;
+    return (uint32_t)(esp_timer_get_time() / 1000);
 }
 
-static md7_sysex_session_t s_sysex_session[2];   /* per MIDI_IN_SRC_* */
+static void send_sysex(uint8_t source, const uint8_t *msg, size_t n)
+{
+    if (source == MIDI_IN_SRC_USB) {
+        if (!usb_midi_dev_write_all(msg, n, 500)) {
+            ESP_LOGW(TAG, "SysEx message of %u bytes not sent", (unsigned)n);
+        }
+    } else {
+        ble_midi_send_bytes(msg, n);
+    }
+}
 
 static void handle_md7_sysex(uint8_t source, const uint8_t *msg, size_t len)
 {
     static uint8_t reply_buf[MD7_SYSEX_MAX_MSG];
+    uint8_t host = source ? 1 : 0;
     const md7_sysex_device_t dev = {
         .version_c = { FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH },
         .version_a = { 0x7F, 0x7F, 0x7F },   /* the tunnel to A comes in F3 */
         .version_b = { 0x7F, 0x7F, 0x7F },
-        .capabilities = 0,                   /* F1: no spec commands yet */
-        .sink_sd = spike_sink_sd,
+        .capabilities = MD7_CAP_CARD_READ | MD7_CAP_CARD_WRITE,
+        .card = &s_card,
+        .host = host,
     };
-    size_t n = md7_sysex_handle(&s_sysex_session[source ? 1 : 0], &dev, msg,
-                                len, reply_buf);
-    if (!n) return;
-    if (source == MIDI_IN_SRC_USB) {
-        if (!usb_midi_dev_write_all(reply_buf, n, 500)) {
-            ESP_LOGW(TAG, "SysEx reply of %u bytes not sent", (unsigned)n);
-        }
-    } else {
-        ble_midi_send_bytes(reply_buf, n);
-    }
+    size_t n = md7_sysex_handle(&s_sysex_session[host], &dev, msg, len, reply_buf);
+    if (n && msg[6] == MD7_CMD_HELLO) s_editor[host] = true;
+    /* After the work: a long HASH or reload must not count as silence. */
+    md7_card_heard(&s_card, host, now_ms());
+    if (n) send_sysex(source, reply_buf, n);
 }
 
 static void handle(uint8_t source, const midi_msg_t *m)
@@ -149,9 +145,27 @@ static void midi_in_task(void *arg)
     midi_parser_reset(&usb_parser);
     midi_parser_reset(&ble_parser);
     uint32_t dropped_seen = 0;
+    md7_card_init(&s_card, &md7_card_esp_ops);
 
     for (;;) {
-        if (xQueueReceive(s_queue, &item, portMAX_DELAY) != pdTRUE) continue;
+        /* Wake without input too, to notice a syncing host that has gone. */
+        if (xQueueReceive(s_queue, &item, pdMS_TO_TICKS(250)) != pdTRUE) {
+            item.source = MIDI_IN_SRC_USB;
+            item.len = 0;
+        }
+
+        static uint8_t notice[MD7_SYSEX_MAX_MSG];
+        if (item.source == ITEM_CARD_CHANGED) {
+            size_t n = md7_card_changed_notice((const char *)item.bytes, notice);
+            for (uint8_t src = 0; src < 2; src++) {
+                if (s_editor[src]) send_sysex(src, notice, n);
+            }
+        } else if (item.source == ITEM_SYNC_CANCEL) {
+            int host = md7_card_cancel(&s_card);
+            if (host >= 0) {
+                send_sysex((uint8_t)host, notice, md7_sync_state_notice(2, notice));
+            }
+        }
 
         if (item.source == MIDI_IN_SRC_BLE && item.len) {
             uint8_t raw[BLE_PKT_MAX];
@@ -164,6 +178,13 @@ static void midi_in_task(void *arg)
         size_t n;
         while ((n = usb_midi_dev_read(buf, sizeof(buf))) > 0) {
             feed(&usb_parser, MIDI_IN_SRC_USB, buf, n);
+        }
+
+        /* Only after the input is drained: its PINGs may be queued. */
+        int gone = md7_card_tick(&s_card, now_ms());
+        if (gone >= 0) {
+            md7_sysex_session_reset(&s_sysex_session[gone]);
+            ESP_LOGW(TAG, "sync ended: the host went quiet");
         }
 
         uint32_t dropped = atomic_load(&s_dropped);
@@ -180,9 +201,10 @@ esp_err_t midi_in_init(void)
     if (s_queue) return ESP_OK;
     s_queue = xQueueCreate(QUEUE_DEPTH, sizeof(midi_in_item_t));
     if (!s_queue) return ESP_ERR_NO_MEM;
-    /* 6144: SD writes for the SysEx spike (FATFS) on top of the frame
-     * buffer uart_slave_send_framed_response() puts on the stack. */
-    if (xTaskCreate(midi_in_task, "midi_in", 6144, NULL, 5, NULL) != pdPASS) {
+    /* 8192: the SysEx card commands (FatFs, and load_info.json's JSON parse
+     * at the end of a sync) on top of the frame buffer
+     * uart_slave_send_framed_response() puts on the stack. */
+    if (xTaskCreate(midi_in_task, "midi_in", 8192, NULL, 5, NULL) != pdPASS) {
         vQueueDelete(s_queue);
         s_queue = NULL;
         return ESP_ERR_NO_MEM;
@@ -209,4 +231,19 @@ void midi_in_ble_packet(const uint8_t *pkt, size_t len)
     if (xQueueSend(s_queue, &item, 0) != pdTRUE) {
         atomic_fetch_add(&s_dropped, 1);
     }
+}
+
+void midi_in_card_changed(const char *path)
+{
+    if (!s_queue || !path) return;
+    midi_in_item_t item = { .source = ITEM_CARD_CHANGED };
+    strlcpy((char *)item.bytes, path, sizeof(item.bytes));
+    xQueueSend(s_queue, &item, 0);   /* full: the editor misses one notice */
+}
+
+void midi_in_sync_cancel(void)
+{
+    if (!s_queue) return;
+    static const midi_in_item_t item = { .source = ITEM_SYNC_CANCEL };
+    xQueueSend(s_queue, &item, pdMS_TO_TICKS(100));
 }

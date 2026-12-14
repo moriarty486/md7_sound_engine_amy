@@ -7,6 +7,8 @@
  * audio task from SD writes; mic_rec_task() drains it to the WAV file.
  */
 #include "mic_recorder.h"
+#include "midi_in.h"
+#include "sd_card_bridge.h"
 #include "usb_audio_host.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
@@ -90,7 +92,9 @@ static int scan_max_take(void)
 
 esp_err_t mic_recorder_start(void)
 {
-    if (s_recording || s_state == MIC_ST_SAVING) return ESP_ERR_INVALID_STATE;
+    if (s_recording || s_state == MIC_ST_SAVING || sd_card_syncing()) {
+        return ESP_ERR_INVALID_STATE;
+    }
     if (!s_ring) return ESP_ERR_NO_MEM;
     if (!usb_audio_host_mic_is_streaming()) {
         s_state = MIC_ST_NO_MIC;
@@ -266,6 +270,7 @@ static void mic_rec_task(void *arg)
                 s_state = MIC_ST_SAVED;
                 ESP_LOGI(TAG, "saved %s (%u frames)",
                          s_name, (unsigned)s_total_frames);
+                midi_in_card_changed(s_name);
             }
             s_stop_req = false;
             s_cancel_req = false;

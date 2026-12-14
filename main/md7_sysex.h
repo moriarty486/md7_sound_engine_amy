@@ -5,9 +5,7 @@
  * dependencies, so test/host runs it against the spec's byte vectors.
  * What a request does on the device comes in through md7_sysex_device_t.
  *
- * This is the F1 throughput spike: HELLO, PING and two SPIKE_* commands that
- * move chunks the size READ and WRITE_CHUNK will. The card commands of the
- * spec replace SPIKE_* in F2.
+ * The SD card commands (§6) are in md7_card.c.
  */
 #pragma once
 
@@ -21,20 +19,32 @@ extern "C" {
 
 #define MD7_SYSEX_PROTO      0x01
 #define MD7_SYSEX_MAX_MSG    512    /* longest message, F0 and F7 included */
-#define MD7_SYSEX_MAX_CHUNK  384    /* raw bytes per SPIKE_SINK / SPIKE_SOURCE */
+#define MD7_SYSEX_MAX_CHUNK  384    /* raw bytes per READ / WRITE_CHUNK */
 #define MD7_SYSEX_HEADER_LEN 7      /* F0 7D 4D 37 proto seq cmd */
+#define MD7_STR_MAX          63     /* characters in a str */
 
 /* Requests; the reply to request c is c + 0x40. */
 #define MD7_CMD_HELLO        0x01
 #define MD7_CMD_PING         0x02
-#define MD7_CMD_SPIKE_SINK   0x2C   /* F1 only: host → device chunk */
-#define MD7_CMD_SPIKE_SOURCE 0x2D   /* F1 only: device → host chunk */
-#define MD7_CMD_SPIKE_DEBUG  0x2E   /* F1 only: the last bad-format request */
-#define MD7_REPLY(cmd)       ((uint8_t)((cmd) + 0x40))
 
-/* SPIKE_SINK flags */
-#define MD7_SINK_TO_SD       0x01   /* also write the chunk to the SD card */
-#define MD7_SINK_LAST        0x02   /* the last chunk: close and delete the file */
+/* SD card (§6.1): MD7_CMD_CARD_FIRST..LAST go to md7_card.c. */
+#define MD7_CMD_CARD_INFO    0x20
+#define MD7_CMD_LIST         0x21
+#define MD7_CMD_HASH         0x22
+#define MD7_CMD_READ         0x23
+#define MD7_CMD_WRITE_BEGIN  0x24
+#define MD7_CMD_WRITE_CHUNK  0x25
+#define MD7_CMD_WRITE_END    0x26
+#define MD7_CMD_WRITE_ABORT  0x27
+#define MD7_CMD_DELETE       0x28
+#define MD7_CMD_RENAME       0x29
+#define MD7_CMD_SYNC_BEGIN   0x2A
+#define MD7_CMD_SYNC_END     0x2B
+#define MD7_CMD_CARD_FIRST   MD7_CMD_CARD_INFO
+#define MD7_CMD_CARD_LAST    MD7_CMD_SYNC_END
+#define MD7_NOTICE_CARD_CHANGED 0x73
+#define MD7_NOTICE_SYNC_STATE   0x74
+#define MD7_REPLY(cmd)       ((uint8_t)((cmd) + 0x40))
 
 /* Reply status codes (spec §8) */
 #define MD7_OK               0x00
@@ -42,11 +52,21 @@ extern "C" {
 #define MD7_ERR_BAD_FORMAT   0x02
 #define MD7_ERR_BAD_CRC      0x03
 #define MD7_ERR_BUSY         0x04
+#define MD7_ERR_NOT_SYNCING  0x05
+#define MD7_ERR_INVALID_PATH 0x06
+#define MD7_ERR_NOT_FOUND    0x07
+#define MD7_ERR_NO_SPACE     0x08
 #define MD7_ERR_IO           0x09
+#define MD7_ERR_HASH_MISMATCH 0x0A
 #define MD7_ERR_NOT_SUPPORTED 0x0B
 #define MD7_ERR_OUT_OF_ORDER 0x0C
+#define MD7_ERR_CANCELLED    0x0D
 #define MD7_ERR_BAD_VERSION  0x0E
 #define MD7_ERR_NO_CARD      0x0F
+
+/* HELLO capability bits (§4) */
+#define MD7_CAP_CARD_READ    0x01
+#define MD7_CAP_CARD_WRITE   0x02
 
 /* ── Encodings (spec §3) ─────────────────────────────────────────────── */
 
@@ -75,10 +95,9 @@ typedef struct {
     uint8_t version_a[3];
     uint8_t version_b[3];
     uint16_t capabilities;
-    /* SPIKE_SINK with MD7_SINK_TO_SD: write n bytes at offset. Returns a
-     * status code. NULL = SD not offered (MD7_ERR_NOT_SUPPORTED). */
-    uint8_t (*sink_sd)(void *ctx, uint32_t offset, const uint8_t *data,
-                       size_t n, bool last);
+    /* The card commands (md7_card.h); NULL = MD7_ERR_NOT_SUPPORTED. */
+    struct md7_card *card;
+    uint8_t host;                  /* which connection sent the message */
 } md7_sysex_device_t;
 
 /* Per-connection state, for the repeat rule (spec §2): a request repeated
@@ -89,9 +108,6 @@ typedef struct {
     uint32_t last_req_crc;
     uint16_t last_reply_len;
     uint8_t last_reply[MD7_SYSEX_MAX_MSG];
-    uint32_t sink_next;            /* SPIKE_SINK: the next offset expected */
-    uint16_t last_bad_len;         /* SPIKE_DEBUG: the last request answered */
-    uint8_t last_bad[MD7_SYSEX_MAX_MSG];   /* bad-format, as received */
 } md7_sysex_session_t;
 
 void md7_sysex_session_reset(md7_sysex_session_t *s);
