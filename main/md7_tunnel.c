@@ -134,8 +134,9 @@ uint32_t md7_tunnel_poll(md7_tunnel_t *t, uint32_t now_ms)
             continue;
         }
         p->used = false;
-        nak(t, p->source, session_waits(p) ? p->session : NULL, p->seq, p->cmd,
-            MD7_ERR_BUSY);
+        /* Not remembered (spec §2): a resend is forwarded again, and Board A
+         * answers it, acting only once, by its own repeat rule. */
+        nak(t, p->source, NULL, p->seq, p->cmd, MD7_ERR_BUSY);
     }
     if (t->version_a[0] == 0x7F) {
         if (!t->asked || (int32_t)(now_ms - t->next_ask_ms) >= 0) {

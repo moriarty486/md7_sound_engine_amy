@@ -139,11 +139,14 @@ static void test_busy(void)
     CHECK(host_count == 1);
     SENT_HOST(0xF0, 0x7D, 0x4D, 0x37, 0x01, 0x04, 0x51, MD7_ERR_BUSY, 0xF7);
 
-    /* The late reply is dropped, and a repeat hears busy again. */
+    /* The late reply is dropped. Busy is not remembered: a repeat goes to
+     * Board A again, which answers it by its own repeat rule (spec §2). */
     md7_tunnel_from_a(&tunnel, SET_RSP, sizeof(SET_RSP));
     CHECK(host_count == 1);
-    CHECK(request(SET, sizeof(SET)) == 9 && reply[7] == MD7_ERR_BUSY);
-    CHECK(a_count == 1);
+    CHECK(request(SET, sizeof(SET)) == 0);
+    CHECK(a_count == 2);
+    md7_tunnel_from_a(&tunnel, SET_RSP, sizeof(SET_RSP));
+    CHECK(host_count == 2);
 
     /* The deadline survives the millisecond counter wrapping. */
     reset();
