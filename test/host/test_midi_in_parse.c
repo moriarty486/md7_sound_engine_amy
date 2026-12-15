@@ -33,7 +33,7 @@ static void parse_all(const uint8_t *in, size_t len, char *out, size_t cap)
         if (!midi_parser_feed(&p, in[i], &m)) continue;
         pos += (size_t)snprintf(out + pos, cap - pos, "%s",
                                 m.kind == MIDI_MSG_SYSEX ? "S" : "");
-        for (uint8_t j = 0; j < m.len; j++) {
+        for (uint16_t j = 0; j < m.len; j++) {
             pos += (size_t)snprintf(out + pos, cap - pos, "%02X%s",
                                     m.bytes[j], j + 1 < m.len ? " " : "");
         }

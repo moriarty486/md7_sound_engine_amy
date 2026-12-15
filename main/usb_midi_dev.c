@@ -22,12 +22,52 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "tinyusb.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/stream_buffer.h"
+#include "device/usbd_pvt.h"
 #include "tinyusb_default_config.h"
 
 static const char *TAG = "USB_MIDI_DEV";
 
 static atomic_bool s_installed;
 static atomic_bool s_mounted;
+
+/* Received MIDI bytes, moved out of TinyUSB's FIFO by its own task.
+ *
+ * TinyUSB clears an OUT endpoint's busy flag before its MIDI driver copies
+ * the finished packet out of the endpoint buffer (usbd.c, XFER_COMPLETE).
+ * Reading the FIFO from another task re-arms the endpoint, and on the other
+ * core that can land in that gap: the next packet overwrites the buffer and
+ * a few event packets are lost. Seen as 3 to 5 missing packets in about one
+ * 460-byte SysEx in 2000 (F1). So only TinyUSB's task reads its FIFO. */
+#define RX_STREAM_SIZE 4096
+static StreamBufferHandle_t s_rx;
+static atomic_bool s_rx_stalled;   /* left bytes in TinyUSB's FIFO */
+
+/* Runs in TinyUSB's task. Moves what fits; the rest waits in TinyUSB's FIFO,
+ * which NAKs the host until there is room. */
+static void rx_drain(void *arg)
+{
+    (void)arg;
+    if (!s_rx) return;
+    uint8_t buf[64];
+    for (;;) {
+        size_t room = xStreamBufferSpacesAvailable(s_rx);
+        if (room < sizeof(buf)) {
+            atomic_store(&s_rx_stalled, tud_midi_available() > 0);
+            break;
+        }
+        uint32_t n = tud_midi_stream_read(buf, sizeof(buf));
+        if (n == 0) {
+            /* Empty, or tud_midi_stream_read() consumed a reserved packet
+             * and stopped: go on while there is more. */
+            if (!tud_midi_available()) break;
+            continue;
+        }
+        xStreamBufferSend(s_rx, buf, n, 0);
+    }
+}
 
 /* ── Descriptors ───────────────────────────────── */
 enum {
@@ -155,6 +195,9 @@ esp_err_t usb_midi_dev_start(void)
         (int)(sizeof(s_string_desc) / sizeof(s_string_desc[0]));
     cfg.descriptor.full_speed_config = s_config_desc;
 
+    if (!s_rx) s_rx = xStreamBufferCreate(RX_STREAM_SIZE, 1);
+    if (!s_rx) return ESP_ERR_NO_MEM;
+
     esp_err_t err = tinyusb_driver_install(&cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "tinyusb install failed: %s", esp_err_to_name(err));
@@ -196,18 +239,44 @@ void usb_midi_dev_write_bytes(const uint8_t *msg, size_t len)
     tud_midi_stream_write(0, msg, (uint32_t)len);
 }
 
+bool usb_midi_dev_write_all(const uint8_t *msg, size_t len, uint32_t timeout_ms)
+{
+    if (!atomic_load(&s_installed) || !tud_midi_mounted() || !msg) return false;
+    /* The TX FIFO holds 16 event packets; wait for the host to take them.
+     * TinyUSB keeps its place inside a SysEx between calls. */
+    TickType_t start = xTaskGetTickCount();
+    size_t off = 0;
+    while (off < len) {
+        off += tud_midi_stream_write(0, msg + off, (uint32_t)(len - off));
+        if (off == len) break;
+        if (!tud_midi_mounted() ||
+            (xTaskGetTickCount() - start) > pdMS_TO_TICKS(timeout_ms)) {
+            return false;
+        }
+        vTaskDelay(1);
+    }
+    return true;
+}
+
 size_t usb_midi_dev_read(uint8_t *buf, size_t cap)
 {
     if (!atomic_load(&s_installed) || !tud_midi_mounted() || !buf || !cap) {
         return 0;
     }
-    return tud_midi_stream_read(buf, (uint32_t)cap);
+    size_t n = xStreamBufferReceive(s_rx, buf, cap, 0);
+    if (atomic_load(&s_rx_stalled) &&
+        xStreamBufferSpacesAvailable(s_rx) >= RX_STREAM_SIZE / 2) {
+        atomic_store(&s_rx_stalled, false);
+        usbd_defer_func(rx_drain, NULL, false);
+    }
+    return n;
 }
 
 /* TinyUSB calls this (from its own task) when the host has sent MIDI. */
 void tud_midi_rx_cb(uint8_t itf)
 {
     (void)itf;
+    rx_drain(NULL);
     midi_in_notify_usb();
 }
 

@@ -10,7 +10,7 @@ CFLAGS ?= -std=c11 -O1 -g -Wall -Wextra -Werror \
 MAIN := ../../main
 BUILD := build
 
-TESTS := $(BUILD)/test_midi_in_parse
+TESTS := $(BUILD)/test_midi_in_parse $(BUILD)/test_md7_sysex
 
 all: test
 
@@ -20,6 +20,9 @@ test: $(TESTS)
 $(BUILD)/test_midi_in_parse: test_midi_in_parse.c $(MAIN)/midi_in_parse.c \
 		$(MAIN)/midi_in_parse.h | $(BUILD)
 	$(CC) $(CFLAGS) -I$(MAIN) -o $@ test_midi_in_parse.c $(MAIN)/midi_in_parse.c
+
+$(BUILD)/test_md7_sysex: test_md7_sysex.c $(MAIN)/md7_sysex.c $(MAIN)/md7_sysex.h | $(BUILD)
+	$(CC) $(CFLAGS) -I$(MAIN) -o $@ test_md7_sysex.c $(MAIN)/md7_sysex.c
 
 $(BUILD):
 	mkdir -p $@

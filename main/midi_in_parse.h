@@ -28,8 +28,9 @@ extern "C" {
 #endif
 
 /* Longest System Exclusive message kept, F0 and F7 included. Longer ones
- * are dropped whole. Board C only acts on the 6-byte Device Inquiry today. */
-#define MIDI_SYSEX_MAX 64
+ * are dropped whole. Matches the MD-7 SysEx protocol's longest message
+ * (MD7_SYSEX_MAX_MSG, md7_sysex.h). */
+#define MIDI_SYSEX_MAX 512
 
 typedef enum {
     MIDI_MSG_SHORT = 0,   /* channel, system common or real-time: 1-3 bytes */
@@ -38,7 +39,7 @@ typedef enum {
 
 typedef struct {
     midi_msg_kind_t kind;
-    uint8_t len;
+    uint16_t len;
     /* Points into the parser; valid until the next midi_parser_feed(). */
     const uint8_t *bytes;
 } midi_msg_t;
@@ -51,7 +52,7 @@ typedef struct {
     uint8_t rt;             /* last real-time byte, for its midi_msg_t */
     bool in_sysex;
     bool sysex_overflow;
-    uint8_t sysex_len;
+    uint16_t sysex_len;
     uint8_t sysex[MIDI_SYSEX_MAX];
 } midi_parser_t;
 
