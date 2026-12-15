@@ -20,6 +20,7 @@ idf_component_register(
         "midi_in.c"            # MIDI input from USB/BLE → Board A
         "midi_in_parse.c"      # MIDI byte parsing (host-tested: test/host)
         "md7_sysex.c"          # MD-7 SysEx protocol (host-tested: test/host)
+        "md7_tunnel.c"         # SysEx requests for Board A (host-tested)
         "es8388_driver.c"
         "es8388_bridge.cpp"
         # AMY synth engine (MIT, github.com/shorepine/amy)

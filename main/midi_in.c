@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
@@ -21,6 +22,7 @@
 #include "fw_version.h"
 #include "md7_protocol.h"
 #include "md7_sysex.h"
+#include "md7_tunnel.h"
 #include "midi_in_parse.h"
 #include "sd_card_bridge.h"
 #include "midi_out.h"
@@ -34,6 +36,13 @@ static const char *TAG = "MIDI_IN";
 #define BLE_PKT_MAX   182
 #define QUEUE_DEPTH   8
 #define USB_READ_CHUNK 64
+
+/* Queue items from Board A's UART task, alongside the MIDI_IN_SRC_* ones. */
+#define ITEM_HOST_RSP     0x80
+#define ITEM_SYNC_CANCEL  0x81
+
+_Static_assert(MD7_TUNNEL_MAX_BODY == MD7_HOST_BODY_MAX, "tunnel body size");
+_Static_assert(MD7_HOST_BODY_MAX < BLE_PKT_MAX, "CMD_HOST_RSP fits an item");
 
 typedef struct {
     uint8_t source;   /* MIDI_IN_SRC_*; a USB item only wakes the task */
@@ -85,27 +94,60 @@ static uint8_t spike_sink_sd(void *ctx, uint32_t offset, const uint8_t *data,
 }
 
 static md7_sysex_session_t s_sysex_session[2];   /* per MIDI_IN_SRC_* */
+static md7_tunnel_t s_tunnel;                    /* requests for Board A */
+
+static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
+
+static void send_sysex(void *ctx, uint8_t source, const uint8_t *msg,
+                       size_t len)
+{
+    (void)ctx;
+    if (source == MIDI_IN_SRC_USB) {
+        if (!usb_midi_dev_write_all(msg, len, 500)) {
+            ESP_LOGW(TAG, "SysEx message of %u bytes not sent", (unsigned)len);
+        }
+    } else {
+        ble_midi_send_bytes(msg, len);
+    }
+}
+
+static bool send_to_a(void *ctx, const uint8_t *data, size_t n)
+{
+    (void)ctx;
+    return uart_slave_c_send_host_req(data, (uint8_t)n) == ESP_OK;
+}
+
+/* md7_sysex_device_t.forward; ctx is the source. */
+static void forward_to_a(void *ctx, md7_sysex_session_t *s,
+                         const uint8_t *body, size_t n)
+{
+    md7_tunnel_forward(&s_tunnel, (uint8_t)(uintptr_t)ctx, s, body, n,
+                       now_ms());
+}
+
+void md7_host_sync(bool active)
+{
+    uart_slave_c_send_host_sync(active ? MD7_SYNC_ACTIVE : MD7_SYNC_ENDED);
+}
+
+__attribute__((weak)) void md7_host_sync_cancelled(void) {}
 
 static void handle_md7_sysex(uint8_t source, const uint8_t *msg, size_t len)
 {
     static uint8_t reply_buf[MD7_SYSEX_MAX_MSG];
     const md7_sysex_device_t dev = {
+        .ctx = (void *)(uintptr_t)source,
         .version_c = { FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH },
-        .version_a = { 0x7F, 0x7F, 0x7F },   /* the tunnel to A comes in F3 */
+        .version_a = { s_tunnel.version_a[0], s_tunnel.version_a[1],
+                       s_tunnel.version_a[2] },
         .version_b = { 0x7F, 0x7F, 0x7F },
         .capabilities = 0,                   /* F1: no spec commands yet */
         .sink_sd = spike_sink_sd,
+        .forward = forward_to_a,
     };
     size_t n = md7_sysex_handle(&s_sysex_session[source ? 1 : 0], &dev, msg,
                                 len, reply_buf);
-    if (!n) return;
-    if (source == MIDI_IN_SRC_USB) {
-        if (!usb_midi_dev_write_all(reply_buf, n, 500)) {
-            ESP_LOGW(TAG, "SysEx reply of %u bytes not sent", (unsigned)n);
-        }
-    } else {
-        ble_midi_send_bytes(reply_buf, n);
-    }
+    if (n) send_sysex(NULL, source, reply_buf, n);
 }
 
 static void handle(uint8_t source, const midi_msg_t *m)
@@ -149,11 +191,16 @@ static void midi_in_task(void *arg)
     midi_parser_reset(&usb_parser);
     midi_parser_reset(&ble_parser);
     uint32_t dropped_seen = 0;
+    TickType_t wait = 0;
 
     for (;;) {
-        if (xQueueReceive(s_queue, &item, portMAX_DELAY) != pdTRUE) continue;
+        if (xQueueReceive(s_queue, &item, wait) != pdTRUE) item.len = 0;
 
-        if (item.source == MIDI_IN_SRC_BLE && item.len) {
+        if (item.source == ITEM_HOST_RSP && item.len) {
+            md7_tunnel_from_a(&s_tunnel, item.bytes, item.len);
+        } else if (item.source == ITEM_SYNC_CANCEL && item.len) {
+            md7_host_sync_cancelled();
+        } else if (item.source == MIDI_IN_SRC_BLE && item.len) {
             uint8_t raw[BLE_PKT_MAX];
             size_t n = ble_midi_unpack(item.bytes, item.len, raw, sizeof(raw));
             feed(&ble_parser, MIDI_IN_SRC_BLE, raw, n);
@@ -172,12 +219,20 @@ static void midi_in_task(void *arg)
                      (unsigned)(dropped - dropped_seen));
             dropped_seen = dropped;
         }
+
+        uint32_t ms = md7_tunnel_poll(&s_tunnel, now_ms());
+        wait = (ms == UINT32_MAX) ? portMAX_DELAY : pdMS_TO_TICKS(ms) + 1;
     }
 }
 
 esp_err_t midi_in_init(void)
 {
     if (s_queue) return ESP_OK;
+    static const md7_tunnel_io_t tunnel_io = {
+        .to_a = send_to_a,
+        .to_host = send_sysex,
+    };
+    md7_tunnel_init(&s_tunnel, &tunnel_io);
     s_queue = xQueueCreate(QUEUE_DEPTH, sizeof(midi_in_item_t));
     if (!s_queue) return ESP_ERR_NO_MEM;
     /* 6144: SD writes for the SysEx spike (FATFS) on top of the frame
@@ -195,6 +250,21 @@ void midi_in_notify_usb(void)
     if (!s_queue) return;
     static const midi_in_item_t wake = { .source = MIDI_IN_SRC_USB, .len = 0 };
     xQueueSend(s_queue, &wake, 0);   /* full: the task is awake anyway */
+}
+
+void midi_in_host_rsp(const uint8_t *data, size_t len)
+{
+    if (!s_queue || !data || len == 0 || len > 1 + MD7_HOST_BODY_MAX) return;
+    midi_in_item_t item = { .source = ITEM_HOST_RSP, .len = (uint8_t)len };
+    memcpy(item.bytes, data, len);
+    xQueueSend(s_queue, &item, 0);   /* full: the host gets NAK busy */
+}
+
+void midi_in_sync_cancel(void)
+{
+    if (!s_queue) return;
+    static const midi_in_item_t item = { .source = ITEM_SYNC_CANCEL, .len = 1 };
+    xQueueSend(s_queue, &item, 0);
 }
 
 void midi_in_ble_packet(const uint8_t *pkt, size_t len)

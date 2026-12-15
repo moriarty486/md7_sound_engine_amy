@@ -21,6 +21,7 @@
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "midi_in.h"
 #include "midi_out.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -266,6 +267,17 @@ esp_err_t uart_slave_c_send_midi_in(uint8_t source, const uint8_t *msg,
     uint8_t data[4] = { source };
     memcpy(&data[1], msg, len);
     return uart_slave_send_framed_response(CMD_MIDI_IN, data, (uint8_t)(1 + len));
+}
+
+/* ── Host SysEx tunnel and card sync, to Board A ──────────── */
+esp_err_t uart_slave_c_send_host_req(const uint8_t *data, uint8_t len)
+{
+    return uart_slave_send_framed_response(CMD_HOST_REQ, data, len);
+}
+
+esp_err_t uart_slave_c_send_host_sync(uint8_t state)
+{
+    return uart_slave_send_framed_response(CMD_HOST_SYNC, &state, 1);
 }
 
 /* ── Headphone detect status to Board A ───────────────────── */
@@ -1405,6 +1417,14 @@ static void handle_command(const uint8_t *buf, int len)
         if (len >= 3) {
             midi_out_cc(buf[1] & 0x7F, buf[2] & 0x7F);
         }
+        break;
+
+    case CMD_HOST_RSP:
+        if (len >= 2) midi_in_host_rsp(&buf[1], (size_t)(len - 1));
+        break;
+
+    case CMD_HOST_SYNC:
+        if (len >= 2 && buf[1] == MD7_SYNC_CANCELLED) midi_in_sync_cancel();
         break;
 
     case CMD_MIDI_PC:

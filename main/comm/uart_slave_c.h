@@ -30,6 +30,12 @@ esp_err_t uart_slave_c_send_hp_status(uint8_t plugged);
 esp_err_t uart_slave_c_send_midi_in(uint8_t source, const uint8_t *msg,
                                     uint8_t len);
 
+/** Pass a host's SysEx request to Board A (CMD_HOST_REQ): source + body. */
+esp_err_t uart_slave_c_send_host_req(const uint8_t *data, uint8_t len);
+
+/** Tell Board A a card sync started or ended (CMD_HOST_SYNC, MD7_SYNC_*). */
+esp_err_t uart_slave_c_send_host_sync(uint8_t state);
+
 /** Send one raw inline-headset HID report and resulting USB volume to Board A. */
 esp_err_t uart_slave_c_send_usb_headset_report(const uint8_t *report,
 												uint8_t report_len,
