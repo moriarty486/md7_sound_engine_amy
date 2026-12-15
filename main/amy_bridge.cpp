@@ -2458,6 +2458,14 @@ static void sound_fx_apply(uint16_t fx_id)
            fx_id, amy_synth, patch_number, num_voices, s_patch_name(fx_id));
 }
 
+void amy_bridge_stop_samples(void)
+{
+    for (uint8_t deck = 0; deck < DJ_DECK_COUNT; deck++) {
+        if (s_dj_loaded[deck]) amy_bridge_dj_transport(deck, false);
+    }
+    amy_bridge_all_notes_off();
+}
+
 void amy_bridge_all_notes_off(void)
 {
     printf("[ALL_OFF] patch_smp=%d smp=%d active=%u fx=%u\n",

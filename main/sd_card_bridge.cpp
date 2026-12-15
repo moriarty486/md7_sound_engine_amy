@@ -28,6 +28,7 @@ extern "C" {
 #include <errno.h>
 #include <math.h>
 #include <sys/stat.h>
+#include "midi_in.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -36,6 +37,8 @@ static bool s_sd_mounted = false;
 static sdmmc_card_t *s_card = NULL;
 static char s_loaded_name[SD_WAV_BANKS][SD_MAX_FILENAME];
 static uint8_t s_loaded_bank;
+static volatile bool s_syncing;    /* a host is writing the card over SysEx */
+static char s_reopen[SD_WAV_BANKS][SD_MAX_FILENAME];   /* banks to reopen after */
 
 /* File-handle pool for AMY's streamed WAV presets.  Handle 0 is reserved
  * (0 = failure on open), so AMY_SD_MAX_OPEN_FILES-1 files can be open at
@@ -380,6 +383,7 @@ esp_err_t sd_card_make_test_files(void)
     esp_err_t r1 = write_test_wav("/sdcard/root_tone.wav", 48000, 440, 0.6f);
     esp_err_t r2 = write_test_wav("/sdcard/testdir/sub_tone.wav", 48000, 660, 0.6f);
     ESP_LOGI(SD_TAG, "Test files: root=%d sub=%d", (int)r1, (int)r2);
+    midi_in_card_changed("");
     return (r1 == ESP_OK && r2 == ESP_OK) ? ESP_OK : ESP_FAIL;
 }
 
@@ -387,6 +391,7 @@ esp_err_t sd_card_make_test_files(void)
 esp_err_t sd_card_load_dj_wav(const char *filename, uint8_t bank)
 {
     if (!s_sd_mounted || !filename || bank >= SD_WAV_BANKS) return ESP_ERR_INVALID_ARG;
+    if (s_syncing) return ESP_ERR_INVALID_STATE;   /* no streaming during a sync */
     if (!filename[0] || !rel_path_ok(filename)) return ESP_ERR_INVALID_ARG;
     if (!is_wav_ext(filename)) return ESP_ERR_NOT_SUPPORTED;
 
@@ -434,9 +439,35 @@ esp_err_t sd_card_unload_wav(uint8_t bank)
      * (no-op when the bank is already empty). */
     pcm_unload_preset(sd_card_get_wav_preset(bank));
     s_loaded_name[bank][0] = '\0';
+    s_reopen[bank][0] = '\0';
     ESP_LOGI(SD_TAG, "WAV bank %u unloaded", bank);
     return ESP_OK;
 }
+
+void sd_card_sync_begin(void)
+{
+    s_syncing = true;
+    for (uint8_t bank = 0; bank < SD_WAV_BANKS; bank++) {
+        if (!s_loaded_name[bank][0]) continue;
+        char name[SD_MAX_FILENAME];
+        strlcpy(name, s_loaded_name[bank], sizeof(name));
+        sd_card_unload_wav(bank);
+        strlcpy(s_reopen[bank], name, SD_MAX_FILENAME);
+    }
+}
+
+void sd_card_sync_end(void)
+{
+    s_syncing = false;
+    for (uint8_t bank = 0; bank < SD_WAV_BANKS; bank++) {
+        if (!s_reopen[bank][0]) continue;
+        /* A file the sync removed leaves its bank empty. */
+        sd_card_load_wav(s_reopen[bank], bank);
+        s_reopen[bank][0] = '\0';
+    }
+}
+
+bool sd_card_syncing(void) { return s_syncing; }
 
 uint16_t sd_card_get_wav_preset(uint8_t bank)
 {

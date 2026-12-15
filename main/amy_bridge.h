@@ -106,6 +106,9 @@ void amy_bridge_sample_patch_off(void);
 void amy_bridge_sample_patch_update_tune(uint16_t slot);
 
 void amy_bridge_all_notes_off(void);
+
+/** Stop both DJ decks and every voice: nothing may stream from the card. */
+void amy_bridge_stop_samples(void);
 void amy_bridge_set_volume(uint8_t volume);
 void amy_bridge_set_sustain(bool on);
 void amy_bridge_set_octave(int8_t octave);

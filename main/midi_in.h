@@ -29,6 +29,10 @@ void midi_in_notify_usb(void);
  *  the Bluetooth task. */
 void midi_in_ble_packet(const uint8_t *pkt, size_t len);
 
+/** The device itself wrote the card ("" for several files): tell editors
+ *  (CARD_CHANGED). Safe to call from any task. */
+void midi_in_card_changed(const char *path);
+
 /** CMD_HOST_RSP from Board A: its reply to a host request, or a notice.
  *  Copied; safe to call from the UART task. */
 void midi_in_host_rsp(const uint8_t *data, size_t len);
