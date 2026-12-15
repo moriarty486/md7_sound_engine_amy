@@ -48,6 +48,9 @@
 #include "../sd_card_bridge.h"
 #include "esp_vfs_fat.h"   /* esp_vfs_fat_info — factory SD speed test */
 
+_Static_assert(SD_LIST_MAX_ENTRIES == MD7_SD_LIST_PAGE,
+               "Board C pages the SD list by the size the protocol states");
+
 /* AMY engine API (trim setters, preset info) */
 #include "../amy/amy.h"
 
@@ -841,32 +844,43 @@ static void handle_command(const uint8_t *buf, int len)
 
     /* ── SD Card File Operations ────────────────── */
     case CMD_SD_LIST: {
-        /* Optional payload: [path_len(1)][path(N)] — relative directory
-         * (empty = card root).  Absent payload = root (legacy callers). */
+        /* Optional payload: [path_len(1)][path(N)][start(2, LE)] — relative
+         * directory (empty = card root) and the entry to list from.  Absent
+         * payload = root from entry 0 (legacy callers). */
         char path[96] = {0};
+        int start = 0;
         if (len >= 2) {
             uint8_t pl = buf[1];
             if (pl > 0 && (int)(2 + pl) <= len && pl < (int)sizeof(path)) {
                 memcpy(path, &buf[2], pl);
                 path[pl] = '\0';
             }
+            if ((int)(2 + pl + 2) <= len) {
+                start = buf[2 + pl] | (buf[3 + pl] << 8);
+            }
         }
-        ESP_LOGI(TAG, "DISPATCH: SD_LIST — scanning /sdcard/%s", path);
+        ESP_LOGI(TAG, "DISPATCH: SD_LIST — scanning /sdcard/%s from %d",
+                 path, start);
         /* Heap-allocate — the array is ~2.3 KB, too large for
          * the RX task stack even at 12 KiB alongside File I/O. */
         sd_file_entry_t *entries = malloc(sizeof(sd_file_entry_t)
                                            * SD_LIST_MAX_ENTRIES);
         int count = 0;
+        int total = 0;
         esp_err_t ret = ESP_ERR_NO_MEM;
         if (entries) {
-            ret = sd_card_list_dir(path, entries, SD_LIST_MAX_ENTRIES, &count);
+            ret = sd_card_list_dir(path, start, entries, SD_LIST_MAX_ENTRIES,
+                                   &count, &total);
         } else {
             ESP_LOGE(TAG, "SD_LIST: out of memory for file list");
         }
 
-        /* Send response header: [count(1)] */
-        uint8_t hdr[1] = { (uint8_t)count };
-        uart_slave_send_framed_response(CMD_SD_LIST_RESP, hdr, 1);
+        /* Send response header: [count(1)][total(2, LE)].  Older Board A
+         * firmware reads only the count, and so sees the first page. */
+        if (total > 0xFFFF) total = 0xFFFF;
+        uint8_t hdr[3] = { (uint8_t)count, (uint8_t)(total & 0xFF),
+                           (uint8_t)(total >> 8) };
+        uart_slave_send_framed_response(CMD_SD_LIST_RESP, hdr, sizeof(hdr));
 
         /* Send each file entry as a separate framed response */
         if (entries) {
