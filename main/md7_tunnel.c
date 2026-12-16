@@ -92,6 +92,10 @@ void md7_tunnel_from_a(md7_tunnel_t *t, const uint8_t *data, size_t n)
     const uint8_t *body = data + 1;
     uint8_t msg[sizeof(HEADER) + MD7_TUNNEL_MAX_BODY + 1];
 
+    if (seq == 0 && cmd == MD7_CMD_HELLO) {  /* MD7_HOST_CAPS: for us only */
+        if (n == 5) t->caps_a = (uint16_t)(data[3] | (data[4] << 7));
+        return;
+    }
     if (seq == 0) {                                     /* a notice */
         if (cmd < 0x70) return;
         size_t len = wrap(body, n - 1, msg);

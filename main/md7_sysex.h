@@ -67,6 +67,7 @@ extern "C" {
 /* HELLO capability bits (§4) */
 #define MD7_CAP_CARD_READ    0x01
 #define MD7_CAP_CARD_WRITE   0x02
+#define MD7_CAP_PARAMS       0x04   /* Board A says whether it has them */
 
 /* ── Encodings (spec §3) ─────────────────────────────────────────────── */
 

@@ -272,6 +272,13 @@ static void test_version(void)
     md7_tunnel_poll(&tunnel, now + MD7_TUNNEL_ASK_MS);
     CHECK(a_count == 2);
 
+    /* Board A's capability bits come first, and stay here. */
+    const uint8_t caps[] = { 0, 0x00, 0x01, 0x04, 0x00 };
+    md7_tunnel_from_a(&tunnel, caps, sizeof(caps));
+    CHECK(tunnel.caps_a == MD7_CAP_PARAMS && host_count == 0);
+    md7_tunnel_from_a(&tunnel, caps, sizeof(caps) - 1);   /* short: ignored */
+    CHECK(tunnel.caps_a == MD7_CAP_PARAMS);
+
     const uint8_t version[] = { 0, 0x01, 0x41, 0x00, 1, 1, 0 };
     md7_tunnel_from_a(&tunnel, version, sizeof(version));
     CHECK(tunnel.version_a[0] == 1 && tunnel.version_a[1] == 1 &&

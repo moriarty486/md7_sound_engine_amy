@@ -1,7 +1,8 @@
 # MD-7 SysEx protocol (proposed)
 
 Status: draft for discussion, 2026-12-14. `HELLO`, `PING`, the card commands (§6) and the tunnel
-to Board A are implemented in PRs #11–#13 and passed on a unit; parameters and the screen are not. It builds on
+to Board A are implemented in PRs #11–#13 and passed on a unit. Parameter pages 0 and 1 are built but
+not yet tried on a unit; the screen is not built. It builds on
 `midi_implementation.md` (MIDI in, the CC map and read-back) and Board C's Device Inquiry reply
 (PR #4).
 
@@ -20,6 +21,9 @@ MIDI connection the MD-7 already has. No second cable, no serial console.
   - `CMD_HOST_REQ` (C → A): source (0 USB, 1 BLE) + the message body (from `<seq>` to the byte
     before `F7`).
   - `CMD_HOST_RSP` (A → C): source + a reply or notice body. Board C adds the header and `F7`.
+- Board C learns Board A's version and capability bits by sending it `HELLO` itself. Board A
+  answers with its version, and before that with a message only Board C reads (`MD7_HOST_CAPS`).
+  Board C sets the parameters capability only if Board A did.
 - Board C answers `NAK busy` itself if Board A doesn't reply within 200 ms.
 - Board C answers `01`–`02` (session) and `20`–`3F` (card) itself, and forwards `03`–`1F` to
   Board A. A tunnelled body is at most 127 bytes (one UART frame) for now, enough for parameters;
@@ -117,18 +121,41 @@ carries the value actually applied.
 host whose `PARAM_SET` caused it. Like the CC echo, values that change continuously are sent at
 most every 20 ms.
 
-First pages, to settle in review (ids follow the device's own order):
+Pages and ids (`md7_protocol.h`; new ids go at the end):
 
 | Page | Contents                                                                                                     |
 | ---- | ------------------------------------------------------------------------------------------------------------ |
-| 0    | Free Play sound: the twelve AUX3 roles (0–127; filter type 0–3), patch (0–359), octave (−2–+2), arp BPM      |
-| 1    | Settings: USB audio, dual out, LED brightness, mic gain                                                       |
-| 2    | MIDI / USB page: Bluetooth, USB, channel, M0/M1 control and feature                                           |
-| 3    | Volumes: speaker, headphone and USB per mode                                                                  |
-| 4–   | Later: effects, sequencer and looper tracks, once the firmware has them                                       |
+| 0    | Free Play sound, below                                                                                       |
+| 1    | Settings: `0` USB audio (0/1), `1` dual out (0/1), `2` LED brightness (0–100), `3` mic gain (0–100)          |
+| 2    | MIDI / USB page: Bluetooth, USB, channel, M0/M1 control and feature (not built)                              |
+| 3    | Volumes: speaker, headphone and USB per mode (not built)                                                     |
+| 4–   | Later: effects, sequencer and looper tracks, once the firmware has them                                      |
 
-Settings that reboot Board C (USB audio, USB MIDI, Bluetooth) are applied after the reply is
-sent, so the host hears the result before the connection drops.
+Page 0 ids, the AUX3 roles first in the device's order:
+
+| Id     | Parameter                                             | Range                          |
+| ------ | ----------------------------------------------------- | ------------------------------ |
+| `0`    | Pitch bend. No spring: it stays until set back to 0   | −127–127                       |
+| `1`–`5` | Mod, filter cutoff, resonance, filter envelope, key tracking | 0–127                 |
+| `6`    | Filter type: LP12, LP24, BP, HP                       | 0–3                            |
+| `7`–`11` | Vibrato, attack, decay, sustain, release            | 0–127                          |
+| `12`   | Patch; 258 and up are the user sample slots           | 0–359                          |
+| `13`   | Octave                                                | −2–2                           |
+| `14`   | Arp tempo, BPM                                        | 40–240                         |
+
+- Sound values set outside Free Play are kept and reach the sound engine on the way back in.
+  Pitch bend is centred when Free Play is left.
+- The octave belongs to the M0 disc, so it can only be set while Free Play is showing (the disc
+  turns to it); the patch can't be set while the sound browser is open. In both cases the reply
+  carries the unchanged value.
+- `PARAM_SET` during a card sync is answered `NAK busy`.
+- A dump of either page fits one reply.
+- Notices start once a USB host has sent a `PARAM_*` request.
+- Board A remembers only `PARAM_SET` for the repeat rule, and for 5 s: reads change nothing, so
+  a resent one is simply answered again.
+
+Settings that reboot Board C (USB audio; later USB MIDI and Bluetooth) are applied after the
+reply is sent, so the host hears the result before the connection drops.
 
 ## 6. SD card
 
