@@ -1,8 +1,8 @@
 # MD-7 SysEx protocol (proposed)
 
 Status: draft for discussion, 2026-12-14. `HELLO`, `PING`, the card commands (§6) and the tunnel
-to Board A are implemented in PRs #11–#13 and passed on a unit. Parameter pages 0 and 1 are built but
-not yet tried on a unit; the screen is not built. It builds on
+to Board A are implemented in PRs #11–#13 and passed on a unit. Parameter pages 0 and 1 are built and
+passed on a unit; the screen is not built. It builds on
 `midi_implementation.md` (MIDI in, the CC map and read-back) and Board C's Device Inquiry reply
 (PR #4).
 
