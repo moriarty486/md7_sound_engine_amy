@@ -43,6 +43,7 @@ typedef struct {
     md7_tunnel_io_t io;
     md7_tunnel_pending_t pending[MD7_TUNNEL_PENDING];
     uint8_t version_a[3];          /* 7F 7F 7F until Board A has answered */
+    uint16_t caps_a;               /* HELLO bits Board A vouches for */
     bool asked;
     uint32_t next_ask_ms;
 } md7_tunnel_t;

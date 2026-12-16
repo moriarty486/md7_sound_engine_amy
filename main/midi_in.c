@@ -134,7 +134,8 @@ static void handle_md7_sysex(uint8_t source, const uint8_t *msg, size_t len)
         .version_a = { s_tunnel.version_a[0], s_tunnel.version_a[1],
                        s_tunnel.version_a[2] },
         .version_b = { 0x7F, 0x7F, 0x7F },
-        .capabilities = MD7_CAP_CARD_READ | MD7_CAP_CARD_WRITE,
+        .capabilities = MD7_CAP_CARD_READ | MD7_CAP_CARD_WRITE |
+                        (s_tunnel.caps_a & MD7_CAP_PARAMS),
         .card = &s_card,
         .host = host,
         .forward = forward_to_a,
