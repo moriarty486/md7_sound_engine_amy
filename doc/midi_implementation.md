@@ -45,6 +45,28 @@ are the raw 0–127 Board A already uses, so a CC lands exactly where the disc w
 
 MIDI notes are absolute: the device's octave shift (M0) does not move them.
 
+### 3.1.1 Volume, expression and pan
+
+| Message         | Does                                                                              |
+| --------------- | --------------------------------------------------------------------------------- |
+| CC7 Volume      | Level of the Free Play sound. Squared law (`(v/127)²`), as General MIDI asks      |
+| CC11 Expression | The same law, multiplied with CC7, so the two together are `(v7·v11/127²)²`       |
+| CC10 Pan        | 0 hard left, 64 centre, 127 hard right                                            |
+
+Board A sends them to Board C as `PARAM_PART_VOLUME`, `PARAM_PART_EXPRESSION` and
+`PARAM_PART_PAN`. The engine scales synth bus 0 by the gain and pans the melodic synth
+(`main/part_mix.c`, host-tested). This is a **part** level: it comes before the unit's own volume
+control, which is the codec's and is not touched, so the two never fight, and the unit does
+not send CC7 for its own volume. The only CC7 the unit sends is the disc "MIDI CC7" feature, which
+reports the disc angle; nothing receives it as a level, so a host that echoes it back
+cannot start a loop either way.
+
+Until a host sends one, the values are neutral (127, 127, 64): the level and pan are what they were
+before. They apply only while Free Play is up. Leaving Free Play hands the neutral mix back and
+coming back applies the host's last values again. CC121 resets expression to 127 (volume and pan are
+left, as RP-015 says). Pan is sent to the synth only once a value other than 64 has been asked for, so
+the patches keep their own panning until then.
+
 ### 3.2 Patch select: Bank Select + Program Change
 
 The 360 patch slots are split into three banks of 128, which keeps the Juno-106 and DX7 sets
@@ -92,7 +114,7 @@ it should share the disc's 50 Hz send limit so a fast controller cannot flood th
 | CC                        | Does                                                                     |
 | ------------------------- | ------------------------------------------------------------------------ |
 | 120 All Sound Off         | `CMD_ALL_NOTES_OFF`                                                      |
-| 121 Reset All Controllers | Bend to centre, sustain off, MOD to 0 (the spring roles' rest positions) |
+| 121 Reset All Controllers | Bend to centre, sustain off, MOD to 0 (the spring roles' rest positions), expression to 127 |
 | 123 All Notes Off         | `CMD_ALL_NOTES_OFF`                                                      |
 
 ## 4. Phase 2: reading the state back
@@ -108,6 +130,13 @@ no SysEx:
   sends the same message out. Values a host has just set are not sent back to it.
 
 Program Change out is `CMD_MIDI_PC` (`0x90`) from Board A to Board C.
+
+**Pitch bend out.** The BEND role of the M1 disc (AUX3 menu) is the unit's only bend control, and it
+now also sends a Pitch Bend (`CMD_MIDI_BEND`, `0x94`, 14-bit, centre 8192), at most every 20 ms. The
+spring return to centre goes out too, and so does the centre sent when the role is left while bent.
+A bend that came in from a host is never sent back. There is **no sustain output**: the unit has no
+sustain or hold control, so CC64 is receive-only. Nothing in the firmware needs inventing for it; if a
+control for it is ever added, it can use `CMD_MIDI_CC` (CC64, 0 or 127).
 
 Board C also sends a CC after every note on and off as a velocity mirror. It used CC1, which
 is MOD, so it now uses CC105.
@@ -141,9 +170,9 @@ number, and Data Entry MSB/LSB (CC6/CC38) for the value, rather than more CCs.
 | ---------------- | ---------------------------------------------------- | ------------------------------------------ |
 | Channel          | MIDI page channel                                    | MIDI page channel                          |
 | Note on / off    | Yes (Free Play), velocity used                       | Yes, every note the engine plays           |
-| Pitch bend       | Yes, 14-bit                                          | No                                         |
+| Pitch bend       | Yes, 14-bit                                          | Yes, the BEND disc role, 14-bit            |
 | Program Change   | Yes, with CC0 bank 0–2                               | Yes (Phase 2), with CC0 bank               |
-| Control Change   | 0, 1, 64, 71–75, 77, 79, 102–104, 119, 120, 121, 123 | 105 (velocity mirror), 7, 123, Phase 2     |
+| Control Change   | 0, 1, 7, 10, 11, 64, 71–75, 77, 79, 102–104, 119, 120, 121, 123 | 105 (velocity mirror), 7 (disc feature), 123, Phase 2 |
 | Aftertouch       | No                                                   | No                                         |
 | System real-time | Forwarded to A, unused (Phase 3)                     | No                                         |
 | SysEx            | Device Inquiry only (Board C)                        | Identity Reply                             |

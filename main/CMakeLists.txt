@@ -19,6 +19,7 @@ idf_component_register(
         "midi_out.c"           # MIDI/HID fan-out + persisted role
         "midi_in.c"            # MIDI input from USB/BLE → Board A
         "midi_in_parse.c"      # MIDI byte parsing (host-tested: test/host)
+        "part_mix.c"           # CC7/CC11/CC10 → gain and pan (host-tested)
         "md7_sysex.c"          # MD-7 SysEx protocol (host-tested: test/host)
         "md7_card.c"           # its SD card commands (host-tested: test/host)
         "md7_card_esp.c"       # their FatFs, SHA and sync hooks
