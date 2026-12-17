@@ -316,6 +316,19 @@ random: with no mirror a note never waits; with it, a note waits 0.24 ms on aver
 plus the notes ahead of them). The quiet window changes little here, since the idle-line rule
 already bounds the wait; it keeps the mirror out of bursts of other traffic.
 
+On the MD-7 itself (`test/hw/screen_probe.swift`, USB MIDI, both boards on this firmware):
+
+- Subscribing on the MIDI page: first tile after 67–77 ms, the whole screen after 0.62–0.67 s.
+- Switching mode every 3 s for 30 s: about 950 tiles, 4.5 KB/s of SysEx on average, no skipped
+  frame numbers or CRC failures, and the decoded picture matched the screen.
+- Round trips through Board A (`PARAM_GET`, host → C → A → C → host) with the same mode switches:
+  without the mirror mean 12.0–12.7 ms, 95th percentile 15.2–16.0 ms; with it 12.7–13.2 ms and
+  15.4–15.7 ms. The worst case, about 200 ms, comes from the mode switches either way.
+- Board A: the flush copy took at most 1.8 ms per 32-line strip; encoding a tile at most 4 ms on a
+  still screen (longer in wall time while LVGL builds a page, since the task runs at priority 1).
+- A host that goes quiet: the last notice came 2.98 s after it stopped talking, and Board A stopped
+  sending.
+
 **The UART is the limit** for whole redraws: a page change takes about half a second to appear in
 the editor at the cap. Small changes appear within about 0.1 s. See §11.
 
