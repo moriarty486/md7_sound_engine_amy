@@ -214,6 +214,8 @@ void amy_bridge_looper_voice_fx(uint8_t voice, uint8_t pan, uint8_t pitch);
 
 /* ── Beat sync (500µs hardware timer hook → Board A pulse) ── */
 void amy_bridge_beat_hook(uint32_t tick_count);
+/** Forget the last beat, so a rewound tick count fires step 0 again. */
+void amy_bridge_beat_rewind(void);
 bool amy_bridge_beat_poll(uint8_t *step, uint8_t *total_steps);
 void amy_bridge_set_pattern_len(uint8_t len);
 

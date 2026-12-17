@@ -23,6 +23,7 @@
 #include "md7_protocol.h"
 #include "md7_sysex.h"
 #include "md7_tunnel.h"
+#include "midi_clock_esp.h"
 #include "midi_in_parse.h"
 #include "midi_out.h"
 #include "uart_slave_c.h"
@@ -167,6 +168,11 @@ static void handle(uint8_t source, const midi_msg_t *m)
         return;   /* other SysEx: nothing on Board C uses it yet */
     }
     if (m->len == 1 && m->bytes[0] == 0xFE) return;   /* Active Sensing */
+    /* Clock, Start, Continue, Stop: the sequencer's, not Board A's. Handled
+     * here when this unit follows a host, and dropped here when it does not
+     * (they used to cross the UART only to be dropped there, 48 or more a
+     * second from a host that sends clock). */
+    if (m->len == 1 && midi_clock_rt_in(source, m->bytes[0])) return;
     uart_slave_c_send_midi_in(source, m->bytes, m->len);
 }
 
@@ -223,6 +229,8 @@ static void midi_in_task(void *arg)
         while ((n = usb_midi_dev_read(buf, sizeof(buf))) > 0) {
             feed(&usb_parser, MIDI_IN_SRC_USB, buf, n);
         }
+
+        midi_clock_poll();   /* a clock that stopped hands back to our own */
 
         /* Only after the input is drained: its PINGs may be queued. */
         int gone = md7_card_tick(&s_card, now_ms());

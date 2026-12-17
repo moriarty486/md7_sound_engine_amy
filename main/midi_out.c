@@ -222,6 +222,12 @@ void midi_out_all_notes_off(void)
     midi_out_cc(123, 0);
 }
 
+void midi_out_realtime(uint8_t byte)
+{
+    if (byte < 0xF8) return;
+    send_message(&byte, 1);   /* USB code index 0xF: a single byte */
+}
+
 /* ── HID fan-out ───────────────────────────────── */
 bool midi_out_hid_available(void)
 {

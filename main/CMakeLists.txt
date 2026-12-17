@@ -17,6 +17,8 @@ idf_component_register(
         "usb_midi_dev.c"       # USB MIDI + HID device (composite)
         "ble_midi.c"           # BLE-MIDI + BLE-HID GATT services
         "midi_out.c"           # MIDI/HID fan-out + persisted role
+        "midi_clock.c"         # MIDI clock and transport rules (host-tested)
+        "midi_clock_esp.c"     # their glue: AMY sequencer, UART, output task
         "midi_in.c"            # MIDI input from USB/BLE → Board A
         "midi_in_parse.c"      # MIDI byte parsing (host-tested: test/host)
         "md7_sysex.c"          # MD-7 SysEx protocol (host-tested: test/host)
