@@ -216,6 +216,12 @@ void midi_out_program_change(uint8_t program)
     send_message(msg, sizeof(msg));
 }
 
+void midi_out_pitch_bend(uint8_t lsb, uint8_t msb)
+{
+    uint8_t msg[3] = { (uint8_t)(0xE0 | (atomic_load(&s_channel) - 1)), lsb, msb };
+    send_message(msg, sizeof(msg));
+}
+
 void midi_out_all_notes_off(void)
 {
     /* CC 123 = All Notes Off, on the configured channel. */

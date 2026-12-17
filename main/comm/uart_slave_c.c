@@ -686,6 +686,9 @@ static void handle_command(const uint8_t *buf, int len)
             else if (buf[1] == PARAM_FILTER_KBD)    amy_bridge_set_filter_kbd(buf[2]);
             else if (buf[1] == PARAM_FILTER_TYPE)   amy_bridge_set_filter_type(buf[2]);
             else if (buf[1] == PARAM_FILTER_MOD)    amy_bridge_set_filter_mod(buf[2]);
+            /* A MIDI host's CC7 / CC11 / CC10 (Free Play) */
+            else if (buf[1] >= PARAM_PART_VOLUME && buf[1] <= PARAM_PART_PAN)
+                amy_bridge_set_part(buf[1], buf[2]);
         }
         break;
 
@@ -1425,6 +1428,13 @@ static void handle_command(const uint8_t *buf, int len)
 
     case CMD_HOST_SYNC:
         if (len >= 2 && buf[1] == MD7_SYNC_CANCELLED) midi_in_sync_cancel();
+        break;
+
+    case CMD_MIDI_BEND:
+        /* The unit's bend control, for the hosts: lsb, msb (7 bits each). */
+        if (len >= 3) {
+            midi_out_pitch_bend(buf[1] & 0x7F, buf[2] & 0x7F);
+        }
         break;
 
     case CMD_MIDI_PC:

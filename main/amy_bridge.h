@@ -110,6 +110,9 @@ void amy_bridge_all_notes_off(void);
 /** Stop both DJ decks and every voice: nothing may stream from the card. */
 void amy_bridge_stop_samples(void);
 void amy_bridge_set_volume(uint8_t volume);
+/** A MIDI host's CC7, CC11 or CC10: param is PARAM_PART_VOLUME,
+ *  PARAM_PART_EXPRESSION or PARAM_PART_PAN, value 0..127. */
+void amy_bridge_set_part(uint8_t param, uint8_t value);
 void amy_bridge_set_sustain(bool on);
 void amy_bridge_set_octave(int8_t octave);
 void amy_bridge_pitch_bend(uint8_t lo, uint8_t hi);

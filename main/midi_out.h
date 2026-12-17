@@ -52,6 +52,8 @@ void midi_out_note_on(uint8_t note, uint8_t velocity);
 void midi_out_note_off(uint8_t note, uint8_t velocity);
 void midi_out_cc(uint8_t cc, uint8_t value);
 void midi_out_program_change(uint8_t program);
+/** Pitch Bend: lsb and msb are 7 bits each (8192 = centre). */
+void midi_out_pitch_bend(uint8_t lsb, uint8_t msb);
 void midi_out_all_notes_off(void);
 
 /* ── HID out (M0/M1 as scroll wheel / trackpad) ── */
