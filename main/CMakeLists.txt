@@ -6,6 +6,7 @@ idf_component_register(
         "comm/uart_slave_c.c"
         "amy_bridge.cpp"
         "sd_card_bridge.cpp"
+        "sd_card_detect.c"
         "sd_speed_loop.c"      # TEMPORARY bench tool (1 MB R/W speed loop)
         "outpwr_test.c"        # TEMPORARY speaker output-power test
         "raw_pwr_test.c"       # TEMPORARY RAW output-power test (AMY bypassed)

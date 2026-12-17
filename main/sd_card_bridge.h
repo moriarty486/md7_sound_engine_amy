@@ -48,6 +48,17 @@ typedef struct {
 esp_err_t sd_card_init(void);
 
 /**
+ * Unmount the card and release everything that holds its files: stop any
+ * playback streaming from SD, close every WAV bank's stream and the AMY
+ * file handles, then unmount FAT and the SDMMC host.  Called when the
+ * card-detect switch reports the card was removed; a no-op when no card
+ * is mounted, so the socket can be emptied safely at any time.
+ *
+ * @return ESP_OK on success
+ */
+esp_err_t sd_card_unmount(void);
+
+/**
  * Check if the SD card is mounted and ready.
  */
 bool sd_card_is_mounted(void);

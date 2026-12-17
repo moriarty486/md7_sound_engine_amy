@@ -56,6 +56,11 @@ extern "C" {
 /** Drop the in-RAM slot table (called at the start of restore()). */
 void load_info_init(void);
 
+/** Card removed: clear the slot table and the kit, and mark the empty
+ *  table as a valid answer so SLOT_LIST_REQ / KIT_GET report "nothing"
+ *  instead of waiting for a restore that cannot happen without a card. */
+void load_info_clear(void);
+
 /** Boot: read /sdcard/load_info.json and load each entry into its WAV bank.
  *  Call once after the SD card is mounted and AMY is initialised. */
 void load_info_restore(void);

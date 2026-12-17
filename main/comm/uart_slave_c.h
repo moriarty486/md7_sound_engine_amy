@@ -29,6 +29,10 @@ esp_err_t uart_slave_c_send_clock_state(uint8_t state, uint16_t bpm);
  *  plugged: 1 = headphones plugged, 0 = speaker. */
 esp_err_t uart_slave_c_send_hp_status(uint8_t plugged);
 
+/** Send the SD card-detect state to Board A (CMD_SD_STATUS).
+ *  mounted: 1 = a card is seated and mounted, 0 = no card. */
+esp_err_t uart_slave_c_send_sd_status(uint8_t mounted);
+
 /** Forward one MIDI message (1-3 bytes) received from a host to Board A
  *  (CMD_MIDI_IN). source: MIDI_IN_SRC_USB or MIDI_IN_SRC_BLE. */
 esp_err_t uart_slave_c_send_midi_in(uint8_t source, const uint8_t *msg,

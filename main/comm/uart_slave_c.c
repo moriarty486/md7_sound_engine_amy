@@ -294,6 +294,13 @@ esp_err_t uart_slave_c_send_hp_status(uint8_t plugged)
     return uart_slave_send_framed_response(CMD_HP_STATUS, data, 1);
 }
 
+/* ── SD card-detect status to Board A ──────────────────────── */
+esp_err_t uart_slave_c_send_sd_status(uint8_t mounted)
+{
+    uint8_t data[1] = { mounted ? 1 : 0 };
+    return uart_slave_send_framed_response(CMD_SD_STATUS, data, 1);
+}
+
 esp_err_t uart_slave_c_send_usb_headset_report(const uint8_t *report,
                                                 uint8_t report_len,
                                                 uint8_t volume)
