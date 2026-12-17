@@ -23,6 +23,7 @@
 #include "esp_timer.h"
 #include "midi_in.h"
 #include "midi_out.h"
+#include "midi_clock_esp.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdlib.h>
@@ -267,6 +268,12 @@ esp_err_t uart_slave_c_send_midi_in(uint8_t source, const uint8_t *msg,
     uint8_t data[4] = { source };
     memcpy(&data[1], msg, len);
     return uart_slave_send_framed_response(CMD_MIDI_IN, data, (uint8_t)(1 + len));
+}
+
+esp_err_t uart_slave_c_send_clock_state(uint8_t state, uint16_t bpm)
+{
+    uint8_t data[3] = { state, (uint8_t)(bpm & 0xFF), (uint8_t)(bpm >> 8) };
+    return uart_slave_send_framed_response(CMD_MIDI_CLOCK_STATE, data, sizeof(data));
 }
 
 /* ── Host SysEx tunnel and card sync, to Board A ──────────── */
@@ -1467,7 +1474,8 @@ static void handle_command(const uint8_t *buf, int len)
 
     /* ── Sequencer / Drum Commands ───────────── */
     case CMD_SET_BPM:
-        if (len >= 3) {
+        /* Following a host: its clock sets the tempo, not Board A's number. */
+        if (len >= 3 && !midi_clock_locked()) {
             uint16_t bpm = (uint16_t)buf[1] | ((uint16_t)buf[2] << 8);
             amy_bridge_set_bpm(bpm);
         }
@@ -1475,8 +1483,24 @@ static void handle_command(const uint8_t *buf, int len)
 
     case CMD_SEQUENCER_RUN:
         if (len >= 2) {
-            amy_bridge_sequencer_run(buf[1] != 0);
+            if (midi_clock_following()) {
+                /* The host's clock decides when the sequencer runs (it keeps
+                 * running on its own clock if the host's stops); a page that
+                 * pauses the clock, or leaves, only loses the drums it asked
+                 * to have restored. */
+                if (buf[1]) amy_bridge_drums_restore();
+            } else {
+                amy_bridge_sequencer_run(buf[1] != 0);
+            }
         }
+        break;
+
+    case CMD_MIDI_CLOCK_MODE:
+        if (len >= 2) midi_clock_set_mode(buf[1]);
+        break;
+
+    case CMD_MIDI_TRANSPORT:
+        if (len >= 3) midi_clock_transport(buf[1], buf[2]);
         break;
 
     case CMD_SEQUENCER_CLEAR:

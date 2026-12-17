@@ -16,6 +16,7 @@
 #include "bt_antenna_test.h"
 #include "usb_audio_host.h"
 #include "midi_out.h"
+#include "midi_clock_esp.h"
 #include "midi_in.h"
 
 #include <stdio.h>
@@ -194,6 +195,7 @@ extern "C" void app_main(void)
     midi_in_init();
     /* BLE-MIDI / BLE-HID services + (when enabled) the USB device stack. */
     midi_out_init();
+    midi_clock_init();
 
     /* ── Headphone plug detection → Board A ──
      *  Stack 4096: uart_slave_send_framed_response() builds a frame buffer

@@ -7,6 +7,7 @@
 
 #include "amy_bridge.h"
 #include "midi_out.h"
+#include "midi_clock_esp.h"
 #include "raw_pwr_test.h"   /* TEMPORARY raw output-power test */
 #include "mic_recorder.h"
 #include "es8388_driver.h"
@@ -3144,8 +3145,15 @@ void amy_bridge_set_step_ticks(uint8_t ticks)
     if (ticks >= 1 && ticks <= 96) s_step_ticks = ticks;
 }
 
+void amy_bridge_beat_rewind(void)
+{
+    s_beat_last_tick = UINT32_MAX;
+}
+
 void amy_bridge_beat_hook(uint32_t tick_count)
 {
+    midi_clock_on_tick(tick_count);   /* clock out: a load and a compare */
+
     /* PPQ = 48; the step length is configurable (12 = 16th note for the
      * sequencer page, 48 = one beat for the drum looper).  Only fire on
      * step boundaries. */

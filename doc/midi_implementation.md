@@ -14,7 +14,10 @@ Board C stay in step, and nothing new needs storing.
 | Message                                | Board C                                                           |
 | -------------------------------------- | ----------------------------------------------------------------- |
 | Channel messages (all channels)        | Forwarded to A: `CMD_MIDI_IN` + source (0 USB, 1 BLE) + 1–3 bytes |
-| System common, real-time               | Forwarded to A                                                    |
+| System common                          | Forwarded to A                                                    |
+| Clock `F8`                             | Followed here when the clock setting is External; else dropped (section 5.1) |
+| Start, Continue, Stop (`FA` `FB` `FC`) | Forwarded to A when the setting is External; else dropped         |
+| Other real-time (`FF`)                 | Forwarded to A                                                    |
 | Active Sensing (`FE`)                  | Dropped                                                           |
 | Device Inquiry (`F0 7E <id> 06 01 F7`) | Answered by C: Identity Reply with Board C's firmware version     |
 | Other SysEx                            | Dropped                                                           |
@@ -146,8 +149,43 @@ is MOD, so it now uses CC105.
 | Message                                             | Use                                                                           | Waits for                                                  |
 | --------------------------------------------------- | ----------------------------------------------------------------------------- | ---------------------------------------------------------- |
 | CC91 Reverb, CC93 Chorus, CC94 Effects 4 (as delay) | `PARAM_FX_MIX` / `PARAM_FX_RATE` / `PARAM_FX_TIME` (the GM2 effect-depth CCs) | Board C implementing `PARAM_FX_*` (they are dropped today) |
-| Clock `F8`, Start `FA`, Continue `FB`, Stop `FC`    | Sync Drum Looper, Sequencer and the Free Play arp to a DAW                    | A tempo follower on Board A                                |
-| Song Position `F2`                                  | Locate the Sequencer                                                          | Same                                                       |
+| Clock `F8`, Start `FA`, Continue `FB`, Stop `FC`    | Sync Drum Looper and Sequencer to a DAW (built, section 5.1); the Free Play arp is not   | The arp does not exist yet                                 |
+| Song Position `F2`                                  | Locate the Sequencer                                                          | A position model in the Sequencer                          |
+
+### 5.1 Clock and transport
+
+The setting is **MIDI Clock** on the Settings page (AUX1 steps through the three), kept across
+power cycles. **Internal** is the default and changes nothing: no clock goes out, and clock that
+arrives is dropped.
+
+| Setting  | Receives                                           | Sends                                              |
+| -------- | -------------------------------------------------- | -------------------------------------------------- |
+| Internal | Nothing                                            | Nothing                                            |
+| Send     | Nothing                                            | `F8` while a page plays, `FA` and `FC` with it     |
+| External | `F8`, `FA`, `FB`, `FC` (below)                     | Nothing, so two units can never feed each other    |
+
+**External.** The sequencer runs on Board C, so Board C follows the clock itself: each `F8` moves
+AMY's sequencer on (24 per quarter note; AMY's own tick is 48 per quarter, so it takes two). The
+Drum Looper and Sequencer pages are driven by the beat pulses the sequencer already sends Board A,
+so they follow with no further change, and the tempo shown is the host's. Neither the clock nor the
+UART is on the path of a key press or a note.
+
+- `FA` (Start) makes the next clock step 0 and starts the Sequencer page from its first step, or
+  presses play on the Drum Looper. `FB` (Continue) resumes a stopped page where it was. `FC` (Stop)
+  stops the page. They do nothing on other pages.
+- The first two clocks are needed to lock; the tempo is shown after a quarter of a beat and
+  re-estimated over each beat. A change of one BPM must show twice to be shown.
+- If no clock arrives for 0.5 s, Board C goes back to its own clock at the last followed tempo (the
+  page keeps playing) and the Settings row reads "Ext lost". When the clock returns, it locks again.
+- While External, the pages' own tempo, run and stop commands to Board C are ignored (the host
+  decides), so holding the disc in the Drum Looper does not pause the beat.
+- Hostile input: bytes other than the four are ignored; more than 180 clocks a second on average
+  (a 24-clock burst is allowed) are dropped; tempo outside 20–400 BPM is not reported.
+
+**Send.** Board C turns each second tick of its own sequencer into `F8` (24 per quarter note). When a
+page starts, Board C sends `FA` on the tick on which the page fires its first step, then `F8`s; when
+the page stops, or the setting changes, it sends `FC` and stops the clock. `FA` and `FC` and the `F8`s
+go out on the connected transport (USB or Bluetooth), on no channel. Continue is not sent.
 
 ## 6. Other modes (later)
 
@@ -174,5 +212,5 @@ number, and Data Entry MSB/LSB (CC6/CC38) for the value, rather than more CCs.
 | Program Change   | Yes, with CC0 bank 0–2                               | Yes (Phase 2), with CC0 bank               |
 | Control Change   | 0, 1, 7, 10, 11, 64, 71–75, 77, 79, 102–104, 119, 120, 121, 123 | 105 (velocity mirror), 7 (disc feature), 123, Phase 2 |
 | Aftertouch       | No                                                   | No                                         |
-| System real-time | Forwarded to A, unused (Phase 3)                     | No                                         |
+| System real-time | Clock, Start, Continue, Stop with the External setting (5.1) | Clock, Start, Stop with the Send setting |
 | SysEx            | Device Inquiry only (Board C)                        | Identity Reply                             |
