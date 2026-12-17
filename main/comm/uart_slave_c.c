@@ -1423,6 +1423,10 @@ static void handle_command(const uint8_t *buf, int len)
         if (len >= 2) midi_in_host_rsp(&buf[1], (size_t)(len - 1));
         break;
 
+    case CMD_HOST_RSP_PART:
+        if (len >= 3) midi_in_host_part(&buf[1], (size_t)(len - 1));
+        break;
+
     case CMD_HOST_SYNC:
         if (len >= 2 && buf[1] == MD7_SYNC_CANCELLED) midi_in_sync_cancel();
         break;

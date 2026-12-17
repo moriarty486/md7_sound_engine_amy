@@ -46,12 +46,38 @@ void md7_tunnel_init(md7_tunnel_t *t, const md7_tunnel_io_t *io)
     memset(t->version_a, 0x7F, sizeof(t->version_a));
 }
 
+static bool screen_notice(uint8_t cmd)
+{
+    return cmd == MD7_NOTICE_SCREEN_STATE || cmd == MD7_NOTICE_SCREEN_TILE;
+}
+
+/* A notice body (seq 0, cmd 70-7F, payload) for the USB host. */
+static void notice(md7_tunnel_t *t, const uint8_t *body, size_t n)
+{
+    static uint8_t msg[sizeof(HEADER) + MD7_TUNNEL_LONG_MAX + 1];
+    if (n < 2 || n > MD7_TUNNEL_LONG_MAX || body[0] != 0 || body[1] < 0x70) return;
+    if (screen_notice(body[1]) && !t->screen_on) {
+        /* No one is watching (a host that left, or Board C restarted under
+         * a running stream): don't send it, and ask Board A to stop. */
+        t->stop_due = true;
+        return;
+    }
+    size_t len = wrap(body, n, msg);
+    t->io.to_host(t->io.ctx, 0 /* USB */, msg, len);
+}
+
 void md7_tunnel_forward(md7_tunnel_t *t, uint8_t source,
                         md7_sysex_session_t *session, const uint8_t *body,
                         size_t n, uint32_t now_ms)
 {
     if (n < 2) return;
     uint8_t seq = body[0], cmd = body[1];
+    if (cmd == MD7_CMD_SCREEN_SUBSCRIBE && source == 0 && n == 3) {
+        /* Board A answers; a refusal only means no stream comes. */
+        t->screen_on = body[2] != 0;
+        t->heard_ms = now_ms;
+        if (t->screen_on) t->stop_due = false;
+    }
     if (n > MD7_TUNNEL_MAX_BODY) {          /* no request of A's is this long */
         nak(t, source, NULL, seq, cmd, MD7_ERR_BAD_FORMAT);
         return;
@@ -97,9 +123,7 @@ void md7_tunnel_from_a(md7_tunnel_t *t, const uint8_t *data, size_t n)
         return;
     }
     if (seq == 0) {                                     /* a notice */
-        if (cmd < 0x70) return;
-        size_t len = wrap(body, n - 1, msg);
-        t->io.to_host(t->io.ctx, 0 /* USB */, msg, len);
+        notice(t, body, n - 1);
         return;
     }
     if (cmd < 0x40 || cmd >= 0x70 || n < 4) return;     /* replies have a status */
@@ -126,9 +150,65 @@ void md7_tunnel_from_a(md7_tunnel_t *t, const uint8_t *data, size_t n)
     /* No one waiting: the reply came after NAK busy. */
 }
 
+void md7_tunnel_part_from_a(md7_tunnel_t *t, const uint8_t *data, size_t n)
+{
+    if (!data || n < 2 || n > 1 + MD7_TUNNEL_MAX_BODY) return;
+    for (size_t i = 0; i < n; i++) {
+        if (data[i] & 0x80) return;         /* would end or break the SysEx */
+    }
+    uint8_t flags = data[0], counter = (uint8_t)((flags >> 2) & 0x1F);
+    if (t->part_known && counter != t->part_next) t->long_open = false;  /* lost one */
+    t->part_known = true;
+    t->part_next = (uint8_t)((counter + 1) & 0x1F);
+    if (flags & MD7_TUNNEL_PART_FIRST) {
+        t->long_open = true;
+        t->long_len = 0;
+    } else if (!t->long_open) {
+        return;                             /* the rest of a notice already lost */
+    }
+    size_t k = n - 1;
+    if (k > MD7_TUNNEL_LONG_MAX - t->long_len) {
+        t->long_open = false;
+        return;
+    }
+    memcpy(t->long_body + t->long_len, data + 1, k);
+    t->long_len += k;
+    if (flags & MD7_TUNNEL_PART_LAST) {
+        t->long_open = false;
+        notice(t, t->long_body, t->long_len);
+    }
+}
+
+void md7_tunnel_heard(md7_tunnel_t *t, uint32_t now_ms)
+{
+    t->heard_ms = now_ms;
+}
+
 uint32_t md7_tunnel_poll(md7_tunnel_t *t, uint32_t now_ms)
 {
     uint32_t wait = UINT32_MAX;
+    if (t->screen_on && (int32_t)(now_ms - t->heard_ms) >= MD7_TUNNEL_QUIET_MS) {
+        t->screen_on = false;
+        t->stop_due = true;
+        t->next_stop_ms = now_ms;
+    }
+    if (t->stop_due && (int32_t)(now_ms - t->next_stop_ms) >= 0) {
+        /* seq 0: Board C itself, wanting no reply (md7_protocol.h). */
+        const uint8_t stop[4] = { 0, 0, MD7_CMD_SCREEN_SUBSCRIBE, 0 };
+        if (t->io.to_a(t->io.ctx, stop, sizeof(stop))) {
+            t->stop_due = false;
+            t->next_stop_ms = now_ms + MD7_TUNNEL_STOP_MS;
+        }
+    }
+    if (t->screen_on) {
+        uint32_t left = (uint32_t)(t->heard_ms + MD7_TUNNEL_QUIET_MS - now_ms);
+        if (left < wait) wait = left;
+    }
+    if (t->stop_due) {
+        int32_t left = (int32_t)(t->next_stop_ms - now_ms);
+        uint32_t l = left > 0 ? (uint32_t)left : 0;
+        if (l < wait) wait = l;
+    }
     for (int i = 0; i < MD7_TUNNEL_PENDING; i++) {
         md7_tunnel_pending_t *p = &t->pending[i];
         if (!p->used) continue;
