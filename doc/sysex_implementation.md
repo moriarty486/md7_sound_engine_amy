@@ -2,7 +2,7 @@
 
 Status: draft for discussion, 2026-12-14. `HELLO`, `PING`, the card commands (§6) and the tunnel
 to Board A are implemented in PRs #11–#13 and passed on a unit. Parameter pages 0 and 1 are built and
-passed on a unit; the screen is not built. It builds on
+passed on a unit (pages 2 and 3 are built, not yet tried on one); the screen is not built. It builds on
 `midi_implementation.md` (MIDI in, the CC map and read-back) and Board C's Device Inquiry reply
 (PR #4).
 
@@ -99,6 +99,7 @@ Capability bits, so a host enables only what this firmware has:
 | 2   | Parameters                          |
 | 3   | Screen state                        |
 | 4   | Screen tiles                        |
+| 5   | Parameter pages 2 and 3 (MIDI, volumes) |
 
 A host that has sent nothing for 3 s is gone: the device ends its screen subscription and any
 sync session (§6.3). Hosts send `PING` every second while either is open.
@@ -127,8 +128,8 @@ Pages and ids (`md7_protocol.h`; new ids go at the end):
 | ---- | ------------------------------------------------------------------------------------------------------------ |
 | 0    | Free Play sound, below                                                                                       |
 | 1    | Settings: `0` USB audio (0/1), `1` dual out (0/1), `2` LED brightness (0–100), `3` mic gain (0–100)          |
-| 2    | MIDI / USB page: Bluetooth, USB, channel, M0/M1 control and feature (not built)                              |
-| 3    | Volumes: speaker, headphone and USB per mode (not built)                                                     |
+| 2    | MIDI / USB page, below                                                                                       |
+| 3    | Volumes of the mode showing: `0` speaker, `1` headphone, `2` USB (0–100)                                     |
 | 4–   | Later: effects, sequencer and looper tracks, once the firmware has them                                      |
 
 Page 0 ids, the AUX3 roles first in the device's order:
@@ -154,8 +155,28 @@ Page 0 ids, the AUX3 roles first in the device's order:
 - Board A remembers only `PARAM_SET` for the repeat rule, and for 5 s: reads change nothing, so
   a resent one is simply answered again.
 
-Settings that reboot Board C (USB audio; later USB MIDI and Bluetooth) are applied after the
-reply is sent, so the host hears the result before the connection drops.
+Page 2 ids (the MIDI / USB page's rows, in order):
+
+| Id  | Parameter                                                          | Range |
+| --- | ------------------------------------------------------------------ | ----- |
+| `0` | Bluetooth MIDI                                                     | 0–1   |
+| `1` | USB MIDI                                                           | 0–1   |
+| `2` | MIDI channel                                                       | 1–16  |
+| `3` | M0 feel: 101 detents, 9 detents, free, spring, 24 clicks           | 0–4   |
+| `4` | M0 feature (sent to a PC): off, scroll, side scroll, pointer, CC 7 | 0–4   |
+| `5`, `6` | The same for M1                                               | 0–4   |
+
+- Bluetooth and USB can't both be on: turning one on while the other is on is refused as the
+  page refuses it, and the reply carries the unchanged value. Turn the other off first.
+- The disc laws reach the discs while the MIDI page is open, as on the device; elsewhere the mode
+  showing owns them.
+- Page 3 changes the volume of the mode showing, as M1 does in the mode menu. It is left
+  unchanged in a mode with no volume (Settings) and while the mode menu is open. Capability bit 5
+  says pages 2 and 3 exist; older Board A firmware answers `not-found`.
+
+Settings that reboot Board C (USB audio and USB MIDI) are applied 150 ms after the reply is
+sent, so the host hears the result before the connection drops. The reply carries the new value,
+so there is no `PARAM_CHANGED` for it; the host reconnects and reads the page again.
 
 ## 6. SD card
 
