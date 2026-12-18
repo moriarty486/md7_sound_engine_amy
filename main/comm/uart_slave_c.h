@@ -21,9 +21,17 @@ esp_err_t uart_slave_c_init(void);
  *  Called from amy_bridge_beat_poll() in the main loop. */
 esp_err_t uart_slave_c_send_beat(uint8_t step, uint8_t total_steps);
 
+/** MIDI clock state to Board A (CMD_MIDI_CLOCK_STATE): MD7_CLOCK_STATE_*,
+ *  and the tempo in BPM (0 = unknown). */
+esp_err_t uart_slave_c_send_clock_state(uint8_t state, uint16_t bpm);
+
 /** Send headphone-detect status to Board A (CMD_HP_STATUS).
  *  plugged: 1 = headphones plugged, 0 = speaker. */
 esp_err_t uart_slave_c_send_hp_status(uint8_t plugged);
+
+/** Send the SD card-detect state to Board A (CMD_SD_STATUS).
+ *  mounted: 1 = a card is seated and mounted, 0 = no card. */
+esp_err_t uart_slave_c_send_sd_status(uint8_t mounted);
 
 /** Forward one MIDI message (1-3 bytes) received from a host to Board A
  *  (CMD_MIDI_IN). source: MIDI_IN_SRC_USB or MIDI_IN_SRC_BLE. */

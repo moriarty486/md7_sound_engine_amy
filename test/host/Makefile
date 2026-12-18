@@ -11,9 +11,10 @@ MAIN := ../../main
 BUILD := build
 
 TESTS := $(BUILD)/test_midi_in_parse $(BUILD)/test_md7_sysex $(BUILD)/test_md7_card \
-         $(BUILD)/test_md7_tunnel
+         $(BUILD)/test_md7_tunnel $(BUILD)/test_part_mix
 SYSEX := $(MAIN)/md7_sysex.c $(MAIN)/md7_card.c
 SYSEX_H := $(MAIN)/md7_sysex.h $(MAIN)/md7_card.h $(MAIN)/md7_wire.h
+TESTS += $(BUILD)/test_midi_clock
 
 all: test
 
@@ -24,6 +25,9 @@ $(BUILD)/test_midi_in_parse: test_midi_in_parse.c $(MAIN)/midi_in_parse.c \
 		$(MAIN)/midi_in_parse.h | $(BUILD)
 	$(CC) $(CFLAGS) -I$(MAIN) -o $@ test_midi_in_parse.c $(MAIN)/midi_in_parse.c
 
+$(BUILD)/test_part_mix: test_part_mix.c $(MAIN)/part_mix.c $(MAIN)/part_mix.h | $(BUILD)
+	$(CC) $(CFLAGS) -I$(MAIN) -o $@ test_part_mix.c $(MAIN)/part_mix.c -lm
+
 $(BUILD)/test_md7_sysex: test_md7_sysex.c $(SYSEX) $(SYSEX_H) | $(BUILD)
 	$(CC) $(CFLAGS) -I$(MAIN) -o $@ test_md7_sysex.c $(SYSEX)
 
@@ -33,6 +37,9 @@ $(BUILD)/test_md7_card: test_md7_card.c $(SYSEX) $(SYSEX_H) | $(BUILD)
 $(BUILD)/test_md7_tunnel: test_md7_tunnel.c $(MAIN)/md7_tunnel.c $(MAIN)/md7_tunnel.h \
 		$(SYSEX) $(SYSEX_H) | $(BUILD)
 	$(CC) $(CFLAGS) -I$(MAIN) -o $@ test_md7_tunnel.c $(MAIN)/md7_tunnel.c $(SYSEX)
+
+$(BUILD)/test_midi_clock: test_midi_clock.c $(MAIN)/midi_clock.c $(MAIN)/midi_clock.h | $(BUILD)
+	$(CC) $(CFLAGS) -I$(MAIN) -o $@ test_midi_clock.c $(MAIN)/midi_clock.c
 
 $(BUILD):
 	mkdir -p $@

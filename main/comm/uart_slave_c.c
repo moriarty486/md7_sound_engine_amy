@@ -23,6 +23,7 @@
 #include "esp_timer.h"
 #include "midi_in.h"
 #include "midi_out.h"
+#include "midi_clock_esp.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdlib.h>
@@ -269,6 +270,12 @@ esp_err_t uart_slave_c_send_midi_in(uint8_t source, const uint8_t *msg,
     return uart_slave_send_framed_response(CMD_MIDI_IN, data, (uint8_t)(1 + len));
 }
 
+esp_err_t uart_slave_c_send_clock_state(uint8_t state, uint16_t bpm)
+{
+    uint8_t data[3] = { state, (uint8_t)(bpm & 0xFF), (uint8_t)(bpm >> 8) };
+    return uart_slave_send_framed_response(CMD_MIDI_CLOCK_STATE, data, sizeof(data));
+}
+
 /* ── Host SysEx tunnel and card sync, to Board A ──────────── */
 esp_err_t uart_slave_c_send_host_req(const uint8_t *data, uint8_t len)
 {
@@ -285,6 +292,13 @@ esp_err_t uart_slave_c_send_hp_status(uint8_t plugged)
 {
     uint8_t data[1] = { plugged ? 1 : 0 };
     return uart_slave_send_framed_response(CMD_HP_STATUS, data, 1);
+}
+
+/* ── SD card-detect status to Board A ──────────────────────── */
+esp_err_t uart_slave_c_send_sd_status(uint8_t mounted)
+{
+    uint8_t data[1] = { mounted ? 1 : 0 };
+    return uart_slave_send_framed_response(CMD_SD_STATUS, data, 1);
 }
 
 esp_err_t uart_slave_c_send_usb_headset_report(const uint8_t *report,
@@ -686,6 +700,9 @@ static void handle_command(const uint8_t *buf, int len)
             else if (buf[1] == PARAM_FILTER_KBD)    amy_bridge_set_filter_kbd(buf[2]);
             else if (buf[1] == PARAM_FILTER_TYPE)   amy_bridge_set_filter_type(buf[2]);
             else if (buf[1] == PARAM_FILTER_MOD)    amy_bridge_set_filter_mod(buf[2]);
+            /* A MIDI host's CC7 / CC11 / CC10 (Free Play) */
+            else if (buf[1] >= PARAM_PART_VOLUME && buf[1] <= PARAM_PART_PAN)
+                amy_bridge_set_part(buf[1], buf[2]);
         }
         break;
 
@@ -1431,6 +1448,13 @@ static void handle_command(const uint8_t *buf, int len)
         if (len >= 2 && buf[1] == MD7_SYNC_CANCELLED) midi_in_sync_cancel();
         break;
 
+    case CMD_MIDI_BEND:
+        /* The unit's bend control, for the hosts: lsb, msb (7 bits each). */
+        if (len >= 3) {
+            midi_out_pitch_bend(buf[1] & 0x7F, buf[2] & 0x7F);
+        }
+        break;
+
     case CMD_MIDI_PC:
         if (len >= 2) {
             midi_out_program_change(buf[1] & 0x7F);
@@ -1461,7 +1485,8 @@ static void handle_command(const uint8_t *buf, int len)
 
     /* ── Sequencer / Drum Commands ───────────── */
     case CMD_SET_BPM:
-        if (len >= 3) {
+        /* Following a host: its clock sets the tempo, not Board A's number. */
+        if (len >= 3 && !midi_clock_locked()) {
             uint16_t bpm = (uint16_t)buf[1] | ((uint16_t)buf[2] << 8);
             amy_bridge_set_bpm(bpm);
         }
@@ -1469,8 +1494,24 @@ static void handle_command(const uint8_t *buf, int len)
 
     case CMD_SEQUENCER_RUN:
         if (len >= 2) {
-            amy_bridge_sequencer_run(buf[1] != 0);
+            if (midi_clock_following()) {
+                /* The host's clock decides when the sequencer runs (it keeps
+                 * running on its own clock if the host's stops); a page that
+                 * pauses the clock, or leaves, only loses the drums it asked
+                 * to have restored. */
+                if (buf[1]) amy_bridge_drums_restore();
+            } else {
+                amy_bridge_sequencer_run(buf[1] != 0);
+            }
         }
+        break;
+
+    case CMD_MIDI_CLOCK_MODE:
+        if (len >= 2) midi_clock_set_mode(buf[1]);
+        break;
+
+    case CMD_MIDI_TRANSPORT:
+        if (len >= 3) midi_clock_transport(buf[1], buf[2]);
         break;
 
     case CMD_SEQUENCER_CLEAR:

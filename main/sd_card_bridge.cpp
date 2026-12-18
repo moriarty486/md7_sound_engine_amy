@@ -29,6 +29,7 @@ extern "C" {
 #include <math.h>
 #include <sys/stat.h>
 #include "midi_in.h"
+#include "amy_bridge.h"      /* amy_bridge_stop_samples() on card removal */
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -241,6 +242,36 @@ esp_err_t sd_card_init(void)
 }
 
 bool sd_card_is_mounted(void) { return s_sd_mounted; }
+
+/* Called when the card-detect switch says the card was pulled out (also
+ * safe directly): stop anything that streams from the card, close every
+ * open FILE, then unmount so a new card can be mounted cleanly. */
+esp_err_t sd_card_unmount(void)
+{
+    if (!s_sd_mounted) return ESP_OK;
+
+    /* The audio task may be mid-read from a stream: stop playback first and
+     * let it act before pulling the files out from under it. */
+    amy_bridge_stop_samples();
+    vTaskDelay(pdMS_TO_TICKS(50));
+
+    for (uint8_t bank = 0; bank < SD_WAV_BANKS; bank++) {
+        pcm_unload_preset(sd_card_get_wav_preset(bank));
+        s_loaded_name[bank][0] = '\0';
+        s_reopen[bank][0] = '\0';
+    }
+    /* Close any AMY stream handle the presets did not own. */
+    for (uint32_t h = 1; h < AMY_SD_MAX_OPEN_FILES; h++) amy_sd_close(h);
+    s_loaded_bank = 0;
+
+    /* Down before the unmount so other tasks' list/load calls bail out
+     * instead of walking a filesystem that is going away. */
+    s_sd_mounted = false;
+    esp_err_t err = esp_vfs_fat_sdcard_unmount("/sdcard", s_card);
+    s_card = NULL;
+    ESP_LOGI(SD_TAG, "SD unmounted (%s)", esp_err_to_name(err));
+    return err;
+}
 
 sdmmc_card_t *sd_card_handle(void) { return s_sd_mounted ? s_card : NULL; }
 

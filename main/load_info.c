@@ -79,6 +79,13 @@ void load_info_init(void)
     s_ready = false;
 }
 
+void load_info_clear(void)
+{
+    load_info_init();
+    s_ready = true;          /* empty is a valid answer: the card is gone */
+    ESP_LOGI(TAG, "card removed — slot table cleared");
+}
+
 bool load_info_ready(void)
 {
     return s_ready;

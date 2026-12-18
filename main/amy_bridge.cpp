@@ -7,6 +7,7 @@
 
 #include "amy_bridge.h"
 #include "midi_out.h"
+#include "midi_clock_esp.h"
 #include "raw_pwr_test.h"   /* TEMPORARY raw output-power test */
 #include "mic_recorder.h"
 #include "es8388_driver.h"
@@ -15,6 +16,7 @@
 #include "usb_audio_host.h"
 #include "pin_config_c.h"
 #include "md7_protocol.h"   /* PARAM_* ids for the AUX3 settings */
+#include "part_mix.h"
 
 extern "C" {
 #include "amy/amy.h"
@@ -1797,6 +1799,16 @@ static void seq_track_queue_tone(uint8_t track)
  * the same calibration. */
 static float s_master_frac = 1.0f;
 
+/* What a MIDI host set with CC7, CC11 and CC10 (see part_mix.h): a gain on
+ * bus 0, where the melodic synth plays, and a pan on that synth.  Board A
+ * sends them only while Free Play is up, and neutral ones on leaving.  This is
+ * separate from s_master_frac, which is the PARAM_VOLUME service hook, and
+ * from the unit's own volume control, which is the codec's. */
+static float   s_part_gain = 1.0f;
+static uint8_t s_part_pan  = 64;
+static bool    s_part_pan_touched;   /* a pan went out: keep it on new voices */
+static void part_pan_send(void);
+
 /* AMY_BUS_FULL_SCALE is the calibration for ONE bus — the level the other
  * pages run their single bus 0 at.  The sequencer drives four buses at once
  * (one per track), so handing each of them that same number made four tracks
@@ -1821,7 +1833,8 @@ static float seq_trk_frac(uint8_t track)
 static void bus_apply_volume(uint8_t bus, float track_frac)
 {
     amy_event e = amy_default_event();
-    e.volume[bus] = AMY_BUS_FULL_SCALE * s_master_frac * track_frac;
+    e.volume[bus] = AMY_BUS_FULL_SCALE * s_master_frac * track_frac *
+                    (bus == 0 ? s_part_gain : 1.0f);
     amy_add_event(&e);
 }
 
@@ -2353,6 +2366,7 @@ void amy_bridge_note_on(uint8_t note, uint8_t velocity)
      * the event queue is FIFO, so this lands right after the note-on's
      * patch deltas for the (possibly fresh) voice. */
     flt_queue_event();
+    part_pan_send();
 }
 
 void amy_bridge_note_off(uint8_t note)
@@ -2539,6 +2553,38 @@ void amy_bridge_set_volume(uint8_t volume)
     /* The deck's bus is never a track bus, so it always runs at calibration,
      * scaled by the same master. */
     bus_apply_volume(AMY_DJ_DECK_BUS, 1.0f);
+}
+
+/* The host's pan, on every voice of the melodic synth.  Re-sent after each
+ * note-on, as the filter is, so a voice a patch change just rebuilt has it.
+ * Not sent at all until a pan other than centre has been asked for, so the
+ * patches keep their own panning. */
+static void part_pan_send(void)
+{
+    if (!s_part_pan_touched) return;
+    amy_event e = amy_default_event();
+    e.synth = s_active_synth;
+    e.pan_coefs[COEF_CONST] = part_mix_pan(s_part_pan);
+    amy_add_event(&e);
+}
+
+void amy_bridge_set_part(uint8_t param, uint8_t value)
+{
+    static uint8_t volume = 127, expression = 127;
+    switch (param) {
+    case PARAM_PART_VOLUME:     volume = value & 0x7F;     break;
+    case PARAM_PART_EXPRESSION: expression = value & 0x7F; break;
+    case PARAM_PART_PAN:
+        s_part_pan = value & 0x7F;
+        if (s_part_pan != 64) s_part_pan_touched = true;
+        part_pan_send();
+        if (s_part_pan == 64) s_part_pan_touched = false;   /* centred again */
+        return;
+    default:
+        return;
+    }
+    s_part_gain = part_mix_gain(volume, expression);
+    bus_apply_volume(0, s_seq_trk_owned[0] ? seq_trk_frac(0) : 1.0f);
 }
 
 void amy_bridge_set_sustain(bool on)
@@ -3099,8 +3145,15 @@ void amy_bridge_set_step_ticks(uint8_t ticks)
     if (ticks >= 1 && ticks <= 96) s_step_ticks = ticks;
 }
 
+void amy_bridge_beat_rewind(void)
+{
+    s_beat_last_tick = UINT32_MAX;
+}
+
 void amy_bridge_beat_hook(uint32_t tick_count)
 {
+    midi_clock_on_tick(tick_count);   /* clock out: a load and a compare */
+
     /* PPQ = 48; the step length is configurable (12 = 16th note for the
      * sequencer page, 48 = one beat for the drum looper).  Only fire on
      * step boundaries. */

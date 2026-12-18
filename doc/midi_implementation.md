@@ -14,7 +14,10 @@ Board C stay in step, and nothing new needs storing.
 | Message                                | Board C                                                           |
 | -------------------------------------- | ----------------------------------------------------------------- |
 | Channel messages (all channels)        | Forwarded to A: `CMD_MIDI_IN` + source (0 USB, 1 BLE) + 1–3 bytes |
-| System common, real-time               | Forwarded to A                                                    |
+| System common                          | Forwarded to A                                                    |
+| Clock `F8`                             | Followed here when the clock setting is External; else dropped (section 5.1) |
+| Start, Continue, Stop (`FA` `FB` `FC`) | Forwarded to A when the setting is External; else dropped         |
+| Other real-time (`FF`)                 | Forwarded to A                                                    |
 | Active Sensing (`FE`)                  | Dropped                                                           |
 | Device Inquiry (`F0 7E <id> 06 01 F7`) | Answered by C: Identity Reply with Board C's firmware version     |
 | Other SysEx                            | Dropped                                                           |
@@ -44,6 +47,28 @@ are the raw 0–127 Board A already uses, so a CC lands exactly where the disc w
 | CC64 Sustain                       | ≥ 64 on, < 64 off                                       | `sound_comm_set_sustain()`                    |
 
 MIDI notes are absolute: the device's octave shift (M0) does not move them.
+
+### 3.1.1 Volume, expression and pan
+
+| Message         | Does                                                                              |
+| --------------- | --------------------------------------------------------------------------------- |
+| CC7 Volume      | Level of the Free Play sound. Squared law (`(v/127)²`), as General MIDI asks      |
+| CC11 Expression | The same law, multiplied with CC7, so the two together are `(v7·v11/127²)²`       |
+| CC10 Pan        | 0 hard left, 64 centre, 127 hard right                                            |
+
+Board A sends them to Board C as `PARAM_PART_VOLUME`, `PARAM_PART_EXPRESSION` and
+`PARAM_PART_PAN`. The engine scales synth bus 0 by the gain and pans the melodic synth
+(`main/part_mix.c`, host-tested). This is a **part** level: it comes before the unit's own volume
+control, which is the codec's and is not touched, so the two never fight, and the unit does
+not send CC7 for its own volume. The only CC7 the unit sends is the disc "MIDI CC7" feature, which
+reports the disc angle; nothing receives it as a level, so a host that echoes it back
+cannot start a loop either way.
+
+Until a host sends one, the values are neutral (127, 127, 64): the level and pan are what they were
+before. They apply only while Free Play is up. Leaving Free Play hands the neutral mix back and
+coming back applies the host's last values again. CC121 resets expression to 127 (volume and pan are
+left, as RP-015 says). Pan is sent to the synth only once a value other than 64 has been asked for, so
+the patches keep their own panning until then.
 
 ### 3.2 Patch select: Bank Select + Program Change
 
@@ -92,7 +117,7 @@ it should share the disc's 50 Hz send limit so a fast controller cannot flood th
 | CC                        | Does                                                                     |
 | ------------------------- | ------------------------------------------------------------------------ |
 | 120 All Sound Off         | `CMD_ALL_NOTES_OFF`                                                      |
-| 121 Reset All Controllers | Bend to centre, sustain off, MOD to 0 (the spring roles' rest positions) |
+| 121 Reset All Controllers | Bend to centre, sustain off, MOD to 0 (the spring roles' rest positions), expression to 127 |
 | 123 All Notes Off         | `CMD_ALL_NOTES_OFF`                                                      |
 
 ## 4. Phase 2: reading the state back
@@ -109,6 +134,13 @@ no SysEx:
 
 Program Change out is `CMD_MIDI_PC` (`0x90`) from Board A to Board C.
 
+**Pitch bend out.** The BEND role of the M1 disc (AUX3 menu) is the unit's only bend control, and it
+now also sends a Pitch Bend (`CMD_MIDI_BEND`, `0x94`, 14-bit, centre 8192), at most every 20 ms. The
+spring return to centre goes out too, and so does the centre sent when the role is left while bent.
+A bend that came in from a host is never sent back. There is **no sustain output**: the unit has no
+sustain or hold control, so CC64 is receive-only. Nothing in the firmware needs inventing for it; if a
+control for it is ever added, it can use `CMD_MIDI_CC` (CC64, 0 or 127).
+
 Board C also sends a CC after every note on and off as a velocity mirror. It used CC1, which
 is MOD, so it now uses CC105.
 
@@ -117,8 +149,43 @@ is MOD, so it now uses CC105.
 | Message                                             | Use                                                                           | Waits for                                                  |
 | --------------------------------------------------- | ----------------------------------------------------------------------------- | ---------------------------------------------------------- |
 | CC91 Reverb, CC93 Chorus, CC94 Effects 4 (as delay) | `PARAM_FX_MIX` / `PARAM_FX_RATE` / `PARAM_FX_TIME` (the GM2 effect-depth CCs) | Board C implementing `PARAM_FX_*` (they are dropped today) |
-| Clock `F8`, Start `FA`, Continue `FB`, Stop `FC`    | Sync Drum Looper, Sequencer and the Free Play arp to a DAW                    | A tempo follower on Board A                                |
-| Song Position `F2`                                  | Locate the Sequencer                                                          | Same                                                       |
+| Clock `F8`, Start `FA`, Continue `FB`, Stop `FC`    | Sync Drum Looper and Sequencer to a DAW (built, section 5.1); the Free Play arp is not   | The arp does not exist yet                                 |
+| Song Position `F2`                                  | Locate the Sequencer                                                          | A position model in the Sequencer                          |
+
+### 5.1 Clock and transport
+
+The setting is **MIDI Clock** on the Settings page (AUX1 steps through the three), kept across
+power cycles. **Internal** is the default and changes nothing: no clock goes out, and clock that
+arrives is dropped.
+
+| Setting  | Receives                                           | Sends                                              |
+| -------- | -------------------------------------------------- | -------------------------------------------------- |
+| Internal | Nothing                                            | Nothing                                            |
+| Send     | Nothing                                            | `F8` while a page plays, `FA` and `FC` with it     |
+| External | `F8`, `FA`, `FB`, `FC` (below)                     | Nothing, so two units can never feed each other    |
+
+**External.** The sequencer runs on Board C, so Board C follows the clock itself: each `F8` moves
+AMY's sequencer on (24 per quarter note; AMY's own tick is 48 per quarter, so it takes two). The
+Drum Looper and Sequencer pages are driven by the beat pulses the sequencer already sends Board A,
+so they follow with no further change, and the tempo shown is the host's. Neither the clock nor the
+UART is on the path of a key press or a note.
+
+- `FA` (Start) makes the next clock step 0 and starts the Sequencer page from its first step, or
+  presses play on the Drum Looper. `FB` (Continue) resumes a stopped page where it was. `FC` (Stop)
+  stops the page. They do nothing on other pages.
+- The first two clocks are needed to lock; the tempo is shown after a quarter of a beat and
+  re-estimated over each beat. A change of one BPM must show twice to be shown.
+- If no clock arrives for 0.5 s, Board C goes back to its own clock at the last followed tempo (the
+  page keeps playing) and the Settings row reads "Ext lost". When the clock returns, it locks again.
+- While External, the pages' own tempo, run and stop commands to Board C are ignored (the host
+  decides), so holding the disc in the Drum Looper does not pause the beat.
+- Hostile input: bytes other than the four are ignored; more than 180 clocks a second on average
+  (a 24-clock burst is allowed) are dropped; tempo outside 20–400 BPM is not reported.
+
+**Send.** Board C turns each second tick of its own sequencer into `F8` (24 per quarter note). When a
+page starts, Board C sends `FA` on the tick on which the page fires its first step, then `F8`s; when
+the page stops, or the setting changes, it sends `FC` and stops the clock. `FA` and `FC` and the `F8`s
+go out on the connected transport (USB or Bluetooth), on no channel. Continue is not sent.
 
 ## 6. Other modes (later)
 
@@ -141,9 +208,9 @@ number, and Data Entry MSB/LSB (CC6/CC38) for the value, rather than more CCs.
 | ---------------- | ---------------------------------------------------- | ------------------------------------------ |
 | Channel          | MIDI page channel                                    | MIDI page channel                          |
 | Note on / off    | Yes (Free Play), velocity used                       | Yes, every note the engine plays           |
-| Pitch bend       | Yes, 14-bit                                          | No                                         |
+| Pitch bend       | Yes, 14-bit                                          | Yes, the BEND disc role, 14-bit            |
 | Program Change   | Yes, with CC0 bank 0–2                               | Yes (Phase 2), with CC0 bank               |
-| Control Change   | 0, 1, 64, 71–75, 77, 79, 102–104, 119, 120, 121, 123 | 105 (velocity mirror), 7, 123, Phase 2     |
+| Control Change   | 0, 1, 7, 10, 11, 64, 71–75, 77, 79, 102–104, 119, 120, 121, 123 | 105 (velocity mirror), 7 (disc feature), 123, Phase 2 |
 | Aftertouch       | No                                                   | No                                         |
-| System real-time | Forwarded to A, unused (Phase 3)                     | No                                         |
+| System real-time | Clock, Start, Continue, Stop with the External setting (5.1) | Clock, Start, Stop with the Send setting |
 | SysEx            | Device Inquiry only (Board C)                        | Identity Reply                             |

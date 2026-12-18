@@ -8,6 +8,7 @@
 #include "amy_bridge.h"
 #include "pin_config_c.h"
 #include "sd_card_bridge.h"
+#include "sd_card_detect.h"
 #include "outpwr_test.h"     /* TEMPORARY speaker output-power test */
 #include "raw_pwr_test.h"    /* TEMPORARY RAW output-power test */
 #include "load_info.h"
@@ -16,6 +17,7 @@
 #include "bt_antenna_test.h"
 #include "usb_audio_host.h"
 #include "midi_out.h"
+#include "midi_clock_esp.h"
 #include "midi_in.h"
 
 #include <stdio.h>
@@ -194,6 +196,7 @@ extern "C" void app_main(void)
     midi_in_init();
     /* BLE-MIDI / BLE-HID services + (when enabled) the USB device stack. */
     midi_out_init();
+    midi_clock_init();
 
     /* ── Headphone plug detection → Board A ──
      *  Stack 4096: uart_slave_send_framed_response() builds a frame buffer
@@ -225,6 +228,11 @@ extern "C" void app_main(void)
      * per-bank stream buffers land in the 4 MB margin.  Logs and skips
      * on failure — boot must never be blocked by a bad manifest. */
     load_info_restore();
+    /* Watch the socket's card-detect contact (GPIO8) from now on: a card
+     * inserted or pulled out at runtime is mounted/unmounted and Board A's
+     * SD browsers are told (CMD_SD_STATUS).  Started after the boot mount
+     * and restore, which it mirrors on every later insert. */
+    sd_card_detect_start();
     mic_recorder_init();   /* USB mic take recorder (ring + SD writer task) */
 
     printf("MD-7 ready\n");
