@@ -68,6 +68,7 @@ extern "C" {
 #define MD7_CAP_CARD_READ    0x01
 #define MD7_CAP_CARD_WRITE   0x02
 #define MD7_CAP_PARAMS       0x04   /* Board A says whether it has them */
+#define MD7_CAP_PAGES_2_3    0x20   /* the MIDI and volume pages: Board A says, too */
 
 /* ── Encodings (spec §3) ─────────────────────────────────────────────── */
 

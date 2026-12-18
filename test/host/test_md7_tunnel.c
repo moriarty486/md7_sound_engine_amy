@@ -278,6 +278,9 @@ static void test_version(void)
     CHECK(tunnel.caps_a == MD7_CAP_PARAMS && host_count == 0);
     md7_tunnel_from_a(&tunnel, caps, sizeof(caps) - 1);   /* short: ignored */
     CHECK(tunnel.caps_a == MD7_CAP_PARAMS);
+    const uint8_t caps_pages[] = { 0, 0x00, 0x01, 0x24, 0x00 };
+    md7_tunnel_from_a(&tunnel, caps_pages, sizeof(caps_pages));
+    CHECK(tunnel.caps_a == (MD7_CAP_PARAMS | MD7_CAP_PAGES_2_3));
 
     const uint8_t version[] = { 0, 0x01, 0x41, 0x00, 1, 1, 0 };
     md7_tunnel_from_a(&tunnel, version, sizeof(version));
