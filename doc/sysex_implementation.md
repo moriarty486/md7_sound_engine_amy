@@ -235,7 +235,7 @@ areas are sent, compressed and rate-limited. Nothing is sent unless a USB host h
 
 | Cmd  | Name               | Request / payload                                                                                                   |
 | ---- | ------------------ | ------------------------------------------------------------------------------------------------------------------- |
-| `18` | `SCREEN_SUBSCRIBE` | `u7` flags: bit 0 state, bit 1 tiles, `00` stops. Reply: status only. Asking with tiles on sends one whole frame, also when already subscribed |
+| `18` | `SCREEN_SUBSCRIBE` | `u7` flags: bit 0 state, bit 1 tiles, bit 2 objects (trial: tiles of format 3, wins over bit 1; firmware without it answers `bad-format`), `00` stops. Reply: status only. Asking with tiles on sends one whole frame, also when already subscribed |
 | `71` | `SCREEN_STATE`     | notice: `u7` mode, `u7` page, `u7` highlighted row (`7F` none), `blob` UTF-8 text on screen, one line per `0A`     |
 | `72` | `SCREEN_TILE`      | notice: `u14` frame, `u14` x, `u14` y, `u14` width, `u14` height, `u7` format, `blob` pixels, `crc`                 |
 
@@ -274,6 +274,39 @@ areas are sent, compressed and rate-limited. Nothing is sent unless a USB host h
   colour unlike the rest keeps its colour, and moves the other pixels to the nearest. Some
   anti-aliased edge pixels are then a shade off (in the captures below 0.1–4.4 % of pixels, at
   worst 80 of 255 in one channel); the device's own screen is untouched.
+
+#### Format 3: objects (trial)
+
+With bit 2 of `SCREEN_SUBSCRIBE`, Board A sends what LVGL draws rather than its pixels, and the
+host draws it. It travels as `SCREEN_TILE` with the whole screen as its area, so `frame`, the CRC
+and Board C work as for pixels. Objects sit in numbered slots, parents first, which is also
+paint order. Only slots whose record changed are sent. After a subscribe the whole list goes.
+Numbers are little-endian, colours RGB565.
+
+| Bytes | Message |
+| ----- | ------- |
+| 1     | flags: `01` start again (forget every slot), `02` this completes a change, draw it |
+| 1     | slots on the screen after this change (0-254) |
+| ...   | per changed slot: slot (1), record length (2), record |
+
+| Bytes | Record |
+| ----- | ------ |
+| 1     | kind (bits 0-2: 0 object, 1 label, 2 line, 3 arc, 4 bar, 5 hidden), bit 3 clips children to the rounded corners, bits 4-5 text align (0-1 left, 2 centre, 3 right) |
+| 1     | style bits, saying which of the next fields follow |
+| 1     | parent slot, always a lower one; 255 none |
+| 8     | `s16` x, y from the parent's corner, `u16` width, height |
+| 3     | if bit 0: background colour, opacity |
+| 3     | if bit 4: gradient's second colour, direction (1 across, 2 down) |
+| 4     | if bit 1: border width, colour, opacity |
+| 2     | if bit 2: corner radius |
+| 1     | if bit 3: opacity of the object and its children |
+| ...   | label: font size, colour, UTF-8 text. Line: width, colour, opacity, rounded, then `s16` x, y per point. Arc: `s16` start, end, track start, track end, rotation, then width, colour, opacity of the value and of the track. Bar: `s16` value, min, max, colour, 1 if it fills from zero |
+
+A hidden record is the kind byte alone. Objects behind an opaque full-screen overlay are left out.
+A host drops changes until it has seen flag `01`, and a skipped `frame` means subscribing again.
+One change begun before a subscribe can still arrive after it. Pictures (`lv_image`) and things
+drawn in draw callbacks (the mic page's level meter) are not sent. `md7_display`
+`main/mirror/screen_draw.h` is the source of truth.
 
 ### 7.1 Not getting in the way
 
