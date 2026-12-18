@@ -235,7 +235,7 @@ areas are sent, compressed and rate-limited. Nothing is sent unless a USB host h
 
 | Cmd  | Name               | Request / payload                                                                                                   |
 | ---- | ------------------ | ------------------------------------------------------------------------------------------------------------------- |
-| `18` | `SCREEN_SUBSCRIBE` | `u7` flags: bit 0 state, bit 1 tiles, bit 2 objects (trial: tiles of format 3, wins over bit 1; firmware without it answers `bad-format`), `00` stops. Reply: status only. Asking with tiles on sends one whole frame, also when already subscribed |
+| `18` | `SCREEN_SUBSCRIBE` | `u7` flags: bit 0 state, bit 1 tiles, bit 2 objects (tiles of format 3, wins over bit 1; firmware without it answers `bad-format`), `00` stops. Reply: status only. Asking with tiles on sends one whole frame, also when already subscribed |
 | `71` | `SCREEN_STATE`     | notice: `u7` mode, `u7` page, `u7` highlighted row (`7F` none), `blob` UTF-8 text on screen, one line per `0A`     |
 | `72` | `SCREEN_TILE`      | notice: `u14` frame, `u14` x, `u14` y, `u14` width, `u14` height, `u7` format, `blob` pixels, `crc`                 |
 
@@ -275,7 +275,7 @@ areas are sent, compressed and rate-limited. Nothing is sent unless a USB host h
   anti-aliased edge pixels are then a shade off (in the captures below 0.1–4.4 % of pixels, at
   worst 80 of 255 in one channel); the device's own screen is untouched.
 
-#### Format 3: objects (trial)
+#### Format 3: objects
 
 With bit 2 of `SCREEN_SUBSCRIBE`, Board A sends what LVGL draws rather than its pixels, and the
 host draws it. It travels as `SCREEN_TILE` with the whole screen as its area, so `frame`, the CRC
