@@ -2,7 +2,7 @@
 
 Status: draft for discussion, 2026-12-14. `HELLO`, `PING`, the card commands (§6) and the tunnel
 to Board A are implemented in PRs #11–#13 and passed on a unit. Parameter pages 0 and 1 are built and
-passed on a unit; the screen is not built. It builds on
+passed on a unit. The screen mirror (§7) is built and host-tested, not yet tried on a unit. It builds on
 `midi_implementation.md` (MIDI in, the CC map and read-back) and Board C's Device Inquiry reply
 (PR #4).
 
@@ -26,9 +26,11 @@ MIDI connection the MD-7 already has. No second cable, no serial console.
   Board C sets the parameters capability only if Board A did.
 - Board C answers `NAK busy` itself if Board A doesn't reply within 200 ms.
 - Board C answers `01`–`02` (session) and `20`–`3F` (card) itself, and forwards `03`–`1F` to
-  Board A. A tunnelled body is at most 127 bytes (one UART frame) for now, enough for parameters;
-  screen state and tiles (§7) will need longer frames or splitting.
-- Notices from Board A go to the USB host only.
+  Board A. A tunnelled request or reply is at most 127 bytes (one UART frame).
+- Notices from Board A go to the USB host only. A notice longer than one frame (screen state and
+  tiles, §7) crosses as `CMD_HOST_RSP_PART` pieces: a flags byte (first, last, and a counter that
+  goes up by one per piece across all messages) and up to 64 body bytes. Board C joins them into
+  one message of up to 504 body bytes; a lost piece drops that notice, never half of one.
 - A sync (§6.3) crosses the UART as one more command, `CMD_HOST_SYNC`: Board C sends "active" at
   `SYNC_BEGIN` (Board A shows "Syncing…") and "ended" once the session is over and
   `load_info.json` re-read (Board A reloads its slots and kit); Board A sends "cancelled" when a
@@ -101,7 +103,9 @@ Capability bits, so a host enables only what this firmware has:
 | 4   | Screen tiles                        |
 
 A host that has sent nothing for 3 s is gone: the device ends its screen subscription and any
-sync session (§6.3). Hosts send `PING` every second while either is open.
+sync session (§6.3). Hosts send `PING` every second while either is open. Board C tracks this for
+the screen too, since only it hears `PING`: it tells Board A to stop with a `SCREEN_SUBSCRIBE` of
+its own (seq `00`, flags `00`, no reply).
 
 ## 5. Parameters
 
@@ -227,24 +231,140 @@ editor showing the card sees it at once.
 
 The screen is 428 × 142 pixels in 16-bit colour. A frame is about 119 KB, and every pixel has to
 cross the A → C UART (460 800 baud, about 46 KB/s, shared with everything else), so only redrawn
-areas are sent, compressed and rate-limited.
+areas are sent, compressed and rate-limited. Nothing is sent unless a USB host has subscribed.
 
 | Cmd  | Name               | Request / payload                                                                                                   |
 | ---- | ------------------ | ------------------------------------------------------------------------------------------------------------------- |
-| `18` | `SCREEN_SUBSCRIBE` | `u7` flags: bit 0 state, bit 1 tiles, `00` stops. Turning tiles on sends one full frame                             |
-| `71` | `SCREEN_STATE`     | notice: `u7` mode, `u7` page, `u7` highlighted row, `blob` UTF-8 text on screen, one line per `0A`                  |
+| `18` | `SCREEN_SUBSCRIBE` | `u7` flags: bit 0 state, bit 1 tiles, bit 2 objects (tiles of format 3, wins over bit 1; firmware without it answers `bad-format`), `00` stops. Reply: status only. Asking with tiles on sends one whole frame, also when already subscribed |
+| `19` | `MODE_SET`         | `u7` mode, numbered as below. Reply: `u7` mode. The MD-7 switches after it replies, as releasing Fn does; `not-found` for a mode its Fn menu doesn't list, `busy` while that menu, a card sync, calibration or diagnostics is running, `unknown-command` on older firmware |
+| `71` | `SCREEN_STATE`     | notice: `u7` mode, `u7` page, `u7` highlighted row (`7F` none), `blob` UTF-8 text on screen, one line per `0A`     |
 | `72` | `SCREEN_TILE`      | notice: `u14` frame, `u14` x, `u14` y, `u14` width, `u14` height, `u7` format, `blob` pixels, `crc`                 |
 
-- **State** is sent when the mode, page, highlight or text changes. It is small, and it is the
-  text an editor gives screen readers, which can't read pixels.
-- **Tiles** come from Board A's LVGL flush callback, which already receives each redrawn area. The
-  flush only copies the area; a low-priority task encodes and sends it. An area redrawn again
-  before it is sent is merged, so a busy screen drops frames instead of queuing them.
-- Formats: `0` is raw RGB565, little-endian, row by row. `1` is a palette: a count _n_ (1–16), _n_
-  RGB565 colours, then one byte per run: high nibble the run length − 1, low nibble the colour
-  index, covering the tile row by row.
-- The stream is capped (15 KB/s to start) and pauses during a sync. The host asks for a full frame
-  again (`SCREEN_SUBSCRIBE`) if a tile fails its CRC or a frame number is skipped.
+- Only a USB host can subscribe (notices go there): a BLE host gets `not-supported`. Bad flags or
+  length get `bad-format`.
+- **State** is the mode and page as Board A numbers them (mode: 0 Free Play, 1 Chord, 2 Looper,
+  3 Beat & Sampler, 4 Sequencer, 5 Turntable, 6 MIDI, 7 Settings; page: 0 boot, 1 main, 2 effects,
+  3 motor assign, 4 settings, 5 sound browser, 6 looper, 7 sequencer, 8 turntable, 9 turntable files,
+  10 MIDI, 11 Beat & Sampler, 12 SD browser, 13 trim, 14 mic, 15 diagnostics, 16 firmware, 17 mode
+  menu), the highlighted row where the page has one (Settings and the mode menu for now), and the
+  text of every visible label in drawing order, one line each, at most 424 bytes. LVGL's icon
+  glyphs and control characters are left out. It is sent when any of it changes, at most every
+  250 ms, and it is the text an editor gives screen readers, which can't read pixels.
+- **Tiles** come from Board A's LVGL flush callback, which copies each redrawn area into a shadow
+  frame in PSRAM and marks the 16 × 16 cells it touches. A priority-1 task takes dirty cells (up
+  to 8 side by side, split if they don't fit one message), encodes them and sends them. A cell
+  redrawn again before it is sent stays one dirty bit, so a busy screen merges its redraws instead
+  of queuing them. Subscribing to tiles has LVGL redraw the whole screen once, which fills the
+  shadow and sends the whole frame.
+- `frame` goes up by one per tile (modulo 16384). A host that sees a number skipped, or a tile
+  failing its CRC, asks again (`SCREEN_SUBSCRIBE` with tiles on) and gets a whole frame.
+- Formats: `0` is raw RGB565, little-endian, row by row. `1` was this draft's first palette format
+  and is not sent. `2` is what the firmware sends: a count _n_ (1–16), _n_ RGB565 colours
+  (little-endian), then codes covering the tile row by row (a code may cross rows):
+
+  | Code        | Meaning                                                                     |
+  | ----------- | --------------------------------------------------------------------------- |
+  | `00`–`BF`   | high nibble _r_, low nibble _i_: _r_ + 1 (1–12) pixels of colour _i_        |
+  | `C0`–`CF` L | 13 + L (13–268) pixels of colour (low nibble)                               |
+  | `D0`–`DF`   | the next _k_ + 1 (1–16) pixels repeat the row above (_k_ the low nibble)    |
+  | `E0`–`EF` L | the next 17 + (_k_ × 256 + L) (17–4112) pixels repeat the row above         |
+  | `F0`–`FF` … | _k_ + 2 (2–17) pixels follow, two a byte, first in the high nibble          |
+
+  "The row above" is the tile's own, so the first row can't use it. A tile with more than 16
+  colours (anti-aliased text in several colours) keeps 16 of them, chosen so a small patch in a
+  colour unlike the rest keeps its colour, and moves the other pixels to the nearest. Some
+  anti-aliased edge pixels are then a shade off (in the captures below 0.1–4.4 % of pixels, at
+  worst 80 of 255 in one channel); the device's own screen is untouched.
+
+#### Format 3: objects
+
+With bit 2 of `SCREEN_SUBSCRIBE`, Board A sends what LVGL draws rather than its pixels, and the
+host draws it. It travels as `SCREEN_TILE` with the whole screen as its area, so `frame`, the CRC
+and Board C work as for pixels. Objects sit in numbered slots, parents first, which is also
+paint order. Only slots whose record changed are sent. After a subscribe the whole list goes.
+Numbers are little-endian, colours RGB565.
+
+| Bytes | Message |
+| ----- | ------- |
+| 1     | flags: `01` start again (forget every slot), `02` this completes a change, draw it |
+| 1     | slots on the screen after this change (0-254) |
+| ...   | per changed slot: slot (1), record length (2), record |
+
+| Bytes | Record |
+| ----- | ------ |
+| 1     | kind (bits 0-2: 0 object, 1 label, 2 line, 3 arc, 4 bar, 5 hidden), bit 3 clips children to the rounded corners, bits 4-5 text align (0-1 left, 2 centre, 3 right) |
+| 1     | style bits, saying which of the next fields follow |
+| 1     | parent slot, always a lower one; 255 none |
+| 8     | `s16` x, y from the parent's corner, `u16` width, height |
+| 3     | if bit 0: background colour, opacity |
+| 3     | if bit 4: gradient's second colour, direction (1 across, 2 down) |
+| 4     | if bit 1: border width, colour, opacity |
+| 2     | if bit 2: corner radius |
+| 1     | if bit 3: opacity of the object and its children |
+| ...   | label: font size, colour, UTF-8 text. Line: width, colour, opacity, rounded, then `s16` x, y per point. Arc: `s16` start, end, track start, track end, rotation, then width, colour, opacity of the value and of the track. Bar: `s16` value, min, max, colour, 1 if it fills from zero |
+
+A hidden record is the kind byte alone. Objects behind an opaque full-screen overlay are left out.
+A host drops changes until it has seen flag `01`, and a skipped `frame` means subscribing again.
+One change begun before a subscribe can still arrive after it. Pictures (`lv_image`) and things
+drawn in draw callbacks (the mic page's level meter) are not sent. `md7_display`
+`main/mirror/screen_draw.h` is the source of truth.
+
+### 7.1 Not getting in the way
+
+The A → C UART carries every key, note, parameter and card-sync message, so the mirror is the first
+thing to give way:
+
+- **Rate cap**: 15 000 UART bytes a second, frame overhead included (a third of the link), with at
+  most 1 KB saved up.
+- **Yields**: Board A sends a piece only when its UART is idle (nothing buffered or on the wire) and
+  nothing else went to Board C in the last 5 ms. So a key's note waits behind at most one piece:
+  69 bytes, 1.5 ms.
+- **Pauses** during a card sync and while Board C is away. The shadow keeps up meanwhile and the
+  dirty cells wait, so nothing is lost.
+- **Never blocks LVGL**: the flush only copies (and only while tiles are on); encoding runs in the
+  priority-1 task.
+- **Board C** puts a screen piece in its MIDI input queue only while three slots are free, so
+  pieces never push out a reply or the host's notes. It sends screen notices only while a USB host
+  is subscribed and has spoken in the last 3 s; otherwise it drops them and asks Board A to stop
+  (so a restarted Board C silences a stream nobody asked it for). If a screen notice takes over
+  50 ms to leave over USB, it sends no screen notices for a second.
+
+### 7.2 What it costs
+
+Measured on the host (`make -C test/host bench` in `md7_display`) with the firmware's own
+encoder, on the 21 screen captures in that repository's `docs/` (all 428 × 142):
+
+| What                                         | UART bytes                    | At the 15 KB/s cap | At the whole link |
+| -------------------------------------------- | ----------------------------- | ------------------ | ----------------- |
+| Whole redraw (subscribe, page change)        | 7.0–12.8 KB, mean 9.6 KB      | 0.47–0.85 s        | 0.15–0.28 s       |
+| A list or layout change (7 pairs)            | 2.2–7.4 KB                    | 0.15–0.49 s        | 0.05–0.16 s       |
+| One knob and its value                       | 1.6 KB                        | 0.11 s             | 0.035 s           |
+| The patch name in Free Play's header         | 1.2 KB                        | 0.08 s             | 0.026 s           |
+
+A raw frame would be 121.6 KB. Encoding a whole frame takes 0.5 ms on a laptop core; Board A's
+log prints the device's own figures every 10 s while streaming.
+
+Simulating the UART with the stream running flat out (redrawing without end) and notes arriving at
+random: with no mirror a note never waits; with it, a note waits 0.24 ms on average, 1.45 ms at the
+99th percentile and 1.5 ms at most (one piece). Three-note chords wait at most 1.75 ms (the piece
+plus the notes ahead of them). The quiet window changes little here, since the idle-line rule
+already bounds the wait; it keeps the mirror out of bursts of other traffic.
+
+On the MD-7 itself (`test/hw/screen_probe.swift`, USB MIDI, both boards on this firmware):
+
+- Subscribing on the MIDI page: first tile after 67–77 ms, the whole screen after 0.62–0.67 s.
+- Switching mode every 3 s for 30 s: about 950 tiles, 4.5 KB/s of SysEx on average, no skipped
+  frame numbers or CRC failures, and the decoded picture matched the screen.
+- Round trips through Board A (`PARAM_GET`, host → C → A → C → host) with the same mode switches:
+  without the mirror mean 12.0–12.7 ms, 95th percentile 15.2–16.0 ms; with it 12.7–13.2 ms and
+  15.4–15.7 ms. The worst case, about 200 ms, comes from the mode switches either way.
+- Board A: the flush copy took at most 1.8 ms per 32-line strip; encoding a tile at most 4 ms on a
+  still screen (longer in wall time while LVGL builds a page, since the task runs at priority 1).
+- A host that goes quiet: the last notice came 2.98 s after it stopped talking, and Board A stopped
+  sending.
+
+**The UART is the limit** for whole redraws: a page change takes about half a second to appear in
+the editor at the cap. Small changes appear within about 0.1 s. See §11.
 
 ## 8. Error codes
 
@@ -289,7 +409,10 @@ bytes. They were generated by a script and checked by decoding them again.
 | `WRITE_BEGIN "KICK.WAV"`, 12 bytes (`RIFF 24 00 00 00 WAVE`), seq 6      | `F0 7D 4D 37 01 06 24 4B 49 43 4B 2E 57 41 56 00 0C 00 00 00 00 50 61 60 7E 27 1F 58 6C 2D 76 4A 44 0B 25 39 4C 12 2C 6C 1C 45 69 34 4B 51 5D 03 12 7F 5D 0C 60 08 48 5F 2C 15 F7`        |
 | `WRITE_CHUNK` offset 0, the same 12 bytes, seq 7                         | `F0 7D 4D 37 01 07 25 00 00 00 00 00 0C 00 00 52 49 46 46 24 00 00 00 00 57 41 56 45 71 36 57 42 08 F7`                                                                                      |
 | Its reply                                                                | `F0 7D 4D 37 01 07 65 00 00 00 00 00 00 F7`                                                                                                                                                   |
-| `SCREEN_TILE` frame 1 at 0,0, 32 × 1, palette: 16 black then 16 white    | `F0 7D 4D 37 01 00 72 01 00 00 00 00 00 20 00 01 00 01 07 00 78 02 00 00 7F 7F 70 71 7C 3E 23 23 0B F7`                                                                                      |
+| `SCREEN_TILE` frame 1 at 0,0, 32 × 1, format 1 (draft): 16 black then 16 white | `F0 7D 4D 37 01 00 72 01 00 00 00 00 00 20 00 01 00 01 07 00 78 02 00 00 7F 7F 70 71 7C 3E 23 23 0B F7`                                                                                |
+| `SCREEN_TILE` frame 300 at 8,16, 4 × 2, format 2: black and white, codes `21 F1 01 00 D1` (3 white; 3 packed: black, white, black; 2 from the row above), so the rows are white white white black / white black white black | `F0 7D 4D 37 01 00 72 2C 02 08 00 10 00 04 00 02 00 02 0A 00 58 02 00 00 7F 7F 21 71 04 01 00 51 34 4D 02 1F 0A F7` |
+| `SCREEN_SUBSCRIBE` state and tiles, seq 6                                | `F0 7D 4D 37 01 06 18 03 F7`                                                                                                                                                                  |
+| Its reply                                                                | `F0 7D 4D 37 01 06 58 00 F7`                                                                                                                                                                  |
 
 ## 10. Building it, smallest first
 
@@ -300,7 +423,7 @@ bytes. They were generated by a script and checked by decoding them again.
 2. **Card commands** on Board C (§6).
 3. **The tunnel** (`CMD_HOST_REQ`/`RSP`) and the sync reload on Board A.
 4. **Parameters**, page 0 and 1 first.
-5. **Screen state, then tiles.**
+5. **Screen state, then tiles.** Built (F6); host-tested, not yet tried on a unit.
 
 Separately, and needing no SysEx: Board C's folder listing over the UART stops at 32 entries
 (`SD_LIST_MAX_ENTRIES`), so the device's own WAV browser can't reach files past the 32nd. Paging
@@ -310,7 +433,13 @@ that reply would fix it.
 
 - A device-ID byte, for several MD-7s behind one MIDI merge? Over USB each unit has its own port,
   so this draft leaves it out.
-- Raise the A ↔ C UART above 460 800 baud for the screen mirror?
+- Raise the A ↔ C UART above 460 800 baud for the screen mirror? Proposed, not applied: the UART
+  is what limits whole redraws (§7.2). At 921 600 baud, with the same one-third cap, a page change
+  would appear in about 0.25 s and a note would wait at most 0.75 ms behind a piece; at 2 000 000
+  baud, about 0.12 s and 0.35 ms. It changes both boards at once (`UART_C_BAUD_DEFAULT` on Board A,
+  the slave UART on Board C), so a board left on the old speed hears nothing, and the link runs on
+  the pins of the old I²C bus, so it needs trying on a unit, with a look at the error counters,
+  before it is chosen.
 - Should BLE get card commands at all? It is much slower; this draft allows them but an editor
   would use USB.
 - Recovery with several `WRITE_CHUNK`s in flight: the repeat rule covers only the last one, so a

@@ -20,7 +20,7 @@ static int checks, failures;
     } while (0)
 
 /* What the tunnel sent last, each way. */
-static uint8_t a_data[256], host_msg[256];
+static uint8_t a_data[256], host_msg[MD7_SYSEX_MAX_MSG];
 static size_t a_len, host_len;
 static int a_count, host_count, host_source;
 static bool a_down;
@@ -288,8 +288,201 @@ static void test_version(void)
     CHECK(a_count == 2);
 }
 
+/* ── Screen mirror (spec §7) ───────────────────────────────────────── */
+
+static const uint8_t SUBSCRIBE_ALL[] = { 0xF0, 0x7D, 0x4D, 0x37, 0x01, 0x06, 0x18,
+                                         0x03, 0xF7 };
+static const uint8_t SUBSCRIBE_OFF[] = { 0xF0, 0x7D, 0x4D, 0x37, 0x01, 0x07, 0x18,
+                                         0x00, 0xF7 };
+
+static void subscribe(const uint8_t *msg, size_t n)
+{
+    request(msg, n);
+    /* Board A's OK reply */
+    const uint8_t ok[] = { 0, msg[5], 0x58, 0x00 };
+    md7_tunnel_from_a(&tunnel, ok, sizeof(ok));
+}
+
+/* Sends body (seq 0, cmd, payload) as CMD_HOST_RSP_PART pieces of `size`
+ * bytes, starting at counter *ctr.  skip = the piece to lose, or -1. */
+static void send_parts(const uint8_t *body, size_t n, size_t size, uint8_t *ctr,
+                       int skip)
+{
+    int index = 0;
+    for (size_t off = 0; off < n; off += size, index++) {
+        size_t k = n - off < size ? n - off : size;
+        uint8_t piece[1 + 128];
+        piece[0] = (uint8_t)((*ctr & 0x1F) << 2);
+        if (off == 0) piece[0] |= MD7_TUNNEL_PART_FIRST;
+        if (off + k == n) piece[0] |= MD7_TUNNEL_PART_LAST;
+        memcpy(piece + 1, body + off, k);
+        *ctr = (uint8_t)((*ctr + 1) & 0x1F);
+        if (index != skip) md7_tunnel_part_from_a(&tunnel, piece, 1 + k);
+    }
+}
+
+static void test_screen_pieces(void)
+{
+    reset();
+    subscribe(SUBSCRIBE_ALL, sizeof(SUBSCRIBE_ALL));
+    SENT_A(0, 0x06, 0x18, 0x03);
+    CHECK(tunnel.screen_on);
+    CHECK(host_count == 1);                     /* the OK reply */
+
+    /* A long notice in pieces arrives as one message. */
+    uint8_t body[MD7_TUNNEL_LONG_MAX];
+    body[0] = 0;
+    body[1] = 0x72;
+    for (size_t i = 2; i < sizeof(body); i++) body[i] = (uint8_t)(i & 0x7F);
+    uint8_t ctr = 5;
+    send_parts(body, sizeof(body), 64, &ctr, -1);
+    CHECK(host_count == 2 && host_source == 0);
+    CHECK(host_len == 5 + sizeof(body) + 1 && host_len <= MD7_SYSEX_MAX_MSG);
+    CHECK(memcmp(host_msg + 5, body, sizeof(body)) == 0);
+    CHECK(host_msg[0] == 0xF0 && host_msg[host_len - 1] == 0xF7);
+
+    /* One piece lost: that notice is dropped, the next one comes through. */
+    send_parts(body, 200, 64, &ctr, 1);
+    CHECK(host_count == 2);
+    send_parts(body, 200, 64, &ctr, -1);
+    CHECK(host_count == 3 && host_len == 5 + 200 + 1);
+
+    /* The first piece lost: the rest are ignored, not taken as a message. */
+    send_parts(body, 200, 64, &ctr, 0);
+    CHECK(host_count == 3);
+    /* The last piece lost, then a new message starts: only that one comes. */
+    send_parts(body, 130, 64, &ctr, 2);
+    send_parts(body, 70, 64, &ctr, -1);
+    CHECK(host_count == 4 && host_len == 5 + 70 + 1);
+
+    /* A single-piece notice. */
+    send_parts(body, 10, 64, &ctr, -1);
+    CHECK(host_count == 5 && host_len == 5 + 10 + 1);
+}
+
+static void test_screen_hostile_pieces(void)
+{
+    reset();
+    subscribe(SUBSCRIBE_ALL, sizeof(SUBSCRIBE_ALL));
+    int before = host_count;
+    uint8_t ctr = 0;
+    uint8_t body[MD7_TUNNEL_LONG_MAX + 64] = { 0, 0x72 };
+
+    /* Longer than a long body: dropped, never written past the buffer. */
+    send_parts(body, sizeof(body), 120, &ctr, -1);
+    CHECK(host_count == before);
+
+    /* Not a notice: a reply, or seq not 0. */
+    const uint8_t reply_body[] = { 0, 0x58, 0x00 };
+    const uint8_t seq_body[] = { 3, 0x72, 0x00 };
+    send_parts(reply_body, sizeof(reply_body), 64, &ctr, -1);
+    send_parts(seq_body, sizeof(seq_body), 64, &ctr, -1);
+    CHECK(host_count == before);
+
+    /* Bit 7 anywhere, empty pieces, oversize pieces. */
+    const uint8_t bit7[] = { MD7_TUNNEL_PART_FIRST | MD7_TUNNEL_PART_LAST, 0, 0x72, 0x80 };
+    const uint8_t empty[] = { MD7_TUNNEL_PART_FIRST | MD7_TUNNEL_PART_LAST };
+    uint8_t big[2 + MD7_TUNNEL_MAX_BODY] = { MD7_TUNNEL_PART_FIRST | MD7_TUNNEL_PART_LAST, 0, 0x72 };
+    md7_tunnel_part_from_a(&tunnel, bit7, sizeof(bit7));
+    md7_tunnel_part_from_a(&tunnel, empty, sizeof(empty));
+    md7_tunnel_part_from_a(&tunnel, big, sizeof(big));
+    md7_tunnel_part_from_a(&tunnel, NULL, 4);
+    CHECK(host_count == before);
+
+    /* Random pieces never crash and never send a message that isn't framed. */
+    unsigned seed = 1;
+    for (int i = 0; i < 20000; i++) {
+        uint8_t p[130];
+        seed = seed * 1103515245u + 12345u;
+        size_t n = (seed >> 16) % sizeof(p);
+        for (size_t k = 0; k < n; k++) {
+            seed = seed * 1103515245u + 12345u;
+            p[k] = (uint8_t)((seed >> 16) & ((seed >> 30) ? 0x7F : 0xFF));
+        }
+        int was = host_count;
+        md7_tunnel_part_from_a(&tunnel, p, n);
+        if (host_count != was) {
+            CHECK(host_msg[0] == 0xF0 && host_msg[host_len - 1] == 0xF7);
+            for (size_t k = 1; k + 1 < host_len; k++) CHECK(!(host_msg[k] & 0x80));
+            CHECK(host_msg[5] == 0 && host_msg[6] >= 0x70);
+        }
+    }
+}
+
+static void test_screen_gate(void)
+{
+    /* Not subscribed (Board C restarted under a stream): screen notices are
+     * not sent, and Board A is asked to stop, at most once a second. */
+    reset();
+    const uint8_t state[] = { 0, 0x00, 0x71, 0, 1, 0x7F, 0, 0 };
+    const uint8_t changed[] = { 0, 0x00, 0x70, 0x00, 0x0D, 0x7F, 0x3F };
+    md7_tunnel_from_a(&tunnel, state, sizeof(state));
+    md7_tunnel_from_a(&tunnel, changed, sizeof(changed));   /* not a screen one */
+    CHECK(host_count == 1 && host_msg[6] == 0x70);
+    md7_tunnel_poll(&tunnel, now);
+    CHECK(a_count == 1);
+    SENT_A(0, 0, 0x18, 0);
+    md7_tunnel_from_a(&tunnel, state, sizeof(state));
+    md7_tunnel_poll(&tunnel, now + 500);
+    CHECK(a_count == 1);
+    md7_tunnel_poll(&tunnel, now + MD7_TUNNEL_STOP_MS);
+    CHECK(a_count == 2);
+    md7_tunnel_poll(&tunnel, now + 5000);          /* nothing new: no more */
+    CHECK(a_count == 2);
+
+    /* Subscribed: they go. Unsubscribed: they stop. */
+    reset();
+    subscribe(SUBSCRIBE_ALL, sizeof(SUBSCRIBE_ALL));
+    md7_tunnel_from_a(&tunnel, state, sizeof(state));
+    CHECK(host_count == 2 && host_msg[6] == 0x71);
+    subscribe(SUBSCRIBE_OFF, sizeof(SUBSCRIBE_OFF));
+    CHECK(!tunnel.screen_on);
+    int sent = host_count;
+    md7_tunnel_from_a(&tunnel, state, sizeof(state));
+    CHECK(host_count == sent);
+
+    /* A BLE host can't turn it on: notices go to USB only. */
+    reset();
+    source = 1;
+    request(SUBSCRIBE_ALL, sizeof(SUBSCRIBE_ALL));
+    CHECK(!tunnel.screen_on);
+}
+
+static void test_screen_quiet_host(void)
+{
+    reset();
+    subscribe(SUBSCRIBE_ALL, sizeof(SUBSCRIBE_ALL));
+    int sent_a = a_count;
+    /* PINGs keep it going. */
+    for (int i = 0; i < 5; i++) {
+        now += 1000;
+        md7_tunnel_heard(&tunnel, now);
+        CHECK(md7_tunnel_poll(&tunnel, now) <= MD7_TUNNEL_QUIET_MS);
+    }
+    CHECK(tunnel.screen_on && a_count == sent_a);
+    /* 3 s of silence: off, and Board A told (seq 0, no reply wanted). */
+    md7_tunnel_poll(&tunnel, now + MD7_TUNNEL_QUIET_MS - 1);
+    CHECK(tunnel.screen_on);
+    md7_tunnel_poll(&tunnel, now + MD7_TUNNEL_QUIET_MS);
+    CHECK(!tunnel.screen_on && a_count == sent_a + 1);
+    SENT_A(0, 0, 0x18, 0);
+    /* The stop failing to go is retried. */
+    reset();
+    subscribe(SUBSCRIBE_ALL, sizeof(SUBSCRIBE_ALL));
+    a_down = true;
+    md7_tunnel_poll(&tunnel, now + MD7_TUNNEL_QUIET_MS);
+    a_down = false;
+    sent_a = a_count;
+    md7_tunnel_poll(&tunnel, now + MD7_TUNNEL_QUIET_MS + 1);
+    CHECK(a_count == sent_a + 1);
+}
+
 int main(void)
 {
+    test_screen_pieces();
+    test_screen_hostile_pieces();
+    test_screen_gate();
+    test_screen_quiet_host();
     test_reply();
     test_ble();
     test_busy();
