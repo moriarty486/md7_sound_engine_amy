@@ -3,6 +3,7 @@
 
 #include "amy.h"
 #include "patches.h"
+#include "patch_edits.h"   // MD-7: the user's versions of built-in patches
 
 #include <assert.h>   // for buffer overruns in sprint_event.
 
@@ -1195,6 +1196,7 @@ void patches_load_patch(amy_event *e) {
 
     // At this point, we have the voices[] array and num_voices set up to be initialized.
     char *message = NULL;
+    char *edited = NULL;
     struct delta *deltas = NULL;
     // Figure out the #oscs per voice, setup message or deltas if available.
     if (AMY_IS_SET(e->oscs_per_voice)) {
@@ -1208,7 +1210,8 @@ void patches_load_patch(amy_event *e) {
             patch_number = instrument_get_patch_number(e->synth);
         if(patch_number < _PATCHES_FIRST_USER_PATCH) {
             // Built-in patch
-            message = (char*)patch_commands[patch_number];
+            edited = patch_edits_dup(patch_number);  // has the same oscs per voice
+            message = edited ? edited : (char*)patch_commands[patch_number];
             oscs_per_voice = patch_oscs[patch_number];
         } else {
             // User-defined patch
@@ -1316,6 +1319,7 @@ void patches_load_patch(amy_event *e) {
             // Or maybe there's no deltas and no message, in which case we just set oscs_per_voice, waiting for config.
         }
     }
+    free(edited);
 
     // Finally, store as an instrument if instrument number is specified.
     if (AMY_IS_SET(e->synth)) {

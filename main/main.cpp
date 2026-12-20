@@ -12,6 +12,7 @@
 #include "outpwr_test.h"     /* TEMPORARY speaker output-power test */
 #include "raw_pwr_test.h"    /* TEMPORARY RAW output-power test */
 #include "load_info.h"
+#include "patch_edits.h"
 #include "mic_recorder.h"
 #include "es8388_driver.h"
 #include "bt_antenna_test.h"
@@ -180,6 +181,7 @@ extern "C" void app_main(void)
      * active state that the change-only detect task never corrects.
      * hp_detect_task applies the real (ADC) state when it starts. */
     gpio_set_level(PIN_AMP_EN, 0);   /* amp silent until the detect task runs */
+    patch_edits_init();     /* AMY asks for edits as soon as it loads a patch */
     amy_bridge_init();      /* allocates PSRAM for I2S DMA / audio buffers */
     uart_slave_c_init();
     bt_antenna_test_init(); /* low-duty broadcast only; no scan/poll task */
@@ -228,6 +230,7 @@ extern "C" void app_main(void)
      * per-bank stream buffers land in the 4 MB margin.  Logs and skips
      * on failure — boot must never be blocked by a bad manifest. */
     load_info_restore();
+    patch_edits_restore();
     /* Watch the socket's card-detect contact (GPIO8) from now on: a card
      * inserted or pulled out at runtime is mounted/unmounted and Board A's
      * SD browsers are told (CMD_SD_STATUS).  Started after the boot mount

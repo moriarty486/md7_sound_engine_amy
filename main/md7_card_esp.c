@@ -18,6 +18,7 @@
 #include "load_info.h"
 #include "md7_protocol.h"
 #include "mic_recorder.h"
+#include "patch_edits.h"
 #include "sd_card_bridge.h"
 
 _Static_assert(sizeof(mbedtls_sha256_context) <= sizeof(md7_sha256_t),
@@ -85,6 +86,7 @@ static void sync_end(void *ctx)
     (void)ctx;
     load_info_restore();               /* before writes to it are allowed again */
     sd_card_sync_end();
+    patch_edits_restore();
     md7_card_board_a_reload();
 }
 

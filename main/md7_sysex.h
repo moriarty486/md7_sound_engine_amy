@@ -74,6 +74,7 @@ extern "C" {
 #define MD7_CAP_SCREEN_STATE 0x08   /* likewise */
 #define MD7_CAP_SCREEN_TILES 0x10   /* likewise */
 #define MD7_CAP_PAGES_2_3    0x20   /* the MIDI and volume pages: Board A says, too */
+#define MD7_CAP_PATCH_EDITS  0x40   /* patches.txt is read (doc/patches_file.md) */
 
 /* ── Encodings (spec §3) ─────────────────────────────────────────────── */
 

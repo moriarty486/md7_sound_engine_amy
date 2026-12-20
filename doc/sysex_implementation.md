@@ -103,6 +103,7 @@ Capability bits, so a host enables only what this firmware has:
 | 3   | Screen state                        |
 | 4   | Screen tiles                        |
 | 5   | Parameter pages 2 and 3 (MIDI, volumes) |
+| 6   | Edited patches: `patches.txt` on the card ([patches_file.md](patches_file.md)) |
 
 A host that has sent nothing for 3 s is gone: the device ends its screen subscription and any
 sync session (§6.3). Hosts send `PING` every second while either is open. Board C tracks this for
@@ -231,7 +232,7 @@ Card-changing commands (`WRITE_*`, `DELETE`, `RENAME`) work only between `SYNC_B
 
 - `SYNC_BEGIN`: Board C stops sample playback and closes open banks, so writing never fights
   streaming. Board A shows "Syncing…", and any key cancels (`SYNC_STATE 2`).
-- `SYNC_END`: Board C re-reads `load_info.json`, and Board A refreshes slot names and the kit, as
+- `SYNC_END`: Board C re-reads `load_info.json` and `patches.txt`, and Board A refreshes slot names and the kit, as
   at boot. One reload per sync, not per file.
 
 A host updates `load_info.json` last, by writing a new file and renaming it over the old one, so a

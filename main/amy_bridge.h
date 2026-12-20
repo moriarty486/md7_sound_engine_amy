@@ -74,6 +74,11 @@ void amy_bridge_capture_waveform(uint8_t *out, int points);
 void amy_bridge_note_on(uint8_t note, uint8_t velocity);
 void amy_bridge_note_off(uint8_t note);
 void amy_bridge_set_sound_fx(uint16_t fx_id);
+/** The factory patch last chosen for the keyboard (0-257). */
+uint16_t amy_bridge_get_sound_fx(void);
+/** Load that patch again because its text changed (patch_edits.h).  Does
+ *  nothing while a sample has the keyboard or its synth is released. */
+void amy_bridge_reload_sound_fx(void);
 
 /** Enable/disable SD sampler mode (CMD_SAMPLER_MODE).
  *  While enabled, note on/off play the file-backed WAV of SD bank

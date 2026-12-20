@@ -11,6 +11,8 @@ idf_component_register(
         "outpwr_test.c"        # TEMPORARY speaker output-power test
         "raw_pwr_test.c"       # TEMPORARY RAW output-power test (AMY bypassed)
         "load_info.c"
+        "patch_edits.c"        # the user's versions of factory patches
+        "patch_text.c"         # checks their text (host-tested: test/host)
         "mic_recorder.c"
         "bt_antenna_test.cpp"
         "usb_audio_host.c"

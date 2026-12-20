@@ -2402,6 +2402,17 @@ void amy_bridge_set_sound_fx(uint16_t fx_id)
     sound_fx_apply(fx_id);
 }
 
+uint16_t amy_bridge_get_sound_fx(void)
+{
+    return s_last_fx;
+}
+
+void amy_bridge_reload_sound_fx(void)
+{
+    if (s_patch_sampler_on || !instrument_number_exists(s_active_synth, NULL)) return;
+    sound_fx_apply(s_last_fx);
+}
+
 static void sound_fx_apply(uint16_t fx_id)
 {
     if (fx_id >= NUM_PATCHES) fx_id = 0;
