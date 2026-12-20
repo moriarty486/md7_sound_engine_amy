@@ -73,6 +73,7 @@ extern "C" {
 #define MD7_CAP_PARAMS       0x04   /* Board A says whether it has them */
 #define MD7_CAP_SCREEN_STATE 0x08   /* likewise */
 #define MD7_CAP_SCREEN_TILES 0x10   /* likewise */
+#define MD7_CAP_PAGES_2_3    0x20   /* the MIDI and volume pages: Board A says, too */
 
 /* ── Encodings (spec §3) ─────────────────────────────────────────────── */
 
