@@ -42,6 +42,9 @@ extern "C" {
 #define MD7_CMD_SYNC_END     0x2B
 #define MD7_CMD_CARD_FIRST   MD7_CMD_CARD_INFO
 #define MD7_CMD_CARD_LAST    MD7_CMD_SYNC_END
+#define MD7_CMD_SCREEN_SUBSCRIBE 0x18   /* answered by Board A (§7) */
+#define MD7_NOTICE_SCREEN_STATE 0x71
+#define MD7_NOTICE_SCREEN_TILE  0x72
 #define MD7_NOTICE_CARD_CHANGED 0x73
 #define MD7_NOTICE_SYNC_STATE   0x74
 #define MD7_REPLY(cmd)       ((uint8_t)((cmd) + 0x40))
@@ -68,6 +71,8 @@ extern "C" {
 #define MD7_CAP_CARD_READ    0x01
 #define MD7_CAP_CARD_WRITE   0x02
 #define MD7_CAP_PARAMS       0x04   /* Board A says whether it has them */
+#define MD7_CAP_SCREEN_STATE 0x08   /* likewise */
+#define MD7_CAP_SCREEN_TILES 0x10   /* likewise */
 #define MD7_CAP_PAGES_2_3    0x20   /* the MIDI and volume pages: Board A says, too */
 
 /* ── Encodings (spec §3) ─────────────────────────────────────────────── */

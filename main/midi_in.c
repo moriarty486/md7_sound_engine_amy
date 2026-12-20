@@ -41,9 +41,26 @@ static const char *TAG = "MIDI_IN";
 #define ITEM_HOST_RSP     0x80   /* bytes: CMD_HOST_RSP from Board A */
 #define ITEM_SYNC_CANCEL  0x81
 #define ITEM_CARD_CHANGED 0x82   /* bytes: the path */
+#define ITEM_HOST_PART    0x83   /* bytes: CMD_HOST_RSP_PART from Board A */
+
+/* Screen pieces take a queue slot only while this many are free, so a burst
+ * of them never pushes out a reply or a host's notes. */
+#define PART_FREE_SLOTS   3
+/* A screen notice that takes this long to leave means the host is slow to
+ * read: send no screen notices for SCREEN_BACKOFF_MS. */
+#define SCREEN_SLOW_MS    50
+#define SCREEN_BACKOFF_MS 1000
 
 _Static_assert(MD7_TUNNEL_MAX_BODY == MD7_HOST_BODY_MAX, "tunnel body size");
 _Static_assert(MD7_HOST_BODY_MAX < BLE_PKT_MAX, "CMD_HOST_RSP fits an item");
+_Static_assert(MD7_TUNNEL_LONG_MAX == MD7_HOST_LONG_BODY_MAX, "long body size");
+_Static_assert(MD7_TUNNEL_PART_FIRST == MD7_HOST_PART_FIRST &&
+               MD7_TUNNEL_PART_LAST == MD7_HOST_PART_LAST, "piece flags");
+_Static_assert(MD7_CMD_SCREEN_SUBSCRIBE == MD7_HOST_SCREEN_SUBSCRIBE &&
+               MD7_NOTICE_SCREEN_STATE == MD7_HOST_SCREEN_STATE &&
+               MD7_NOTICE_SCREEN_TILE == MD7_HOST_SCREEN_TILE, "screen commands");
+_Static_assert(MD7_CAP_SCREEN_STATE == MD7_HOST_CAP_SCREEN_STATE &&
+               MD7_CAP_SCREEN_TILES == MD7_HOST_CAP_SCREEN_TILES, "screen caps");
 
 typedef struct {
     uint8_t source;   /* MIDI_IN_SRC_* or ITEM_*; a USB item only wakes the task */
@@ -86,6 +103,19 @@ static void send_sysex(void *ctx, uint8_t source, const uint8_t *msg,
                        size_t len)
 {
     (void)ctx;
+    static uint32_t screen_quiet_until;
+    bool screen = len > MD7_SYSEX_HEADER_LEN &&
+                  (msg[6] == MD7_NOTICE_SCREEN_STATE || msg[6] == MD7_NOTICE_SCREEN_TILE);
+    if (screen) {
+        /* The mirror is the first thing to give way on a slow host. */
+        uint32_t start = now_ms();
+        if ((int32_t)(screen_quiet_until - start) > 0) return;
+        bool sent = usb_midi_dev_write_all(msg, len, 500);
+        if (!sent || now_ms() - start > SCREEN_SLOW_MS) {
+            screen_quiet_until = now_ms() + SCREEN_BACKOFF_MS;
+        }
+        return;
+    }
     if (source == MIDI_IN_SRC_USB) {
         if (!usb_midi_dev_write_all(msg, len, 500)) {
             ESP_LOGW(TAG, "SysEx message of %u bytes not sent", (unsigned)len);
@@ -136,11 +166,13 @@ static void handle_md7_sysex(uint8_t source, const uint8_t *msg, size_t len)
                        s_tunnel.version_a[2] },
         .version_b = { 0x7F, 0x7F, 0x7F },
         .capabilities = MD7_CAP_CARD_READ | MD7_CAP_CARD_WRITE |
-                        (s_tunnel.caps_a & (MD7_CAP_PARAMS | MD7_CAP_PAGES_2_3)),
+                        (s_tunnel.caps_a & (MD7_CAP_PARAMS | MD7_CAP_SCREEN_STATE |
+                                            MD7_CAP_SCREEN_TILES | MD7_CAP_PAGES_2_3)),
         .card = &s_card,
         .host = host,
         .forward = forward_to_a,
     };
+    if (host == MIDI_IN_SRC_USB) md7_tunnel_heard(&s_tunnel, now_ms());
     size_t n = md7_sysex_handle(&s_sysex_session[host], &dev, msg, len, reply_buf);
     if (n && msg[6] == MD7_CMD_HELLO) s_editor[host] = true;
     /* After the work: a long HASH or reload must not count as silence. */
@@ -215,6 +247,8 @@ static void midi_in_task(void *arg)
 
         if (item.source == ITEM_HOST_RSP && item.len) {
             md7_tunnel_from_a(&s_tunnel, item.bytes, item.len);
+        } else if (item.source == ITEM_HOST_PART && item.len) {
+            md7_tunnel_part_from_a(&s_tunnel, item.bytes, item.len);
         } else if (item.source == ITEM_SYNC_CANCEL && item.len) {
             md7_host_sync_cancelled();
         } else if (item.source == MIDI_IN_SRC_BLE && item.len) {
@@ -285,6 +319,17 @@ void midi_in_host_rsp(const uint8_t *data, size_t len)
     midi_in_item_t item = { .source = ITEM_HOST_RSP, .len = (uint8_t)len };
     memcpy(item.bytes, data, len);
     xQueueSend(s_queue, &item, 0);   /* full: the host gets NAK busy */
+}
+
+void midi_in_host_part(const uint8_t *data, size_t len)
+{
+    if (!s_queue || !data || len == 0 || len > 1 + MD7_HOST_BODY_MAX) return;
+    /* Dropped when the queue is busy: the piece counter tells the tunnel,
+     * which drops the notice, and the host asks for the screen again. */
+    if (uxQueueSpacesAvailable(s_queue) < PART_FREE_SLOTS) return;
+    midi_in_item_t item = { .source = ITEM_HOST_PART, .len = (uint8_t)len };
+    memcpy(item.bytes, data, len);
+    xQueueSend(s_queue, &item, 0);
 }
 
 void midi_in_sync_cancel(void)

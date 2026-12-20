@@ -37,6 +37,11 @@ void midi_in_card_changed(const char *path);
  *  Copied; safe to call from the UART task. */
 void midi_in_host_rsp(const uint8_t *data, size_t len);
 
+/** CMD_HOST_RSP_PART from Board A: one piece of a long notice (the screen
+ *  mirror). Copied; safe to call from the UART task. Dropped, never
+ *  waited for, when the MIDI input task is behind. */
+void midi_in_host_part(const uint8_t *data, size_t len);
+
 /** Board A's user cancelled the card sync. Safe to call from the UART task;
  *  md7_host_sync_cancelled() then runs on the MIDI input task. */
 void midi_in_sync_cancel(void);
