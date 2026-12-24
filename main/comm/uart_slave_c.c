@@ -1602,7 +1602,7 @@ static void handle_command(const uint8_t *buf, int len)
         if (len >= 2) {
             amy_bridge_set_pattern_len(buf[1]);
         }
-        /* Optional second byte: ticks per step (12 = 16th, 48 = a beat) */
+        /* Optional second byte: ticks per step (12 = one 16th note) */
         if (len >= 3) {
             amy_bridge_set_step_ticks(buf[2]);
         }

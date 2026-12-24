@@ -2213,7 +2213,8 @@ int amy_bridge_sample_patch_arm(uint16_t slot)
         amy_global.config.amy_external_fclose_hook(handle);
         return 0;
     }
-    uint32_t total_frames = data_bytes / ((uint32_t)info.channels * 2u);
+    uint32_t bytes_per_frame = (uint32_t)info.channels * info.bytes_per_sample;
+    uint32_t total_frames = data_bytes / bytes_per_frame;
 
     /* 2. Trim range (frame indices, from the Waveform Trim editor) —
      * applied once at load time: the RAM preset holds only the range. */
@@ -2244,15 +2245,14 @@ int amy_bridge_sample_patch_arm(uint16_t slot)
         amy_global.config.amy_external_fclose_hook(handle);
         return 0;
     }
-    uint32_t bytes_from_start = data_bytes -
-                                trim_start * (uint32_t)info.channels * 2u;
+    uint32_t bytes_from_start = data_bytes - trim_start * bytes_per_frame;
     amy_global.config.amy_external_fseek_hook(
-        handle, data_offset + trim_start * (uint32_t)info.channels * 2u);
+        handle, data_offset + trim_start * bytes_per_frame);
     uint32_t bytes_remaining = bytes_from_start;
     uint32_t done = 0;
     while (done < frames) {
         uint32_t got = wave_read_pcm_frames_s16(
-            handle, info.channels, &bytes_remaining,
+            handle, info.channels, info.bytes_per_sample, &bytes_remaining,
             ram + done * (uint32_t)info.channels, frames - done);
         if (got == 0) break;
         done += got;
@@ -2664,6 +2664,10 @@ void amy_bridge_dj_transport(uint8_t deck, bool playing)
     printf("[DJDBG] d%u transport ON anchor=%lu bus=%d\n", deck,
            (unsigned long)current, AMY_DJ_DECK_BUS);
     dj_reset_deck(deck);
+    /* Load the first half-buffer here, before the deck is audible: the render
+     * task then starts covered instead of doing synchronous SD reads inside
+     * its 5.33 ms budget until the first prefetch arrives. */
+    pcm_prime_file_stream(preset, current);
     amy_event event = amy_default_event();
     event.time = amy_sysclock() + 1;
     dj_configure_deck_event(&event, deck);
@@ -2734,12 +2738,21 @@ void amy_bridge_dj_scrub(uint8_t deck, int16_t delta_centidegrees)
 /* AMY's COEF_CONST freq coef is in Hz and is turned into log2(f/440) of extra
  * playback ratio; the PCM player multiplies its native sample rate by
  * 2^logfreq, so f = 440 * rate yields exactly `rate` x playback.  Speed only:
- * the sign of the motion is carried by pcm_set_file_direction(). */
+ * the sign of the motion is carried by pcm_set_file_direction().
+ *
+ * Zero is special-cased: AMY's logfreq_of_freq(0) returns 0 (the 440 Hz
+ * reference), so a 0 Hz coef is not "stopped" but exactly rate x1.0 — the
+ * parked deck kept reading the file (silently, gain faded to 0) and the
+ * elapsed time ran on after pause.  A tiny frequency pins the read head:
+ * logfreq -20 is x1e-6, ~0.05 frames/s. */
+#define DJ_FROZEN_RATE 1e-6f
 static void dj_apply_rate(uint8_t deck, int16_t rate_permille)
 {
     amy_event event = amy_default_event();
     event.osc = DJ_DECK_OSC_BASE + deck;
-    event.freq_coefs[COEF_CONST] = 440.0f * ((float)rate_permille / 1000.0f);
+    float rate = (float)rate_permille / 1000.0f;
+    if (rate == 0.0f) rate = DJ_FROZEN_RATE;
+    event.freq_coefs[COEF_CONST] = 440.0f * rate;
     amy_add_event(&event);
 }
 
@@ -3048,7 +3061,7 @@ void amy_bridge_drums_restore(void)
     amy_add_event(&e);
 }
 
-/* Ticks per sequencer step (PPQ 48): 12 = 16th, 48 = one beat. */
+/* Ticks per sequencer step (PPQ 48): 12 = one 16th note. */
 static volatile uint8_t s_step_ticks = 12;
 
 void amy_bridge_schedule_drum(uint8_t step, uint8_t pattern_len,
@@ -3056,8 +3069,8 @@ void amy_bridge_schedule_drum(uint8_t step, uint8_t pattern_len,
                                uint8_t tag)
 {
     /* Schedule a drum hit on synth 10 using AMY's internal sequencer.
-     * PPQ = 48 ticks/quarter; the step length comes from the looper
-     * (48 = one beat, so 16 steps span 4 bars). */
+     * PPQ = 48 ticks/quarter; the step length comes from the page above
+     * (12 = one 16th, so 16 steps span one 4/4 bar). */
     uint8_t step_ticks = s_step_ticks ? s_step_ticks : 12;
     uint32_t tick   = (uint32_t)step * step_ticks;
     uint32_t period = (uint32_t)pattern_len * step_ticks;
@@ -3140,8 +3153,8 @@ void amy_bridge_set_pattern_len(uint8_t len)
 
 void amy_bridge_set_step_ticks(uint8_t ticks)
 {
-    /* PPQ = 48.  12 = 16th note (sequencer page), 48 = a beat (drum looper,
-     * where 16 steps span 4 bars). */
+    /* PPQ = 48.  12 = one 16th note (the step of the drum looper and the
+     * pulse grid of the sequencer page). */
     if (ticks >= 1 && ticks <= 96) s_step_ticks = ticks;
 }
 
@@ -3154,9 +3167,9 @@ void amy_bridge_beat_hook(uint32_t tick_count)
 {
     midi_clock_on_tick(tick_count);   /* clock out: a load and a compare */
 
-    /* PPQ = 48; the step length is configurable (12 = 16th note for the
-     * sequencer page, 48 = one beat for the drum looper).  Only fire on
-     * step boundaries. */
+    /* PPQ = 48; the step length is configurable (12 = one 16th note for
+     * both the sequencer page and the drum looper).  Only fire on step
+     * boundaries. */
     uint8_t step_ticks = s_step_ticks;
     if (step_ticks == 0) step_ticks = 12;
     if (tick_count % step_ticks != 0) return;

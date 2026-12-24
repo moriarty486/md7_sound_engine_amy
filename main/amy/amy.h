@@ -1133,6 +1133,9 @@ extern int16_t * pcm_load(uint16_t preset_number, uint32_t length, uint32_t samp
 extern const int16_t *pcm_get_sample_ram_for_preset(uint16_t preset_number, uint32_t *length);
 extern int pcm_load_file();
 int pcm_seek_file_preset(uint16_t preset_number, uint32_t frame);
+/** Fill the forward stream buffer at `frame` before playback starts (call
+ *  from the transport command, never from the audio task). */
+int pcm_prime_file_stream(uint16_t preset_number, uint32_t frame);
 int pcm_set_file_direction(uint16_t preset_number, int8_t direction);
 /** Longest backward refill stall seen (us) — sets the minimum I2S ring depth. */
 int64_t pcm_reverse_refill_max_us(void);

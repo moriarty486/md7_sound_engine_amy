@@ -516,9 +516,11 @@ esp_err_t sd_card_get_wav_info(uint8_t bank, uint32_t *sample_rate_hz,
 
 /* ── WAV header parse (shared by probe + waveform) ──
  * Walks RIFF chunks on an open FILE, returning the data chunk location
- * plus sample rate / channel count.  Requires 16-bit PCM. */
+ * plus sample rate / channel count / sample width.  Accepts 16-, 24- and
+ * 32-bit integer PCM (AMY narrows wider samples to 16 bits as they stream). */
 static esp_err_t wav_parse_stream(FILE *f, uint32_t *data_off, uint32_t *data_size,
-                                  uint32_t *rate, uint8_t *channels)
+                                  uint32_t *rate, uint8_t *channels,
+                                  uint8_t *bytes_per_sample)
 {
     char hdr[12];
     if (fread(hdr, 1, 12, f) != 12 || memcmp(hdr, "RIFF", 4) != 0 ||
@@ -529,20 +531,35 @@ static esp_err_t wav_parse_stream(FILE *f, uint32_t *data_off, uint32_t *data_si
     *data_size = 0;
     *rate = 0;
     *channels = 0;
-    uint16_t bits = 0;
+    if (bytes_per_sample) *bytes_per_sample = 0;
+    uint8_t bps = 0;
     for (;;) {
         uint8_t ck[8];
         if (fread(ck, 1, 8, f) != 8) break;
         uint32_t csz = (uint32_t)ck[4] | ((uint32_t)ck[5] << 8) |
                        ((uint32_t)ck[6] << 16) | ((uint32_t)ck[7] << 24);
         if (memcmp(ck, "fmt ", 4) == 0) {
-            uint8_t fmt[16];
-            if (fread(fmt, 1, 16, f) < 16) break;
+            uint8_t fmt[40];
+            uint32_t want = csz < sizeof(fmt) ? csz : (uint32_t)sizeof(fmt);
+            if (want < 16 || fread(fmt, 1, want, f) != want) break;
+            uint16_t format = (uint16_t)(fmt[0] | (fmt[1] << 8));
             *channels = fmt[2];
             *rate = (uint32_t)fmt[4] | ((uint32_t)fmt[5] << 8) |
                     ((uint32_t)fmt[6] << 16) | ((uint32_t)fmt[7] << 24);
-            bits = (uint16_t)(fmt[14] | (fmt[15] << 8));
-            if (csz > 16) fseek(f, (long)(csz - 16), SEEK_CUR);
+            uint16_t bits = (uint16_t)(fmt[14] | (fmt[15] << 8));
+            if (format == 0xFFFE && want >= 40) {
+                /* WAVE_FORMAT_EXTENSIBLE: the real format tag is the first
+                 * two bytes of the SubFormat GUID at offset 24. */
+                format = (uint16_t)(fmt[24] | (fmt[25] << 8));
+            }
+            if (format == 1 && (bits == 16 || bits == 24 || bits == 32)) {
+                bps = (uint8_t)(bits / 8);
+            }
+            if (csz > want) {
+                fseek(f, (long)(csz - want + (csz & 1)), SEEK_CUR);
+            } else if (csz & 1) {
+                fseek(f, 1, SEEK_CUR);
+            }
         } else if (memcmp(ck, "data", 4) == 0) {
             *data_off = (uint32_t)ftell(f);
             *data_size = csz;
@@ -551,9 +568,10 @@ static esp_err_t wav_parse_stream(FILE *f, uint32_t *data_off, uint32_t *data_si
             fseek(f, (long)(csz + (csz & 1)), SEEK_CUR);
         }
     }
-    if (*data_off == 0 || *data_size == 0 || bits != 16 || *channels == 0) {
+    if (*data_off == 0 || *data_size == 0 || bps == 0 || *channels == 0) {
         return ESP_FAIL;
     }
+    if (bytes_per_sample) *bytes_per_sample = bps;
     return ESP_OK;
 }
 
@@ -574,13 +592,13 @@ esp_err_t sd_card_probe_wav(const char *filename, uint32_t *sample_rate_hz,
     FILE *f = fopen(path, "r");
     if (!f) return ESP_ERR_NOT_FOUND;
     uint32_t off = 0, size = 0, rate = 0;
-    uint8_t ch = 0;
-    esp_err_t e = wav_parse_stream(f, &off, &size, &rate, &ch);
+    uint8_t ch = 0, bps = 0;
+    esp_err_t e = wav_parse_stream(f, &off, &size, &rate, &ch, &bps);
     fclose(f);
     if (e != ESP_OK) return e;
     if (sample_rate_hz) *sample_rate_hz = rate;
     if (channels) *channels = ch;
-    if (total_frames) *total_frames = size / ((uint32_t)ch * 2U);
+    if (total_frames) *total_frames = size / ((uint32_t)ch * bps);
     return ESP_OK;
 }
 
@@ -590,7 +608,6 @@ esp_err_t sd_card_probe_wav(const char *filename, uint32_t *sample_rate_hz,
  * strided 32 KB windows so the total read stays around 2-3 MB.
  * Mixdown = interleaved samples treated as one stream (display only). */
 #define WF_WINDOW_BYTES   32768
-#define WF_WINDOW_SAMPLES (WF_WINDOW_BYTES / 2)
 #define WF_MAX_WINDOWS    96
 #define WF_FULL_READ_LIMIT (2u * 1024u * 1024u)
 
@@ -608,8 +625,8 @@ esp_err_t sd_card_build_waveform(const char *filename, int8_t *out_min,
     if (!f) return ESP_ERR_NOT_FOUND;
 
     uint32_t data_off = 0, data_size = 0, rate = 0;
-    uint8_t ch = 0;
-    if (wav_parse_stream(f, &data_off, &data_size, &rate, &ch) != ESP_OK) {
+    uint8_t ch = 0, bps = 0;
+    if (wav_parse_stream(f, &data_off, &data_size, &rate, &ch, &bps) != ESP_OK) {
         fclose(f);
         return ESP_FAIL;
     }
@@ -619,27 +636,32 @@ esp_err_t sd_card_build_waveform(const char *filename, int8_t *out_min,
     memset(wf_min, 0x7F, sizeof(wf_min));        /* +32767 */
     for (int i = 0; i < 240; i++) wf_max[i] = (int16_t)-32768;
 
-    uint32_t total_samples = data_size / 2U;
+    uint32_t total_samples = data_size / bps;
     if (total_samples == 0) {
         fclose(f);
         return ESP_FAIL;
     }
 
+    /* Window width in whole samples so every window starts on a sample
+     * boundary for 24-bit files too (32768 is not a multiple of 3). */
+    uint32_t window_bytes = (WF_WINDOW_BYTES / bps) * bps;
     bool full_read = data_size <= WF_FULL_READ_LIMIT;
     uint32_t stride_bytes = full_read ? 0 : (data_size / WF_MAX_WINDOWS);
+    stride_bytes -= stride_bytes % bps;
+    if (stride_bytes == 0) stride_bytes = window_bytes;
     uint32_t n_windows = full_read
-                             ? (data_size + WF_WINDOW_BYTES - 1) / WF_WINDOW_BYTES
+                             ? (data_size + window_bytes - 1) / window_bytes
                              : WF_MAX_WINDOWS;
     if (n_windows == 0) n_windows = 1;
 
-    static int16_t wbuf[WF_WINDOW_SAMPLES];
+    static uint8_t wraw[WF_WINDOW_BYTES];
     for (uint32_t w = 0; w < n_windows; w++) {
         /* Yield between windows: a 5-minute WAV takes seconds to scan and
          * this runs in the UART task — without the yield the heartbeat
          * stops and Board A thinks we rebooted (and other commands stall
          * behind the scan). */
         if ((w & 3U) == 0U) vTaskDelay(1);
-        uint32_t pos = full_read ? (w * WF_WINDOW_BYTES) : (w * stride_bytes);
+        uint32_t pos = full_read ? (w * window_bytes) : (w * stride_bytes);
         if (pos >= data_size) break;
         /* Region this window REPRESENTS: the whole stride up to the next
          * window (full read: just its own bytes).  Spreading each
@@ -647,20 +669,20 @@ esp_err_t sd_card_build_waveform(const char *filename, int8_t *out_min,
          * covered — otherwise a 5-minute file renders as a comb with
          * gaps between the sampled windows. */
         uint32_t region_end = full_read
-                                  ? (pos + WF_WINDOW_BYTES)
+                                  ? (pos + window_bytes)
                                   : ((w + 1 < WF_MAX_WINDOWS)
                                          ? ((w + 1) * stride_bytes)
                                          : data_size);
         if (region_end > data_size) region_end = data_size;
-        if (region_end <= pos) region_end = pos + 2;
+        if (region_end <= pos) region_end = pos + bps;
 
         fseek(f, (long)(data_off + pos), SEEK_SET);
         uint32_t want = data_size - pos;
-        if (want > WF_WINDOW_BYTES) want = WF_WINDOW_BYTES;
-        size_t rd = fread(wbuf, 1, want, f);
-        uint32_t samples = (uint32_t)(rd / 2U);
-        uint32_t b0 = (uint32_t)(((uint64_t)(pos / 2U) * buckets) / total_samples);
-        uint32_t b1 = (uint32_t)(((uint64_t)(region_end / 2U) * buckets) / total_samples);
+        if (want > window_bytes) want = window_bytes;
+        size_t rd = fread(wraw, 1, want, f);
+        uint32_t samples = (uint32_t)(rd / bps);
+        uint32_t b0 = (uint32_t)(((uint64_t)(pos / bps) * buckets) / total_samples);
+        uint32_t b1 = (uint32_t)(((uint64_t)(region_end / bps) * buckets) / total_samples);
         if (b0 >= buckets) b0 = buckets - 1;
         if (b1 <= b0) b1 = b0 + 1;
         if (b1 > buckets) b1 = buckets;
@@ -668,9 +690,12 @@ esp_err_t sd_card_build_waveform(const char *filename, int8_t *out_min,
         for (uint32_t i = 0; i < samples; i++) {
             uint32_t b = b0 + (uint32_t)(((uint64_t)i * span) / samples);
             if (b >= buckets) b = buckets - 1;
-            int16_t s = wbuf[i];
-            if (s < wf_min[b]) wf_min[b] = s;
-            if (s > wf_max[b]) wf_max[b] = s;
+            /* Keep the top 16 bits of the sample (little-endian PCM). */
+            const uint8_t *s = wraw + (size_t)i * bps;
+            int16_t v = (int16_t)((uint16_t)s[bps - 2] |
+                                  ((uint16_t)s[bps - 1] << 8));
+            if (v < wf_min[b]) wf_min[b] = v;
+            if (v > wf_max[b]) wf_max[b] = v;
         }
     }
     fclose(f);
