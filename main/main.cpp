@@ -6,6 +6,7 @@
 #include "config.h"
 #include "comm/uart_slave_c.h"
 #include "amy_bridge.h"
+#include "fw_version.h"
 #include "pin_config_c.h"
 #include "sd_card_bridge.h"
 #include "sd_card_detect.h"
@@ -21,6 +22,8 @@
 #include "midi_in.h"
 
 #include <stdio.h>
+#include <string.h>
+#include <unistd.h>
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -38,6 +41,76 @@
 extern TaskHandle_t amy_update_handle;
 
 static const char *TAG = "MAIN";
+
+/* ─── Firmware updater handshake ─────────────────────────────────────
+ * The website sends "md7id? <token>" on the USB console and waits for
+ * "MD7ID:C:<version>:<token>"; Board A answers the same command with "A".
+ * The token lets the page ignore stale log lines and earlier replies.
+ * The console is offline while USB-audio host or USB-MIDI owns the OTG;
+ * the updater falls back to the flash application descriptor there. */
+static void updater_identify_task(void *param)
+{
+    (void)param;
+    char line[48];
+    size_t n = 0;
+    bool swallow_lf = false;
+
+    for (;;) {
+        char c;
+        if (read(STDIN_FILENO, &c, 1) != 1) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+        if (c == '\n' && swallow_lf) {
+            swallow_lf = false;
+            continue;
+        }
+        swallow_lf = false;
+        if (c == '\r' || c == '\n') {
+            swallow_lf = (c == '\r');
+            line[n] = '\0';
+            if (strncmp(line, "md7id?", 6) == 0) {
+                char token[17] = "";
+                bool valid = false;
+                if (line[6] == '\0') {
+                    valid = true;
+                } else if (line[6] == ' ') {
+                    const char *arg = line + 7;
+                    size_t len = strlen(arg);
+                    if (len > 0 && len < sizeof(token)) {
+                        bool ok = true;
+                        for (size_t i = 0; i < len; i++) {
+                            const char ch = arg[i];
+                            if (!((ch >= '0' && ch <= '9') ||
+                                  (ch >= 'A' && ch <= 'Z') ||
+                                  (ch >= 'a' && ch <= 'z') ||
+                                  ch == '-' || ch == '_')) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok) {
+                            memcpy(token, arg, len + 1);
+                            valid = true;
+                        }
+                    }
+                }
+                if (valid) {
+                    if (token[0] != '\0') {
+                        ESP_LOGI(TAG, "MD7ID:C:%s:%s", FW_VERSION_STRING, token);
+                    } else {
+                        ESP_LOGI(TAG, "MD7ID:C:%s", FW_VERSION_STRING);
+                    }
+                }
+            }
+            n = 0;
+            continue;
+        }
+        if (n < sizeof(line) - 1) {
+            line[n++] = c;
+        }
+    }
+}
 
 /* ─── Prepare codec power with the Class-D amplifiers held off ─────── */
 static void audio_power_prepare(void) {
@@ -197,6 +270,11 @@ extern "C" void app_main(void)
     /* BLE-MIDI / BLE-HID services + (when enabled) the USB device stack. */
     midi_out_init();
     midi_clock_init();
+
+    if (xTaskCreate(updater_identify_task, "updater_id", 3072, NULL, 2,
+                    NULL) != pdPASS) {
+        ESP_LOGW(TAG, "updater identify task failed to start");
+    }
 
     /* ── Headphone plug detection → Board A ──
      *  Stack 4096: uart_slave_send_framed_response() builds a frame buffer
