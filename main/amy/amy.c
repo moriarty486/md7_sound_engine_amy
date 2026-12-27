@@ -81,71 +81,100 @@ void amy_profiles_print() {}
 #include "clipping_lookup_table.h"
 
 
-// Set up the mutex for accessing the queue during rendering (for multicore)
+// Set up the mutexes for the delta queue and the render.
+//
+// Two locks, always taken in this order when both are needed:
+//
+//   render lock  held by the render thread for a whole block (flush, render,
+//                mix), and by an ingest thread for the flush it runs before a
+//                patch load. So a flush's frees and resets can't run while a
+//                render is reading oscs. Only the flush, not the load: a load
+//                takes tens of ms on an ESP32-S3, far longer than a block.
+//                Recursive for its owner: a render-thread hook or sequenced
+//                message can load a patch mid-block, and the render thread's
+//                own amy_execute_deltas() takes it inside the block's hold.
+//   queue lock   guards the delta queue itself (add_delta_to_queue, the
+//                flush), held briefly. Ordinary events take only this one, so
+//                a note-on never waits for a render.
+
+#if defined(_MSC_VER)
+#define AMY_TLS __declspec(thread)
+#else
+#define AMY_TLS _Thread_local
+#endif
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/threading.h>
 #include <emscripten/wasm_worker.h>
-emscripten_lock_t amy_queue_lock = EMSCRIPTEN_LOCK_T_STATIC_INITIALIZER;
-void amy_grab_lock() {
-    emscripten_lock_busyspin_wait_acquire(&amy_queue_lock, 100);
-}
-void amy_release_lock() {
-    emscripten_lock_release(&amy_queue_lock);
-}
-void amy_init_lock() {
-}
+typedef emscripten_lock_t amy_lock_t;
+static void lock_init(amy_lock_t *l) { emscripten_lock_init(l); }
+static void lock_take(amy_lock_t *l) { emscripten_lock_busyspin_wait_acquire(l, 100); }
+static void lock_give(amy_lock_t *l) { emscripten_lock_release(l); }
+#define AMY_THREAD_LOCAL AMY_TLS
 
 #elif defined _WIN32
-CRITICAL_SECTION amy_queue_lock;
-void amy_grab_lock() {
-    EnterCriticalSection(&amy_queue_lock);
-}
-void amy_release_lock() {
-    LeaveCriticalSection(&amy_queue_lock);
-}
-void amy_init_lock() {
-    InitializeCriticalSection(&amy_queue_lock);
-}
-#elif defined _POSIX_THREADS
-pthread_mutex_t amy_queue_lock;
-void amy_grab_lock() {
-    pthread_mutex_lock(&amy_queue_lock);
-}
-void amy_release_lock() {
-    pthread_mutex_unlock(&amy_queue_lock);
-}
-void amy_init_lock() {
-    pthread_mutex_init(&amy_queue_lock, NULL);
-}
-#elif defined ESP_PLATFORM
+typedef CRITICAL_SECTION amy_lock_t;
+static void lock_init(amy_lock_t *l) { InitializeCriticalSection(l); }
+static void lock_take(amy_lock_t *l) { EnterCriticalSection(l); }
+static void lock_give(amy_lock_t *l) { LeaveCriticalSection(l); }
+#define AMY_THREAD_LOCAL AMY_TLS
 
+#elif defined _POSIX_THREADS
+typedef pthread_mutex_t amy_lock_t;
+static void lock_init(amy_lock_t *l) { pthread_mutex_init(l, NULL); }
+static void lock_take(amy_lock_t *l) { pthread_mutex_lock(l); }
+static void lock_give(amy_lock_t *l) { pthread_mutex_unlock(l); }
+#define AMY_THREAD_LOCAL AMY_TLS
+
+#elif defined ESP_PLATFORM
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
-SemaphoreHandle_t amy_queue_lock;
+// A FreeRTOS mutex, so a low-priority task holding it is boosted while the
+// render task waits on it.
+typedef SemaphoreHandle_t amy_lock_t;
+static void lock_init(amy_lock_t *l) { *l = xSemaphoreCreateMutex(); }
+static void lock_take(amy_lock_t *l) { xSemaphoreTake(*l, portMAX_DELAY); }
+static void lock_give(amy_lock_t *l) { xSemaphoreGive(*l); }
+#define AMY_THREAD_LOCAL AMY_TLS
 
-void amy_grab_lock() {
-    xSemaphoreTake(amy_queue_lock, portMAX_DELAY);
-}
-void amy_release_lock() {
-    xSemaphoreGive( amy_queue_lock );
-}
-void amy_init_lock() {
-    amy_queue_lock = xSemaphoreCreateMutex();
-}
 #else
-
-void amy_grab_lock() {
-}
-void amy_release_lock() {
-}
-void amy_init_lock() {
-}
-
+// Single-threaded (or not yet locked) platforms.
+typedef int amy_lock_t;
+static void lock_init(amy_lock_t *l) { (void)l; }
+static void lock_take(amy_lock_t *l) { (void)l; }
+static void lock_give(amy_lock_t *l) { (void)l; }
+// No threads to tell apart, and no promise of thread-local storage.
+#define AMY_THREAD_LOCAL
 #endif
 
+amy_lock_t amy_queue_lock;
+static amy_lock_t amy_render_lock;
+// How deep this thread is in the render lock. Thread-local, so each thread
+// sees only its own nesting and nothing is shared: > 0 means this thread
+// holds the lock.
+static AMY_THREAD_LOCAL int render_lock_depth = 0;
 
+void amy_grab_lock() {
+    lock_take(&amy_queue_lock);
+}
+void amy_release_lock() {
+    lock_give(&amy_queue_lock);
+}
+
+void amy_grab_render_lock() {
+    if(render_lock_depth++ > 0)  return;   // already ours
+    lock_take(&amy_render_lock);
+}
+void amy_release_render_lock() {
+    if(--render_lock_depth == 0)
+        lock_give(&amy_render_lock);
+}
+
+void amy_init_lock() {
+    lock_init(&amy_queue_lock);
+    lock_init(&amy_render_lock);
+}
 
 // Global state 
 global_state_t amy_global;
@@ -291,6 +320,10 @@ void alloc_chorus_delay_lines(uint8_t bus) {
 
 void config_chorus(uint8_t bus, float level, uint16_t max_delay, float lfo_freq, float depth) {
     if (AMY_IS_UNSET(level)) level = S2F(amy_global.bus[bus]->chorus.level);
+    // A negative level (possible from the wire) would store as nonzero
+    // without allocating the delay lines, and the render path treats
+    // nonzero level as "chorus is on".
+    if (level < 0) level = 0;
     if (AMY_IS_UNSET(max_delay)) max_delay = amy_global.bus[bus]->chorus.max_delay;
     if (AMY_IS_UNSET(lfo_freq)) lfo_freq = amy_global.bus[bus]->chorus.lfo_freq;
     if (AMY_IS_UNSET(depth)) depth = amy_global.bus[bus]->chorus.depth;
@@ -345,14 +378,21 @@ void dealloc_reverb_delay_lines(uint8_t bus) {
 
 void config_reverb(uint8_t bus, float level, float liveness, float damping, float xover_hz) {
     if (AMY_IS_UNSET(level)) level = S2F(amy_global.bus[bus]->reverb.level);
+    // A negative level (possible from the wire) would store as nonzero
+    // without allocating the delay lines, and the render path treats
+    // nonzero level as "reverb is on".
+    if (level < 0) level = 0;
     if (AMY_IS_UNSET(liveness)) liveness = amy_global.bus[bus]->reverb.liveness;
     if (AMY_IS_UNSET(damping)) damping = amy_global.bus[bus]->reverb.damping;
     if (AMY_IS_UNSET(xover_hz)) xover_hz = amy_global.bus[bus]->reverb.xover_hz;
     if (level > 0) {
         //printf("config_reverb: level %f liveness %f xover %f damping %f\n",
         //      level, liveness, xover_hz, damping);
-        if (amy_global.bus[bus]->reverb.level == 0) {
-            if (!alloc_reverb_delay_lines(bus)) {
+        // Gate allocation on the reverb state itself, not on level == 0: a
+        // negative wire level is stored below without allocating, which used
+        // to let a later positive level skip the alloc and configure NULL.
+        if (amy_global.bus[bus]->reverb.rev == NULL) {
+            if (!alloc_reverb_delay_lines(bus) || amy_global.bus[bus]->reverb.rev == NULL) {
                 amy_global.bus[bus]->reverb.level = 0;
                 return;
             }
@@ -477,7 +517,9 @@ float logfreq_of_freq(float freq) {
     // logfreq is defined as log_2(freq / 8.18 Hz)
     //if (freq==0) return ZERO_HZ_LOG_VAL;
     // Actually, special-case zero to mean middle C, for convenience.
-    if (freq==0) return 0;  // i.e. == logfreq_of_freq(ZERO_LOGFREQ_IN_HZ).
+    // Negative frequencies (possible from wire messages) get the same
+    // treatment; log2 of them is undefined.
+    if (freq<=0) return 0;  // i.e. == logfreq_of_freq(ZERO_LOGFREQ_IN_HZ).
     return log2f(freq / ZERO_LOGFREQ_IN_HZ);
 }
 
@@ -511,9 +553,12 @@ void add_delta_to_queue(struct delta *d, struct delta **queue) {
 
     struct delta *new_d = delta_get(d);
 
-    // insert it into the sorted list for fast playback
+    // insert it into the sorted list for fast playback.
+    // Wrap-relative: at the 49.7-day rollover a note_off scheduled a few ms out
+    // has a tiny d->time while its own note_on is still near 2^32, so a plain
+    // `>=` sorted the release ahead of the attack and the note droned forever.
     struct delta **pptr = queue;
-    while(*pptr && d->time >= (*pptr)->time)
+    while(*pptr && AMY_TIME_GEQ(d->time, (*pptr)->time))
         pptr = &(*pptr)->next;
     new_d->next = *pptr;
     *pptr = new_d;
@@ -525,7 +570,10 @@ void add_delta_to_queue(struct delta *d, struct delta **queue) {
 
 float map_60dB_to_01f(float lin) {
     // Map .001 to 0, 1 to 1 logarithmically.
-    if (lin == 0) return -10.0f;
+    // Guard everything that is not safely positive (zero, negative, NaN, or an
+    // amplitude that underflows in fixed point): log2f(0) is -inf and log2f of a
+    // negative is NaN, which used to propagate through the whole amp path.
+    if (!(lin > 1e-6f)) return -10.0f;
     float result = 1.0f + 0.10034333188799373f * log2f(lin);  // 0.100343 = 1 / (3 * log2(10))
     return result;
 }
@@ -593,7 +641,14 @@ void amy_event_to_deltas_queue(amy_event *e, uint16_t base_osc, struct delta **q
     // you must set both voices & load_patch together to load a patch 
     if (AMY_IS_SET(e->voices[0]) || AMY_IS_SET(e->synth)) {
         if (AMY_IS_SET(e->patch_number) || AMY_IS_SET(e->num_voices) || AMY_IS_SET(e->oscs_per_voice)) {
+            // The flush can free oscs (released voices, resets) that a render
+            // in progress is reading, so hold the render lock across it. The
+            // load itself runs unlocked: it takes tens of ms on an ESP32-S3
+            // (a 6-voice DX7 load ~50-70 ms), and a render held off that long
+            // runs the audio DMA ring dry. The flush is microseconds.
+            amy_grab_render_lock();
             amy_execute_deltas();
+            amy_release_render_lock();
             patches_load_patch(e);
         }
         // Execute any other commands in this event.
@@ -1281,7 +1336,13 @@ void play_delta(struct delta *d) {
     DELTA_TO_SYNTH_F(FEEDBACK, feedback)
     DELTA_TO_SYNTH_F(RATIO, logratio)
     DELTA_TO_SYNTH_F(RESONANCE, resonance)
-    DELTA_TO_SYNTH_I(FILTER_TYPE, filter_type)
+    if (d->param == FILTER_TYPE) {
+        // The kernels store different things in filter_delay (raw vs b0-scaled input
+        // history, the phaser's allpass chain), so another type's state rings the
+        // new filter.  Restart from rest on a type change.
+        if (synth[d->osc]->filter_type != d->data.i) reset_filter(d->osc);
+        synth[d->osc]->filter_type = d->data.i;
+    }
     DELTA_TO_SYNTH_I(NOTE_SOURCE, note_source)
     DELTA_TO_SYNTH_I(EG0_TYPE, eg_type[0])
     DELTA_TO_SYNTH_I(EG1_TYPE, eg_type[1])
@@ -1404,7 +1465,11 @@ void play_delta(struct delta *d) {
     if(d->param >= VOLUME_BASE && d->param < (VOLUME_BASE + AMY_NUM_BUSES)) amy_global.volume[d->param - VOLUME_BASE] = d->data.f;
     if(d->param == PITCH_BEND) amy_global.pitch_bend = d->data.f;
     if(d->param == LATENCY) amy_global.latency_ms = d->data.i;
-    if(d->param == TEMPO) { amy_global.tempo = d->data.f; sequencer_recompute(); }
+    if(d->param == TEMPO) {
+        // Reject zero/negative/NaN tempo: sequencer_recompute divides by it.
+        if (d->data.f > 0) { amy_global.tempo = d->data.f; sequencer_recompute(); }
+        else fprintf(stderr, "bad tempo %f ignored\n", d->data.f);
+    }
     if(d->param == EQ_L) amy_global.bus[bus]->eq.eq[0] = F2S(powf(10, d->data.f / 20.0));
     if(d->param == EQ_M) amy_global.bus[bus]->eq.eq[1] = F2S(powf(10, d->data.f / 20.0));
     if(d->param == EQ_H) amy_global.bus[bus]->eq.eq[2] = F2S(powf(10, d->data.f / 20.0));
@@ -1853,7 +1918,7 @@ void amy_execute_delta() {
 
     // find any deltas that need to be played from the (in-order) queue
     struct delta *d = amy_global.delta_queue;
-    if(d && sysclock >= d->time) {
+    if(d && AMY_TIME_GEQ(sysclock, d->time)) {
         play_delta(d);
         d = delta_release(d);
         amy_global.delta_qsize--;
@@ -1874,11 +1939,15 @@ void amy_execute_deltas() {
 
     // check to see which sounds to play
     uint32_t sysclock = amy_sysclock();
+    // The flush can free oscs, so it runs under the render lock. Render loops
+    // already hold it across the whole block (it's recursive for them); this
+    // covers callers that execute deltas off the render thread.
+    amy_grab_render_lock();
     amy_grab_lock();
 
     // find any deltas that need to be played from the (in-order) queue
     struct delta *d = amy_global.delta_queue;
-    while(d && sysclock >= d->time) {
+    while(d && AMY_TIME_GEQ(sysclock, d->time)) {
         play_delta(d);
         d = delta_release(d);
         amy_global.delta_qsize--;
@@ -1886,6 +1955,7 @@ void amy_execute_deltas() {
     amy_global.delta_queue = d;
 
     amy_release_lock();
+    amy_release_render_lock();
 
     AMY_PROFILE_STOP(AMY_EXECUTE_DELTAS)
 
@@ -1927,6 +1997,10 @@ void amy_process_event(amy_event *e) {
         uint32_t playback_time = amy_sysclock();
         if(AMY_IS_SET(e->time)) playback_time = e->time;
         playback_time += amy_global.latency_ms;
+        // UINT32_MAX is the "unset" sentinel for a u32 field, and the clock does
+        // land on it for one millisecond every 49.7 days. Nudge by 1ms so the
+        // event doesn't read back as having no time at all.
+        if(AMY_IS_UNSET(playback_time)) playback_time++;
         e->time = playback_time;
         e->status = EVENT_SCHEDULED;
     }

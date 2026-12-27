@@ -445,8 +445,34 @@ static int16_t s_dj_rate_permille[DJ_DECK_COUNT];   /* magnitude only      */
  * apart from s_dj_rate_permille (which is a speed) because the position
  * servo has to behave differently for the two. */
 static int8_t  s_dj_direction[DJ_DECK_COUNT] = { 1, 1 };
-static int64_t s_dj_last_seek_us[DJ_DECK_COUNT];
 static int64_t s_dj_last_retrigger_us[DJ_DECK_COUNT];
+/* When the deck was (re)started.  A rate command that arrives while the
+ * start's deltas are still queued sees status != SYNTH_AUDIBLE for a few ms;
+ * without this it would "re-trigger" and run the whole reset+prime again. */
+static int64_t s_dj_start_us[DJ_DECK_COUNT];
+#define DJ_START_SETTLE_US 120000
+/* Servo position trim (permille added to the commanded rate) and the time it
+ * was last updated.  A hard seek jumped the audio (a click) and could stall
+ * the render task behind an SD read, so position error is corrected by a
+ * small, smooth playback-rate offset instead. */
+static int32_t s_dj_trim_permille[DJ_DECK_COUNT];
+static int64_t s_dj_last_trim_us[DJ_DECK_COUNT];
+#define DJ_POS_TRIM_GAIN            0.02f  /* permille per frame of error */
+#define DJ_POS_TRIM_MAX_PERMILLE    30
+#define DJ_POS_TRIM_INTERVAL_US     25000
+/* A direction flip rebuilds the read-ahead in the other direction (a ~24 ms
+ * backward SD read) and turns the audio around; ignore a sign change until
+ * the platter is really moving that way (10 deg/s at 33 1/3 rpm), so the
+ * velocity estimate's small negative excursion while the platter settles
+ * after a pause cannot flip the stream into reverse.  While the platter is
+ * coasting down from a pause the estimate swings harder (a stop transient
+ * measured -50 permille a quarter second after the stop, when the disc still
+ * turns at ~1x), so that window needs a bigger threshold (40 deg/s). */
+#define DJ_DIRECTION_ENGAGE_PERMILLE 50
+#define DJ_DIRECTION_ENGAGE_COASTING_PERMILLE 200
+/* Set when the deck was resumed from parked by a coasting-down rate report
+ * (pause) rather than a transport start; cleared on stop/park. */
+static bool s_dj_coasting[DJ_DECK_COUNT];
 /* Platter travel since the deck started, and the frame that travel maps to. */
 static float s_dj_disc_cdeg[DJ_DECK_COUNT];
 static uint32_t s_dj_disc_anchor_frame[DJ_DECK_COUNT];
@@ -472,12 +498,6 @@ static bool s_dj_disc_anchor_pending[DJ_DECK_COUNT];
  * (measured 154 blocks/s vs the 187.5 ideal, i.e. constant crackle), so reverse
  * stays at 2.5x while forward runs at 3x. */
 #define DJ_REVERSE_MAX_PERMILLE 2500
-/* Position is pulled back onto the disc once the error exceeds ~30 ms of
- * audio; below that the rate-following is already close enough. */
-#define DJ_POS_CORRECT_DIVISOR 33
-/* Minimum gap between position corrections (see the servo: a re-firing seek
- * is heard as chopped audio). */
-#define DJ_POS_SEEK_MIN_INTERVAL_US 200000
 /* Restarting a silent deck used to share that 200 ms gate, which put up to a
  * fifth of a second between a nudge and the audio coming back — the "big
  * delay" felt when scratching.  The gate existed because a deck that keeps
@@ -587,10 +607,12 @@ static void dj_reset_deck(uint8_t deck)
     s_dj_playing[deck] = false;
     s_dj_rate_parked[deck] = false;
     s_dj_rate_permille[deck] = 0;   /* rate must be re-applied on restart */
+    s_dj_coasting[deck] = false;
 }
 
 /* Defined next to dj_deck_is_audible(); used by the transport below. */
 static void dj_deck_stop(uint8_t deck);
+static bool dj_deck_is_audible(uint8_t deck);
 
 /* ── Initialisation ───────────────────────────── */
 
@@ -2664,6 +2686,13 @@ void amy_bridge_dj_transport(uint8_t deck, bool playing)
     printf("[DJDBG] d%u transport ON anchor=%lu bus=%d\n", deck,
            (unsigned long)current, AMY_DJ_DECK_BUS);
     dj_reset_deck(deck);
+    /* The reset above is a queued delta; until the render task has played it
+     * the deck osc may still be rendering from the stream buffer.  Priming
+     * writes the half that the render path reads, so wait (a few ms at most)
+     * for the osc to leave SYNTH_AUDIBLE before touching the buffer. */
+    for (int i = 0; i < 50 && dj_deck_is_audible(deck); i++) {
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
     /* Load the first half-buffer here, before the deck is audible: the render
      * task then starts covered instead of doing synchronous SD reads inside
      * its 5.33 ms budget until the first prefetch arrives. */
@@ -2682,6 +2711,10 @@ void amy_bridge_dj_transport(uint8_t deck, bool playing)
     dj_deck_route_bus(deck);
     s_dj_rate_parked[deck] = false;
     s_dj_playing[deck] = true;
+    s_dj_coasting[deck] = false;
+    s_dj_start_us[deck] = esp_timer_get_time();
+    s_dj_trim_permille[deck] = 0;
+    s_dj_last_trim_us[deck] = 0;
 }
 
 /* Re-latch the disc→file mapping at the current frame.  Used when the deck is
@@ -2756,6 +2789,16 @@ static void dj_apply_rate(uint8_t deck, int16_t rate_permille)
     amy_add_event(&event);
 }
 
+/* Commanded speed plus the servo trim. */
+static void dj_apply_trimmed_rate(uint8_t deck)
+{
+    int32_t eff = (int32_t)s_dj_rate_permille[deck] + s_dj_trim_permille[deck];
+    if (eff < 1) eff = 1;
+    if (eff > DJ_RATE_MAX_PERMILLE + DJ_POS_TRIM_MAX_PERMILLE)
+        eff = DJ_RATE_MAX_PERMILLE + DJ_POS_TRIM_MAX_PERMILLE;
+    dj_apply_rate(deck, (int16_t)eff);
+}
+
 /* True while the deck's oscillator is actually rendering.  A reverse scrub
  * that runs into frame 0 stops the oscillator without clearing the deck's
  * play state, so a later forward rate has to re-trigger it. */
@@ -2787,6 +2830,49 @@ static void dj_deck_stop(uint8_t deck)
     s_dj_playing[deck]       = false;
     s_dj_rate_parked[deck]   = false;
     s_dj_rate_permille[deck] = 0;
+    s_dj_trim_permille[deck] = 0;
+    s_dj_last_trim_us[deck]  = 0;
+    s_dj_coasting[deck]      = false;
+}
+
+/* Resume a deck that was parked at rate 0 while its oscillator was still
+ * alive (faded to zero, oscillator not reset).  The frozen play head and the
+ * buffered stream chunk are still valid, so nothing is reset and no SD read
+ * is done: the gain ramps back in over the same few ms a fresh start uses. */
+static void dj_deck_resume(uint8_t deck, int16_t rate_permille)
+{
+    uint32_t current = 0, total = 0;
+    uint16_t preset = sd_card_get_wav_preset(deck);
+    if (pcm_get_file_progress(preset, &current, &total, NULL)) {
+        s_dj_disc_anchor_frame[deck] = current;
+        s_dj_disc_cdeg[deck] = 0.0f;
+        s_dj_disc_anchor_pending[deck] = true;
+        /* A pause keeps the forward chunk valid, so this is usually a no-op.
+         * Resuming after a reverse scrub does not: prime the forward half
+         * here, while the deck is still silent, instead of letting the render
+         * task discover it with synchronous SD reads (tens of ms each). */
+        if (!pcm_file_stream_covers(preset, current)) {
+            pcm_prime_file_stream(preset, current);
+        }
+    }
+    amy_event event = amy_default_event();
+    event.osc = DJ_DECK_OSC_BASE + deck;
+    /* A note-on (velocity > 0) restarts the envelope clock without touching
+     * phase or the stream state (pcm_note_on() only re-seeds the osc). */
+    event.velocity = 1.0f;
+    event.eg0_times[0]  = DJ_START_FADE_MS;
+    event.eg0_values[0] = 1.0f;
+    event.eg0_times[1]  = 0;
+    event.eg0_values[1] = 1.0f;
+    amy_add_event(&event);
+    s_dj_rate_permille[deck] = rate_permille;
+    s_dj_trim_permille[deck] = 0;
+    s_dj_last_trim_us[deck] = 0;
+    dj_apply_rate(deck, rate_permille);
+    s_dj_rate_parked[deck] = false;
+    s_dj_playing[deck] = true;
+    s_dj_coasting[deck] = true;
+    s_dj_start_us[deck] = esp_timer_get_time();
 }
 
 void amy_bridge_dj_set_rate(uint8_t deck, int16_t rate_permille)
@@ -2811,35 +2897,56 @@ void amy_bridge_dj_set_rate(uint8_t deck, int16_t rate_permille)
     }
 
     uint16_t preset = sd_card_get_wav_preset(deck);
-    if (direction != s_dj_direction[deck]) {
+    /* Hysteresis: ignore a direction change while the platter is only creeping
+     * (velocity noise on the settling disc). */
+    int8_t want_direction = direction;
+    const int16_t engage_permille = s_dj_coasting[deck]
+        ? DJ_DIRECTION_ENGAGE_COASTING_PERMILLE : DJ_DIRECTION_ENGAGE_PERMILLE;
+    if (speed < engage_permille) want_direction = s_dj_direction[deck];
+    if (want_direction != s_dj_direction[deck]) {
         /* The disc mapping is anchored to where the stream used to run; a
          * direction flip makes that anchor meaningless, so re-latch it. */
-        s_dj_direction[deck] = direction;
+        s_dj_direction[deck] = want_direction;
         s_dj_disc_anchor_pending[deck] = true;
+        printf("[DJDBG] d%u direction -> %s (rate=%d)\n", deck,
+               want_direction < 0 ? "REV" : "FWD", (int)rate_permille);
     }
-    pcm_set_file_direction(preset, direction);
+    pcm_set_file_direction(preset, s_dj_direction[deck]);
 
     /* An explicitly stopped deck stays stopped — only a transport command may
-     * restart it — but one that was parked by a scratch zero-crossing must
-     * resume, or a direction flip would silence the deck for good. */
+     * restart it — but one parked at rate 0 (platter settled, scratch
+     * zero-crossing) resumes on the next non-zero rate. */
     if (!s_dj_playing[deck] && !s_dj_rate_parked[deck]) return;
-    if (!s_dj_playing[deck] || !dj_deck_is_audible(deck)) {
-        /* Resume from the stored frame, then restore the rate (the deck reset
-         * in transport() clears the oscillator coefs).  Paced: a deck that
-         * keeps falling silent would otherwise restart on every 20 Hz rate
-         * report, which is itself a stream of clicks. */
-        int64_t now_us = esp_timer_get_time();
+    const int64_t now_us = esp_timer_get_time();
+    const bool audible = dj_deck_is_audible(deck);
+    /* The deck's start/resume deltas take a block or two to run; a rate report
+     * arriving in that window must not look like a dead osc. */
+    const bool settling =
+        (now_us - s_dj_start_us[deck]) < DJ_START_SETTLE_US;
+    if (!s_dj_playing[deck] || (!audible && !settling)) {
+        /* Paced: a deck that keeps falling silent would otherwise restart on
+         * every 20 Hz rate report, which is itself a stream of clicks. */
         if (now_us - s_dj_last_retrigger_us[deck] < DJ_DECK_RETRIGGER_MIN_US) return;
         s_dj_last_retrigger_us[deck] = now_us;
-        printf("[DJDBG] d%u re-trigger rate=%d\n", deck, (int)speed);
-        amy_bridge_dj_transport(deck, true);
-        dj_apply_rate(deck, speed);
-        s_dj_rate_permille[deck] = speed;
+        if (!s_dj_playing[deck] && audible) {
+            /* Parked deck, osc still alive: resume in place.  A full
+             * transport() reset clicked and its synchronous SD prime stalled
+             * the render task for tens of ms (and raced its stream buffer). */
+            printf("[DJDBG] d%u resume rate=%d\n", deck, (int)speed);
+            dj_deck_resume(deck, speed);
+        } else {
+            printf("[DJDBG] d%u re-trigger rate=%d\n", deck, (int)speed);
+            amy_bridge_dj_transport(deck, true);
+            s_dj_trim_permille[deck] = 0;
+            s_dj_last_trim_us[deck] = 0;
+            s_dj_rate_permille[deck] = speed;
+            dj_apply_rate(deck, speed);
+        }
         return;
     }
     if (speed != s_dj_rate_permille[deck]) {
         s_dj_rate_permille[deck] = speed;
-        dj_apply_rate(deck, speed);
+        dj_apply_trimmed_rate(deck);
     }
 }
 
@@ -2852,6 +2959,12 @@ void amy_bridge_dj_set_rate(uint8_t deck, int16_t rate_permille)
 void amy_bridge_dj_apply_position(uint8_t deck, int32_t delta_centidegrees)
 {
     if (deck >= DJ_DECK_COUNT || !s_dj_loaded[deck] || delta_centidegrees == 0) return;
+    /* The stream only follows the platter while the deck is live.  A parked
+     * deck (paused, or settled after a scratch) holds its play head: platter
+     * travel reported in that state must not become a seek, or the first
+     * block after resume jumps to a stale "expected" frame (a pop, and the
+     * seek can stall the render task behind an SD prefetch). */
+    if (!s_dj_playing[deck]) return;
 
     uint32_t current = 0, total = 0, sample_rate = 0;
     uint16_t preset = sd_card_get_wav_preset(deck);
@@ -2916,30 +3029,29 @@ void amy_bridge_dj_apply_position(uint8_t deck, int32_t delta_centidegrees)
         return;
     }
 
-    if (error < 0) error = -error;
-    if (error < (int64_t)(sample_rate / DJ_POS_CORRECT_DIVISOR)) {
-        dj_debug_log(deck, esp_timer_get_time(), delta_centidegrees, expected,
+    /* Correct position error by trimming the playback rate rather than by
+     * seeking.  A seek is a step in the waveform (heard as a pop) and, when
+     * it lands outside the buffered chunk, puts a synchronous SD read on the
+     * render task — heard as a crackle and reported as a slow block.  A trim
+     * of a few tenths of a percent is inaudible and closes the error over
+     * about a second; no SD access, no discontinuity. */
+    int64_t now_us = esp_timer_get_time();
+    if (now_us - s_dj_last_trim_us[deck] < DJ_POS_TRIM_INTERVAL_US) {
+        dj_debug_log(deck, now_us, delta_centidegrees, expected,
                      current, sample_rate);
         return;
     }
-    /* One correction at a time: a persistent bias would otherwise re-fire on
-     * every report (Board A sends travel every 2 ms on the fast shaft path,
-     * 50 ms on the legacy one) and chop the audio. */
-    int64_t now_seek_us = esp_timer_get_time();
-    if (now_seek_us - s_dj_last_seek_us[deck] < DJ_POS_SEEK_MIN_INTERVAL_US) {
-        dj_debug_log(deck, now_seek_us, delta_centidegrees, expected,
-                     current, sample_rate);
-        return;
+    s_dj_last_trim_us[deck] = now_us;
+    int32_t trim = (int32_t)lroundf((float)error * DJ_POS_TRIM_GAIN);
+    if (trim > DJ_POS_TRIM_MAX_PERMILLE) trim = DJ_POS_TRIM_MAX_PERMILLE;
+    if (trim < -DJ_POS_TRIM_MAX_PERMILLE) trim = -DJ_POS_TRIM_MAX_PERMILLE;
+    if (labs((long)trim - (long)s_dj_trim_permille[deck]) >= 2) {
+        s_dj_trim_permille[deck] = trim;
+        ++s_dj_dbg_seeks[deck];   /* DJDBG: counts position corrections */
+        dj_apply_trimmed_rate(deck);
     }
-    s_dj_last_seek_us[deck] = now_seek_us;
-    ++s_dj_dbg_seeks[deck];
-    dj_debug_log(deck, now_seek_us, delta_centidegrees, expected,
+    dj_debug_log(deck, now_us, delta_centidegrees, expected,
                  current, sample_rate);
-    pcm_seek_file_preset(preset, (uint32_t)expected);
-    /* Re-anchor on the corrected position so the same bias cannot pull the
-     * next report straight back over the threshold. */
-    s_dj_disc_anchor_frame[deck] = (uint32_t)expected;
-    s_dj_disc_cdeg[deck] = 0.0f;
 }
 
 bool amy_bridge_dj_get_progress(uint8_t deck, uint32_t *current_frame,

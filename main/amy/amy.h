@@ -870,6 +870,13 @@ extern output_sample_type * amy_external_in_block;
 
 int8_t global_init(amy_config_t c);
 void global_deinit();
+void amy_grab_lock();
+void amy_release_lock();
+// Held by the render thread across each block, and around any delta flush
+// (which can free oscs a render in progress is reading); recursive for its
+// owner. Take it before the queue lock.
+void amy_grab_render_lock();
+void amy_release_render_lock();
 void amy_deltas_reset();
 void add_delta_to_queue(struct delta *d, struct delta **queue);
 void amy_add_event_internal(amy_event *e, uint16_t base_osc);
@@ -950,6 +957,15 @@ amy_config_t amy_default_config();
 void amy_clear_event(amy_event *e);
 amy_event amy_default_event();
 uint32_t amy_sysclock();
+uint64_t amy_sysclock64();
+
+// Wrap-relative comparison for the 32-bit millisecond clock. amy_sysclock()
+// rolls over every 2^32 ms (49.7 days), so a plain `now >= then` strands every
+// queued event at the rollover -- and, because the delta queue is time-sorted,
+// misorders a note_off ahead of its own note_on, leaving the note stuck on.
+// Valid as long as the two times are within 2^31 ms (~24.8 days) of each other,
+// which holds for everything AMY schedules.
+#define AMY_TIME_GEQ(a, b)  ((int32_t)((uint32_t)(a) - (uint32_t)(b)) >= 0)
 int amy_get_output_buffer(output_sample_type * samples);
 int amy_get_input_buffer(output_sample_type * samples);
 void amy_set_external_input_buffer(output_sample_type * samples);
@@ -1136,6 +1152,7 @@ int pcm_seek_file_preset(uint16_t preset_number, uint32_t frame);
 /** Fill the forward stream buffer at `frame` before playback starts (call
  *  from the transport command, never from the audio task). */
 int pcm_prime_file_stream(uint16_t preset_number, uint32_t frame);
+bool pcm_file_stream_covers(uint16_t preset_number, uint32_t frame);
 int pcm_set_file_direction(uint16_t preset_number, int8_t direction);
 /** Longest backward refill stall seen (us) — sets the minimum I2S ring depth. */
 int64_t pcm_reverse_refill_max_us(void);

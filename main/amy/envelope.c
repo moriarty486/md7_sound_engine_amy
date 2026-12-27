@@ -100,8 +100,11 @@ SAMPLE compute_breakpoint_scale(uint16_t osc, uint8_t bp_set, uint16_t sample_of
         }
         if(found < 0) {
             // We didn't find anything, so we are in sustain.
-            found = bp_r - 1; // segment before release defines sustain
-            scale = F2S(synth[osc]->breakpoint_values[bp_set][found]);
+            if (bp_r > 0) {
+                found = bp_r - 1; // segment before release defines sustain
+                scale = F2S(synth[osc]->breakpoint_values[bp_set][found]);
+            }
+            // If bp_r == 0 (release-only envelope), sustain holds at default scale (1.0).
             synth[osc]->last_scale[bp_set] = scale;
             //printf("env: time %lld bpset %d seg %d SUSTAIN %f\n", amy_global.total_blocks*AMY_BLOCK_SIZE, bp_set, found, S2F(scale));
             //return scale;
@@ -166,8 +169,12 @@ SAMPLE compute_breakpoint_scale(uint16_t osc, uint8_t bp_set, uint16_t sample_of
 #define MIN_LEVEL_S 4.25
 #define ATTACK_RANGE_S 9.375
 #define MAP_ATTACK_LEVEL_S(level) (1 - MAX(level - MIN_LEVEL_S, 0) / ATTACK_RANGE_S)
-                SAMPLE mapped_current_level = F2S(MAP_ATTACK_LEVEL_S(LINEAR_SAMP_TO_DX7_LEVEL(v0)));
-                SAMPLE mapped_target_level = F2S(MAP_ATTACK_LEVEL_S(LINEAR_SAMP_TO_DX7_LEVEL(v1)));
+                // MAP_ATTACK_LEVEL_S reaches zero (and goes negative) once the
+                // DX7 level passes 13.625, which a breakpoint value above ~2.37
+                // does. log2_lut needs a positive argument, so floor these the
+                // same way v0/v1 are floored in the decay branch below.
+                SAMPLE mapped_current_level = MAX(F2S(MAP_ATTACK_LEVEL_S(LINEAR_SAMP_TO_DX7_LEVEL(v0))), F2S(BREAKPOINT_EPS));
+                SAMPLE mapped_target_level = MAX(F2S(MAP_ATTACK_LEVEL_S(LINEAR_SAMP_TO_DX7_LEVEL(v1))), F2S(BREAKPOINT_EPS));
                 float t_const = (t1 - t0) / S2F(log2_lut(mapped_current_level) - log2_lut(mapped_target_level));
                 float my_t0 = -t_const * S2F(log2_lut(mapped_current_level));
                 // This is the magic equation that shapes the DX7 attack envelopes.

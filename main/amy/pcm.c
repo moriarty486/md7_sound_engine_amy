@@ -46,7 +46,7 @@ typedef struct {
     /* Reversed read-ahead chunk for back-scrubbing, held in sample_ram.  A
      * backward reposition on the SD card costs ~28 ms here whatever the
      * length, so one read-and-flip of the chunk serves many blocks:
-     * sample_ram[0] is source frame rev_hi-1.  Unused playing forward. */
+     * sample_ram[0] is source frame rev_hi.  Unused playing forward. */
     uint32_t rev_hi;
     uint32_t rev_frames;
     bool rev_valid;
@@ -436,9 +436,7 @@ static uint32_t fill_sample_from_file_at(memorypcm_preset_t *preset_p,
 /* Flip a freshly-read window in place so that playing it forward walks
  * backwards through the file.  Reverse playback still uses a positive step,
  * which is why the direction lives in the buffer order, not in the phase. */
-static void reverse_file_buffer(memorypcm_preset_t *preset_p, uint32_t frames) {
-    int16_t *ram = preset_p->sample_ram;
-    uint8_t channels = preset_p->channels;
+static void reverse_file_buffer_at(int16_t *ram, uint8_t channels, uint32_t frames) {
     if (ram == NULL || channels == 0) return;
     for (uint32_t i = 0, j = frames; i < j; ++i) {
         --j;
@@ -601,6 +599,10 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
             int32_t direction = atomic_load_explicit(&preset->file_direction,
                                                      memory_order_acquire);
             bool reverse = direction < 0;
+            /* Sub-frame offset of the play head at the start of this block.
+             * Must be taken before the position below advances by played_f,
+             * otherwise the block renders from where it will end. */
+            const float block_start_frac = preset->play_frac;
             /* The phase step stays positive either way: reverse playback reads
              * the window *before* the play head, flips it in RAM, and walks it
              * forward, so the audio comes out time-reversed. */
@@ -618,32 +620,57 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                 frames_needed = max_frames;
             }
             bool reached_start = false;
+            /* Sub-frame phase offset (in frames) at which the render loop
+             * starts, relative to block_data. */
+            float block_phase_frames = block_start_frac;
             if (reverse) {
+                /* The reverse window lives in the half fwd_base points at (the
+                 * forward play half).  pcm_service_prefetch() always writes
+                 * the OTHER half, so a prefetch that was in flight when the
+                 * direction flipped cannot overwrite audio this path is
+                 * reading.  (It used to write sample_ram+0, which is where
+                 * this window lived whenever fwd_base was 1 — each such
+                 * collision was heard as a burst of noise.) */
+                int16_t *rev_buf = preset->sample_ram +
+                    (size_t)(preset->fwd_base * PCM_FWD_HALF_FRAMES) *
+                        preset->channels;
                 pcm_note_scrub_event(preset, esp_timer_get_time());
                 uint32_t here = atomic_load_explicit(&preset->current_frame,
                                                      memory_order_acquire);
-                /* Refill only when this block would run off the bottom of the
-                 * chunk: that keeps the expensive backward read to ~3 per
-                 * second instead of one per 5 ms block. */
-                bool have = preset->rev_valid && here <= preset->rev_hi &&
+                /* The cursor is the position of the next sample to output
+                 * (here + block_start_frac), same as forward.  Walking it
+                 * backwards needs the window to reach one frame above `here`,
+                 * so rev_hi is the source frame held at rev_buf[0] (normally
+                 * here + 1) and the phase carries the fraction.  Without that
+                 * carry each block landed on a whole frame, so every block
+                 * boundary was off by up to a frame — a steady spray of clicks
+                 * while scrubbing and at the forward/reverse turnaround. */
+                bool have = preset->rev_valid && preset->rev_hi >= here + 1 &&
                             (preset->rev_hi - here) + frames_needed <= preset->rev_frames;
                 if (!have) {
                     const int64_t refill_t0 = esp_timer_get_time();
-                    uint32_t want = here < PCM_REVERSE_REFILL_FRAMES
-                                        ? here : PCM_REVERSE_REFILL_FRAMES;
-                    uint32_t rstart = here - want;
-                    uint32_t byte_pos = rstart * pcm_bytes_per_frame(preset);
+                    const uint32_t bytes_per_frame = pcm_bytes_per_frame(preset);
+                    const uint32_t total_frames = bytes_per_frame
+                        ? preset->file_data_bytes / bytes_per_frame : 0;
+                    uint32_t hi_excl = here + 2;
+                    if (total_frames > 0 && hi_excl > total_frames) {
+                        hi_excl = total_frames;
+                    }
+                    uint32_t want = hi_excl < PCM_REVERSE_REFILL_FRAMES
+                                        ? hi_excl : PCM_REVERSE_REFILL_FRAMES;
+                    uint32_t rstart = hi_excl - want;
+                    uint32_t byte_pos = rstart * bytes_per_frame;
                     pcm_file_lock();
                     amy_global.config.amy_external_fseek_hook(
                         preset->file_handle, preset->file_data_offset + byte_pos);
                     preset->file_bytes_remaining = preset->file_data_bytes - byte_pos;
-                    uint32_t got = fill_sample_from_file(preset, want);
+                    uint32_t got = fill_sample_from_file_at(preset, rev_buf, want);
                     pcm_file_unlock();
-                    reverse_file_buffer(preset, got);
+                    reverse_file_buffer_at(rev_buf, preset->channels, got);
                     preset->fwd_valid = false;   /* buffer now holds reversed audio */
                     preset->pf_state = PCM_PF_IDLE;
                     ++preset->pf_gen;
-                    preset->rev_hi = here;
+                    preset->rev_hi = hi_excl - 1;   /* frame held at rev_buf[0] */
                     preset->rev_frames = got;
                     preset->rev_valid = (got > 0);
                     const int64_t refill_dt = esp_timer_get_time() - refill_t0;
@@ -651,18 +678,28 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                         s_rev_refill_max_us = refill_dt;
                     }
                 }
-                uint32_t off = preset->rev_hi - here;
-                uint32_t avail = preset->rev_frames - off;
+                float phase_off = (float)((int32_t)preset->rev_hi - (int32_t)here) -
+                                  block_start_frac;
+                if (phase_off < 0.0f) phase_off = 0.0f;
+                uint32_t win_idx = (uint32_t)phase_off;
+                if (win_idx > preset->rev_frames) win_idx = preset->rev_frames;
+                block_phase_frames = phase_off - (float)win_idx;
+                uint32_t avail = preset->rev_frames - win_idx;
                 sample_length = frames_needed < avail ? frames_needed : avail;
-                block_data = preset->sample_ram + (size_t)off * preset->channels;
+                block_data = rev_buf + (size_t)win_idx * preset->channels;
                 if (played_f > (float)sample_length) played_f = (float)sample_length;
-                preset->play_frac += played_f;
-                uint32_t played = (uint32_t)preset->play_frac;
-                preset->play_frac -= (float)played;
-                uint32_t next_here = here > played ? here - played : 0;
+                float next_pos = (float)here + block_start_frac - played_f;
+                uint32_t next_here;
+                if (next_pos <= 0.0f) {
+                    next_here = 0;
+                    preset->play_frac = 0.0f;
+                } else {
+                    next_here = (uint32_t)next_pos;
+                    preset->play_frac = next_pos - (float)next_here;
+                }
                 atomic_store_explicit(&preset->current_frame, next_here,
                                       memory_order_release);
-                reached_start = (next_here == 0);
+                reached_start = (next_pos <= 0.0f);
                 /* Ran out of audio at the top of the file: the last chunk is
                  * shorter than one block.  Hold silence instead of ending the
                  * note, or the DJ layer re-triggers it every rate update. */
@@ -699,6 +736,14 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                         preset->fwd_frames = preset->pf_frames;
                         preset->fwd_valid = preset->pf_frames > 0;
                         preset->pf_state = PCM_PF_IDLE;
+                    } else if (frames_per_output < 0.0005f) {
+                        /* The deck is parked (frozen read head).  Hold silent
+                         * instead of touching the card for a block that plays
+                         * a few thousandths of a frame: that read runs on the
+                         * render task and showed up as an over-budget block
+                         * while nothing was even audible.  A resume checks
+                         * pcm_file_stream_covers() and primes if needed. */
+                        silent_hold = true;
                     } else {
                         /* No usable prefetch (first block, a seek, or the
                          * reader fell behind): read synchronously.  Small on
@@ -818,12 +863,13 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                 // reached end of file (or, playing in reverse, the start)
                 synth[osc]->status = SYNTH_OFF;
             }
-            /* Seed the phase with the sub-frame position carried in
-             * play_frac so this block starts exactly where the previous
-             * block's timeline ended.  Resetting to 0 lost the carry and
-             * the integer position catch-up then skipped ~1 source frame
-             * every few blocks — a gritty rattle at low sample rates. */
-            synth[osc]->phase = reverse ? 0 : F2P(preset->play_frac / pcm_scale);
+            /* Seed the phase with the carried sub-frame position so this
+             * block starts exactly where the previous block's timeline ended
+             * (both directions, and across a direction flip).  Starting from
+             * 0 lost the carry, and the integer position catch-up then
+             * skipped ~1 source frame every few blocks — a gritty rattle at
+             * low sample rates and a click on every scratch turnaround. */
+            synth[osc]->phase = F2P(block_phase_frames / pcm_scale);
         }
         if (silent_hold) {
             return 0;
@@ -833,7 +879,12 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
             return 0;
         }
 
-        SAMPLE amp = F2S(msynth[osc]->amp);
+        // msynth amp is the envelope at the end of this block, last_amp where
+        // the previous block ended; ramp between them across the block, as
+        // render_lut does, so an envelope change is a slope rather than a
+        // once-per-block step in the gain.
+        SAMPLE amp = F2S(msynth[osc]->last_amp);
+        SAMPLE amp_step = SHIFTR(F2S(msynth[osc]->amp) - amp, BLOCK_SIZE_BITS);
         PHASOR step = F2P((playback_freq / (float)AMY_SAMPLE_RATE) / pcm_scale);
         const LUTSAMPLE* table = block_data;
         uint32_t base_index = INT_OF_P(synth[osc]->phase, pcm_bits);
@@ -847,6 +898,7 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                     synth[osc]->status = SYNTH_OFF;
                 }
                 buf[i] = 0;
+                amp += amp_step;
                 continue;
             }
             if (preset->channels == 2) {
@@ -895,10 +947,13 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                 }
             }
             SAMPLE value = buf[i] + MUL4_SS(amp, sample);
+            amp += amp_step;
             buf[i] = value;   
             if (value < 0) value = -value;
             if (value > max_value) max_value = value;  
         }
+        // Remember last_amp, as the other osc renderers do.
+        msynth[osc]->last_amp = msynth[osc]->amp;
         //printf("render_pcm: osc %d preset %d len %d base_ix %d phase %f step %f tablestep %f amp %f\n",
         //       osc, synth[osc]->preset, preset->length, base_index, P2F(synth[osc]->phase), P2F(step), (1 << PCM_INDEX_BITS) * P2F(step), S2F(msynth[osc]->amp));
         return max_value; 
@@ -1030,6 +1085,19 @@ int pcm_seek_file_preset(uint16_t preset_number, uint32_t frame)
     return 1;
 }
 
+/* True if the forward read-ahead chunk already holds `frame` with enough
+ * room for a block at any deck rate (used to decide whether a resume needs a
+ * synchronous prime).  A reversed window does not count. */
+bool pcm_file_stream_covers(uint16_t preset_number, uint32_t frame)
+{
+    memorypcm_preset_t *preset = get_preset_for_preset_number(preset_number, NULL);
+    if (!preset || preset->type != AMY_PCM_TYPE_FILE || preset->channels == 0) return false;
+    if (atomic_load_explicit(&preset->file_direction, memory_order_acquire) < 0) return false;
+    if (!preset->fwd_valid || preset->sample_ram == NULL) return false;
+    if (frame < preset->fwd_start) return false;
+    return (frame - preset->fwd_start) + 1024U <= preset->fwd_frames;
+}
+
 /* Prime the forward half-buffer at `frame` before the deck is started.  Called
  * from the transport command (not from the audio task): without it the first
  * blocks of every play have no chunk and do synchronous SD reads inside the
@@ -1078,8 +1146,17 @@ int pcm_set_file_direction(uint16_t preset_number, int8_t direction)
 {
     memorypcm_preset_t *preset = get_preset_for_preset_number(preset_number, NULL);
     if (!preset || preset->type != AMY_PCM_TYPE_FILE) return 0;
-    atomic_store_explicit(&preset->file_direction, direction < 0 ? -1 : 1,
-                          memory_order_release);
+    const int8_t new_dir = direction < 0 ? -1 : 1;
+    const int8_t old_dir = atomic_load_explicit(&preset->file_direction,
+                                                memory_order_acquire);
+    atomic_store_explicit(&preset->file_direction, new_dir, memory_order_release);
+    if (old_dir < 0 && new_dir > 0) {
+        /* Scratching is over: let the forward prefetch start at once instead
+         * of waiting out the scrub calm-down, which left forward playback
+         * running on synchronous 1024-frame fallback reads for 750 ms. */
+        preset->scrub_event_us = 0;
+        preset->scrub_prev_event_us = 0;
+    }
     return 1;
 }
 
