@@ -2879,8 +2879,11 @@ static void dj_deck_resume(uint8_t deck, int16_t rate_permille)
         /* A pause keeps the forward chunk valid, so this is usually a no-op.
          * Resuming after a reverse scrub does not: prime the forward half
          * here, while the deck is still silent, instead of letting the render
-         * task discover it with synchronous SD reads (tens of ms each). */
-        if (!pcm_file_stream_covers(preset, current)) {
+         * task discover it with synchronous SD reads (tens of ms each).  A
+         * reverse resume has no forward chunk to prime — its render path
+         * fetches a reversed window on the block after the resume. */
+        if (s_dj_direction[deck] > 0 &&
+            !pcm_file_stream_covers(preset, current)) {
             pcm_prime_file_stream(preset, current);
         }
     }

@@ -63,6 +63,7 @@ typedef struct {
     uint32_t pf_frames;
     uint32_t pf_want;
     volatile int pf_state;  /* PCM_PF_* */
+    volatile int8_t pf_dir; /* request direction: +1 forward, -1 reverse */
     /* Bumped whenever a pending prefetch is invalidated (seek, direction
      * change).  A read that was already in flight when it happened must not
      * be published as ready — it may have been written into a half that the
@@ -213,15 +214,6 @@ void pcm_deinit() {
  * (see render_pcm()). */
 #define PCM_STREAM_BUFFER_FRAMES (AMY_BLOCK_SIZE * 64)
 
-/* Frames pulled per backward reposition.  This read stays on the render task
- * (a scratch reverses direction too often for a prefetch to survive), so the
- * ceiling is the I2S ring, not throughput: 8 blocks reads in ~5-6 ms, and a
- * platter reversal that lands right after a refill costs at most two of them
- * (~12 ms) inside a 53 ms ring.  Bigger chunks (16 blocks measured 22 ms,
- * 32 blocks 41 ms) did not fit that budget and starved the DAC while
- * scratching. */
-#define PCM_REVERSE_REFILL_FRAMES (AMY_BLOCK_SIZE * 8)
-
 /* Forward streaming treats the same buffer as two halves: one is played while
  * the other is refilled by pcm_service_prefetch() from its own task.
  *
@@ -244,6 +236,20 @@ void pcm_deinit() {
  * is already in flight. */
 #define PCM_FWD_FALLBACK_FRAMES (AMY_BLOCK_SIZE * 4)
 #define PCM_FWD_PLAY_FRAMES (PCM_FWD_HALF_FRAMES - PCM_FWD_OVERLAP_FRAMES)
+/* Reverse streaming uses the same two halves as a double buffer: one plays
+ * the current reversed chunk while pcm_service_prefetch() fills the other
+ * half with the next lower chunk.  A chunk is a full half (32 blocks =
+ * 186 ms at 1x, 74 ms at the 2.5x reverse ceiling), so even a worst-case
+ * 40 ms SD seek+read fits inside the playback time of the chunk it
+ * overlaps.  The 8-block chunks this replaces had to be refilled every
+ * ~17 ms at 2.5x and did the read synchronously on the audio task (measured
+ * 23-25 ms per read), starving the DAC to ~103 blocks/s against the ideal
+ * 187.5 — the popping heard on fast back-spins. */
+#define PCM_REVERSE_CHUNK_FRAMES PCM_FWD_HALF_FRAMES
+#define PCM_REVERSE_OVERLAP_FRAMES (AMY_BLOCK_SIZE * 4)
+/* Short bridging read while an in-flight reverse prefetch finishes (it runs
+ * on the audio task, so it stays short). */
+#define PCM_REVERSE_FALLBACK_FRAMES (AMY_BLOCK_SIZE * 8)
 #define PCM_PF_IDLE    0
 #define PCM_PF_REQUEST 1
 #define PCM_PF_READY   2
@@ -474,6 +480,7 @@ bool pcm_service_prefetch(void)
             continue;
         }
         const uint32_t gen = preset->pf_gen;
+        const int8_t dir = preset->pf_dir;
 
         const uint32_t bytes_per_frame = pcm_bytes_per_frame(preset);
         const uint32_t total_frames = preset->file_data_bytes / bytes_per_frame;
@@ -518,6 +525,11 @@ bool pcm_service_prefetch(void)
         if (gen != preset->pf_gen) {
             preset->pf_state = PCM_PF_IDLE;   /* cancelled while reading */
             return true;
+        }
+        if (dir < 0 && got > 0) {
+            /* Back-scrub read-ahead: flip the window so playing it forward
+             * walks the file backwards (see render_pcm()). */
+            reverse_file_buffer_at(dest, (uint8_t)preset->channels, got);
         }
         preset->pf_frames = got;
         preset->pf_state = PCM_PF_READY;
@@ -581,6 +593,7 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                         (preset->pf_state == PCM_PF_READY
                              ? preset->pf_frames : preset->pf_want);
                     const bool in_prefetch =
+                        preset->pf_dir > 0 &&
                         (preset->pf_state == PCM_PF_REQUEST ||
                          preset->pf_state == PCM_PF_READY) &&
                         frame >= preset->pf_start && frame < pf_end;
@@ -631,12 +644,12 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                  * reading.  (It used to write sample_ram+0, which is where
                  * this window lived whenever fwd_base was 1 — each such
                  * collision was heard as a burst of noise.) */
-                int16_t *rev_buf = preset->sample_ram +
-                    (size_t)(preset->fwd_base * PCM_FWD_HALF_FRAMES) *
-                        preset->channels;
                 pcm_note_scrub_event(preset, esp_timer_get_time());
                 uint32_t here = atomic_load_explicit(&preset->current_frame,
                                                      memory_order_acquire);
+                const uint32_t bytes_per_frame = pcm_bytes_per_frame(preset);
+                const uint32_t total_frames = bytes_per_frame
+                    ? preset->file_data_bytes / bytes_per_frame : 0;
                 /* The cursor is the position of the next sample to output
                  * (here + block_start_frac), same as forward.  Walking it
                  * backwards needs the window to reach one frame above `here`,
@@ -647,35 +660,93 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                  * while scrubbing and at the forward/reverse turnaround. */
                 bool have = preset->rev_valid && preset->rev_hi >= here + 1 &&
                             (preset->rev_hi - here) + frames_needed <= preset->rev_frames;
+                if (!have && preset->pf_state == PCM_PF_READY &&
+                    preset->pf_dir < 0 && preset->pf_frames > 0) {
+                    /* Adopt the other half the prefetch task filled with the
+                     * next lower chunk (already reversed). */
+                    const uint32_t pf_top =
+                        preset->pf_start + preset->pf_frames - 1;
+                    if (pf_top >= here + 1 &&
+                        (pf_top - here) + frames_needed <= preset->pf_frames) {
+                        preset->fwd_base ^= 1;
+                        preset->rev_hi = pf_top;
+                        preset->rev_frames = preset->pf_frames;
+                        preset->rev_valid = true;
+                        preset->pf_state = PCM_PF_IDLE;
+                        have = true;
+                    }
+                }
                 if (!have) {
+                    /* A reverse prefetch already in flight for the next lower
+                     * chunk will cover this block once it lands: bridge with a
+                     * short synchronous read and leave it running.  Cancelling
+                     * it here livelocked the reader (every cancel started a new
+                     * 32 KB request while the cancelled one still held the SD
+                     * card) and starved the DAC far worse than the wait. */
+                    const bool pf_bridging =
+                        preset->pf_state == PCM_PF_REQUEST &&
+                        preset->pf_dir < 0 && preset->pf_want > 0 &&
+                        preset->pf_start + preset->pf_want - 1 >= here + 1 &&
+                        (preset->pf_start + preset->pf_want - 1 - here) +
+                            frames_needed <= preset->pf_want;
+                    int16_t *fill_buf = preset->sample_ram +
+                        (size_t)(preset->fwd_base * PCM_FWD_HALF_FRAMES) *
+                            preset->channels;
                     const int64_t refill_t0 = esp_timer_get_time();
-                    const uint32_t bytes_per_frame = pcm_bytes_per_frame(preset);
-                    const uint32_t total_frames = bytes_per_frame
-                        ? preset->file_data_bytes / bytes_per_frame : 0;
                     uint32_t hi_excl = here + 2;
                     if (total_frames > 0 && hi_excl > total_frames) {
                         hi_excl = total_frames;
                     }
-                    uint32_t want = hi_excl < PCM_REVERSE_REFILL_FRAMES
-                                        ? hi_excl : PCM_REVERSE_REFILL_FRAMES;
+                    /* Without a useful prefetch in flight, read a full chunk
+                     * here so the next request gets the whole chunk's playback
+                     * time to complete. */
+                    const uint32_t fb_frames = pf_bridging
+                        ? PCM_REVERSE_FALLBACK_FRAMES
+                        : PCM_REVERSE_CHUNK_FRAMES;
+                    uint32_t want = hi_excl < fb_frames ? hi_excl : fb_frames;
                     uint32_t rstart = hi_excl - want;
                     uint32_t byte_pos = rstart * bytes_per_frame;
+                    if (!pf_bridging) {
+                        preset->pf_state = PCM_PF_IDLE;
+                        ++preset->pf_gen;
+                    }
                     pcm_file_lock();
                     amy_global.config.amy_external_fseek_hook(
                         preset->file_handle, preset->file_data_offset + byte_pos);
                     preset->file_bytes_remaining = preset->file_data_bytes - byte_pos;
-                    uint32_t got = fill_sample_from_file_at(preset, rev_buf, want);
+                    uint32_t got = fill_sample_from_file_at(preset, fill_buf, want);
                     pcm_file_unlock();
-                    reverse_file_buffer_at(rev_buf, preset->channels, got);
+                    reverse_file_buffer_at(fill_buf, preset->channels, got);
                     preset->fwd_valid = false;   /* buffer now holds reversed audio */
-                    preset->pf_state = PCM_PF_IDLE;
-                    ++preset->pf_gen;
                     preset->rev_hi = hi_excl - 1;   /* frame held at rev_buf[0] */
                     preset->rev_frames = got;
                     preset->rev_valid = (got > 0);
                     const int64_t refill_dt = esp_timer_get_time() - refill_t0;
                     if (refill_dt > s_rev_refill_max_us) {
                         s_rev_refill_max_us = refill_dt;
+                    }
+                }
+                int16_t *rev_buf = preset->sample_ram +
+                    (size_t)(preset->fwd_base * PCM_FWD_HALF_FRAMES) *
+                        preset->channels;
+                /* Fill the other half with the next lower chunk right away:
+                 * the whole overlap-reduced chunk is the read window. */
+                if (preset->rev_valid && preset->rev_frames > 0 &&
+                    preset->pf_state == PCM_PF_IDLE) {
+                    const uint32_t low =
+                        (preset->rev_hi + 1 >= preset->rev_frames)
+                            ? (preset->rev_hi + 1 - preset->rev_frames) : 0;
+                    if (low > 0) {
+                        uint32_t top = low + PCM_REVERSE_OVERLAP_FRAMES;
+                        if (total_frames > 0 && top >= total_frames) {
+                            top = total_frames - 1;
+                        }
+                        uint32_t want = PCM_REVERSE_CHUNK_FRAMES;
+                        if (want > top + 1) want = top + 1;
+                        preset->pf_start = top + 1 - want;
+                        preset->pf_want = want;
+                        preset->pf_dir = -1;
+                        preset->pf_state = PCM_PF_REQUEST;
                     }
                 }
                 float phase_off = (float)((int32_t)preset->rev_hi - (int32_t)here) -
@@ -727,6 +798,7 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                      * block, always lands inside the next chunk instead of a
                      * few frames past its start. */
                     if (preset->pf_state == PCM_PF_READY &&
+                        preset->pf_dir > 0 &&
                         start >= preset->pf_start &&
                         start + frames_needed <=
                             preset->pf_start + preset->pf_frames) {
@@ -763,6 +835,7 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                          * the head has left the window's end. */
                         const bool pf_still_ahead =
                             preset->pf_state == PCM_PF_REQUEST &&
+                            preset->pf_dir > 0 &&
                             preset->pf_start <= start + PCM_FWD_HALF_FRAMES &&
                             start < preset->pf_start + preset->pf_want;
                         if (!pf_still_ahead) {
@@ -855,6 +928,7 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                         }
                         preset->pf_start = next;
                         preset->pf_want = want;
+                        preset->pf_dir = 1;
                         preset->pf_state = PCM_PF_REQUEST;
                     }
                 }
@@ -1050,6 +1124,7 @@ int pcm_load_file() {
     memory_preset->pf_frames = 0;
     memory_preset->pf_want = 0;
     memory_preset->pf_state = PCM_PF_IDLE;
+    memory_preset->pf_dir = 1;
     memory_preset->pf_gen = 0;
     memory_preset->scrub_event_us = 0;
     memory_preset->scrub_prev_event_us = 0;
@@ -1117,6 +1192,7 @@ int pcm_prime_file_stream(uint16_t preset_number, uint32_t frame)
     /* Drop any prefetch left over from the previous run.  A read already in
      * flight writes the other half and its generation check discards it. */
     preset->pf_state = PCM_PF_IDLE;
+    preset->pf_dir = 1;
     ++preset->pf_gen;
     uint32_t want = PCM_FWD_HALF_FRAMES;
     if (want > total_frames - frame) want = total_frames - frame;
@@ -1150,6 +1226,15 @@ int pcm_set_file_direction(uint16_t preset_number, int8_t direction)
     const int8_t old_dir = atomic_load_explicit(&preset->file_direction,
                                                 memory_order_acquire);
     atomic_store_explicit(&preset->file_direction, new_dir, memory_order_release);
+    if (new_dir != old_dir) {
+        /* The read-ahead belongs to the old direction and the play half holds
+         * the other direction's samples: drop both and cancel any prefetch in
+         * flight (its generation check discards the result). */
+        preset->fwd_valid = false;
+        preset->rev_valid = false;
+        preset->pf_state = PCM_PF_IDLE;
+        ++preset->pf_gen;
+    }
     if (old_dir < 0 && new_dir > 0) {
         /* Scratching is over: let the forward prefetch start at once instead
          * of waiting out the scrub calm-down, which left forward playback
