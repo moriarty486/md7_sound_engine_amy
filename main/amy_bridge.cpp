@@ -485,10 +485,10 @@ static bool s_dj_disc_anchor_pending[DJ_DECK_COUNT];
  * grittier near the ceiling. */
 #define DJ_RATE_MAX_PERMILLE 3000
 /* Gain ramp on the two transport edges.  reset_osc drops the deck's gain to
- * zero in a single sample, which is the pop heard after a scrubbed disc has
- * been still for Board A's TT_STOP_DWELL_US (it sends rate 0 then) and again
- * on every re-trigger after that.  Fading out and ramping back in removes
- * both discontinuities. */
+ * zero in a single sample, which is the pop heard when a scrubbed disc parks
+ * after the stop dwell (DJ_STOP_DWELL_US, the policy sends rate 0 then) and
+ * again on every re-trigger after that.  Fading out and ramping back in
+ * removes both discontinuities. */
 #define DJ_STOP_FADE_MS  12
 #define DJ_START_FADE_MS  5
 /* Reverse is capped lower on purpose.  Forward playback reads forward in small
@@ -501,10 +501,33 @@ static bool s_dj_disc_anchor_pending[DJ_DECK_COUNT];
 /* Restarting a silent deck used to share that 200 ms gate, which put up to a
  * fifth of a second between a nudge and the audio coming back — the "big
  * delay" felt when scratching.  The gate existed because a deck that keeps
- * falling silent would otherwise restart on every rate report and click; Board
- * A now holds the transport up through a zero crossing (TT_STOP_DWELL_US), so
- * that failure mode is gone and this can track the platter again. */
+ * falling silent would otherwise restart on every rate report and click; the
+ * platter policy now holds the transport up through a zero crossing
+ * (DJ_STOP_DWELL_US), so that failure mode is gone and this can track the
+ * platter again. */
 #define DJ_DECK_RETRIGGER_MIN_US     40000
+
+/* ── Platter-follow policy (fed by CMD_DJ_SHAFT) ─────────────────────
+ * Board A relays Board B's raw platter angle + observer rate every ~2 ms
+ * while the platter is in control of the deck; everything between "how fast
+ * the disc turns" and "what the deck plays" lives here: velocity blend,
+ * deg/s → permille, the stop dwell/crawl, and the disc travel handed to the
+ * position servo.  (It used to be split across Board A's relay and this
+ * board's rate/position handlers, which is where the double hysteresis,
+ * crawl hack and coastal direction flips came from.) */
+#define DJ_NOMINAL_DEG_S        200.0f   /* 33 1/3 RPM = rate 1000             */
+#define DJ_RATE_ZERO_DEG_S      5.0f     /* below this the disc is "stopped"   */
+#define DJ_STOP_DWELL_US        180000   /* ...until it has been still this long */
+#define DJ_SHAFT_STALE_GAP_US   50000    /* gap whose travel must not be served */
+#define DJ_SHAFT_MAX_STEP_DEG   45.0f    /* larger = discontinuity, re-seed     */
+#define DJ_SHAFT_VEL_TAU_S      0.004f   /* B's observer rate is already clean  */
+#define DJ_RATE_MIN_DELTA_PM    3        /* send rate only on a ≥3‰ change      */
+static float   s_dj_shaft_angle[DJ_DECK_COUNT];    /* last absolute angle (deg) */
+static float   s_dj_shaft_vel[DJ_DECK_COUNT];      /* blended platter speed      */
+static int64_t s_dj_shaft_us[DJ_DECK_COUNT];       /* time of the last frame     */
+static int64_t s_dj_shaft_motion_us[DJ_DECK_COUNT];/* last time |v| reached 5°/s */
+static int     s_dj_shaft_sign[DJ_DECK_COUNT] = { 1, 1 };
+static int16_t s_dj_shaft_rate_pm[DJ_DECK_COUNT];  /* last rate the policy sent  */
 
 /* ── Temporary DJ diagnostics (remove once speed/origination is settled) ──
  * Prints once a second, per deck, what the engine is actually doing:
@@ -2644,6 +2667,12 @@ esp_err_t amy_bridge_dj_load(uint8_t deck, const char *filename)
 
     dj_reset_deck(deck);
     s_dj_loaded[deck] = false;
+    s_dj_shaft_us[deck] = 0;
+    s_dj_shaft_angle[deck] = 0.0f;
+    s_dj_shaft_vel[deck] = 0.0f;
+    s_dj_shaft_motion_us[deck] = 0;
+    s_dj_shaft_sign[deck] = 1;
+    s_dj_shaft_rate_pm[deck] = 0;
     vTaskDelay(pdMS_TO_TICKS(2 * 1000 * AMY_BLOCK_SIZE / AMY_SAMPLE_RATE + 1));
     esp_err_t ret = sd_card_load_dj_wav(filename, deck);
     if (ret != ESP_OK) return ret;
@@ -2878,6 +2907,9 @@ static void dj_deck_resume(uint8_t deck, int16_t rate_permille)
 void amy_bridge_dj_set_rate(uint8_t deck, int16_t rate_permille)
 {
     if (deck >= DJ_DECK_COUNT || !s_dj_loaded[deck]) return;
+    /* Keeps the platter policy's send gate in step with explicit rate
+     * commands too (start/stop/background play). */
+    s_dj_shaft_rate_pm[deck] = rate_permille;
 
     int8_t direction = (rate_permille < 0) ? -1 : 1;
     int16_t speed = (rate_permille < 0) ? (int16_t)(-rate_permille) : rate_permille;
@@ -2947,6 +2979,79 @@ void amy_bridge_dj_set_rate(uint8_t deck, int16_t rate_permille)
     if (speed != s_dj_rate_permille[deck]) {
         s_dj_rate_permille[deck] = speed;
         dj_apply_trimmed_rate(deck);
+    }
+}
+
+/* Raw platter shaft frame relayed from Board B via Board A (CMD_DJ_SHAFT):
+ * absolute angle (degrees) and the FOC observer's rate (deg/s), every ~2 ms
+ * while the platter is in control of the deck.  This is the platter-follow
+ * policy: velocity blend, deg/s → rate, the stop dwell/crawl, and the disc
+ * travel that the position servo turns into file frames. */
+void amy_bridge_dj_shaft(uint8_t deck, float angle_deg, float rate_deg_s)
+{
+    if (deck >= DJ_DECK_COUNT || !s_dj_loaded[deck]) return;
+    const int64_t now_us = esp_timer_get_time();
+    float delta = angle_deg - s_dj_shaft_angle[deck];
+    if (delta > 180.0f) delta -= 360.0f;
+    if (delta < -180.0f) delta += 360.0f;
+    const int64_t dt_us = now_us - s_dj_shaft_us[deck];
+    /* Board A only relays while the platter owns the deck, so a gap means
+     * the platter was doing something else (overlay, browser, spin-up) or
+     * Board B dropped frames: re-seat angle and speed instead of servoing
+     * the travel across it. */
+    const bool stale = (s_dj_shaft_us[deck] == 0) ||
+                       (dt_us > DJ_SHAFT_STALE_GAP_US) ||
+                       (fabsf(delta) > DJ_SHAFT_MAX_STEP_DEG);
+    if (stale) {
+        s_dj_shaft_angle[deck] = angle_deg;
+        s_dj_shaft_us[deck] = now_us;
+        s_dj_shaft_vel[deck] = rate_deg_s;
+        return;
+    }
+    s_dj_shaft_us[deck] = now_us;
+
+    /* Travel: hand the servo whole centidegrees and advance the baseline only
+     * by what was sent, so the sub-0.01° remainder is not lost while the disc
+     * creeps (advancing to the raw angle would leak up to 1 cdeg per frame
+     * and drift a slow drag backwards over time). */
+    int32_t travel = (int32_t)lroundf(delta * 100.0f);
+    if (travel != 0) {
+        s_dj_shaft_angle[deck] += (float)travel / 100.0f;
+        amy_bridge_dj_apply_position(deck, travel);
+    }
+
+    /* Rate: short blend on Board B's own estimate (already filtered). */
+    const float dt = (float)dt_us / 1000000.0f;
+    const float alpha = dt / (dt + DJ_SHAFT_VEL_TAU_S);
+    s_dj_shaft_vel[deck] += alpha * (rate_deg_s - s_dj_shaft_vel[deck]);
+    const float velocity = s_dj_shaft_vel[deck];
+
+    /* Stop case: a nudge that rocks the platter back and forth crosses zero
+     * twice per cycle.  Sending rate 0 on each crossing parks the deck (fade
+     * out, then a soft resume on the next move); while the disc is still "in
+     * motion" (it moved within DJ_STOP_DWELL_US) the rate therefore never
+     * becomes exactly 0 — it is held at a 1 permille crawl in the last
+     * direction, which keeps the transport up and costs 0.1% of an advance.
+     * Once the disc has genuinely settled the deck parks and goes silent. */
+    if (fabsf(velocity) >= DJ_RATE_ZERO_DEG_S) {
+        s_dj_shaft_motion_us[deck] = now_us;
+        s_dj_shaft_sign[deck] = (velocity < 0.0f) ? -1 : 1;
+    }
+    const bool settled = (s_dj_shaft_motion_us[deck] == 0) ||
+        (now_us - s_dj_shaft_motion_us[deck] > DJ_STOP_DWELL_US);
+    long rate = lroundf(velocity / DJ_NOMINAL_DEG_S * 1000.0f);
+    if (rate > DJ_RATE_MAX_PERMILLE) rate = DJ_RATE_MAX_PERMILLE;
+    if (rate < -DJ_RATE_MAX_PERMILLE) rate = -DJ_RATE_MAX_PERMILLE;
+    if (rate == 0 && !settled) rate = s_dj_shaft_sign[deck];
+
+    const int16_t target = (int16_t)rate;
+    /* A 0 <-> non-zero change is always applied: the 3 permille gate would
+     * otherwise swallow the 1 permille crawl that keeps the stream alive, and
+     * the deck would stay parked while the disc crept. */
+    const bool edge = (target == 0) != (s_dj_shaft_rate_pm[deck] == 0);
+    if (edge || labs((long)target - (long)s_dj_shaft_rate_pm[deck]) >= DJ_RATE_MIN_DELTA_PM) {
+        s_dj_shaft_rate_pm[deck] = target;
+        amy_bridge_dj_set_rate(deck, target);
     }
 }
 

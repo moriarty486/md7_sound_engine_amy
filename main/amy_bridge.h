@@ -144,7 +144,13 @@ void amy_bridge_dj_reanchor(uint8_t deck);
 void amy_bridge_dj_set_mix(uint8_t param, uint8_t value);
 void amy_bridge_dj_scrub(uint8_t deck, int16_t delta_centidegrees);
 
-/** Varispeed the deck to follow the platter.
+/** Raw platter shaft report (CMD_DJ_SHAFT): Board B's absolute platter angle
+ *  (degrees) and observer rate (deg/s), relayed by Board A while the platter
+ *  is in control of the deck.  Board C owns the platter-follow policy
+ *  (velocity blend, rate, stop dwell/crawl, travel → position servo). */
+void amy_bridge_dj_shaft(uint8_t deck, float angle_deg, float rate_deg_s);
+
+/** Varispeed the deck to an explicit rate (start/stop/background play).
  *  @param rate_permille  1000 = 33 1/3 RPM (native), negative plays the stream
  *                        backwards, 0 = stop and hold the file position.
  *                        Clamped to +/-2500. */
@@ -152,7 +158,9 @@ void amy_bridge_dj_set_rate(uint8_t deck, int16_t rate_permille);
 
 /** Platter travel since the previous message, in centidegrees (signed).
  *  The audio frame position is servoed onto the accumulated angle (within a
- *  few tens of ms of audio) so forward and reverse retrace the same span. */
+ *  few tens of ms of audio) so forward and reverse retrace the same span.
+ *  Called from amy_bridge_dj_shaft(); kept as a handler for the legacy
+ *  CMD_DJ_POS frame. */
 void amy_bridge_dj_apply_position(uint8_t deck, int32_t delta_centidegrees);
 uint8_t amy_bridge_dj_playing_mask(void);
 bool amy_bridge_dj_get_progress(uint8_t deck, uint32_t *current_frame,
@@ -227,6 +235,7 @@ void amy_bridge_set_step_ticks(uint8_t ticks);
 
 /* ── ES8388 I2C-only init (kept separate from AMY) ── */
 void es8388_init_i2c(void);
+
 
 #ifdef __cplusplus
 }

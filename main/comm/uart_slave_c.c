@@ -1413,6 +1413,15 @@ static void handle_command(const uint8_t *buf, int len)
         }
         break;
 
+    case CMD_DJ_SHAFT:
+        if (len >= 6) {
+            uint16_t angle_cd = (uint16_t)(((uint16_t)buf[2] << 8) | buf[3]);
+            int16_t rate_dd = (int16_t)(((uint16_t)buf[4] << 8) | buf[5]);
+            amy_bridge_dj_shaft(buf[1], (float)angle_cd / 100.0f,
+                                (float)rate_dd / 10.0f);
+        }
+        break;
+
     case CMD_DJ_POS:
         if (len >= 6) {
             int32_t travel = (int32_t)(((uint32_t)buf[2] << 24) |
