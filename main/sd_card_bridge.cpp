@@ -5,6 +5,7 @@
  * using custom pins from pin_config_c.h.
  */
 #include "sd_card_bridge.h"
+#include "esp_attr.h"
 #include "pin_config_c.h"
 #include "esp_log.h"
 #include "esp_err.h"
@@ -654,7 +655,7 @@ esp_err_t sd_card_build_waveform(const char *filename, int8_t *out_min,
                              : WF_MAX_WINDOWS;
     if (n_windows == 0) n_windows = 1;
 
-    static uint8_t wraw[WF_WINDOW_BYTES];
+    static uint8_t wraw[WF_WINDOW_BYTES] EXT_RAM_BSS_ATTR;
     for (uint32_t w = 0; w < n_windows; w++) {
         /* Yield between windows: a 5-minute WAV takes seconds to scan and
          * this runs in the UART task — without the yield the heartbeat

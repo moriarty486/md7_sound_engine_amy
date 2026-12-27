@@ -7,6 +7,7 @@
  * audio task from SD writes; mic_rec_task() drains it to the WAV file.
  */
 #include "mic_recorder.h"
+#include "esp_attr.h"
 #include "midi_in.h"
 #include "sd_card_bridge.h"
 #include "usb_audio_host.h"
@@ -111,7 +112,7 @@ esp_err_t mic_recorder_start(void)
         s_state = MIC_ST_ERROR;
         return ESP_FAIL;
     }
-    static char io_buf[16384];             /* one take at a time */
+    static char io_buf[16384] EXT_RAM_BSS_ATTR;  /* one take at a time */
     setvbuf(f, io_buf, _IOFBF, sizeof(io_buf));
     s_file = f;
     s_total_frames = 0;
@@ -230,7 +231,7 @@ void mic_recorder_push(const int16_t *frames, size_t n)
 static void mic_rec_task(void *arg)
 {
     (void)arg;
-    static int16_t chunk[4096];
+    static int16_t chunk[4096] EXT_RAM_BSS_ATTR;
     uint32_t patch_tick = 0;
 
     for (;;) {

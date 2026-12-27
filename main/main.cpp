@@ -31,8 +31,8 @@
 #include "esp_adc/adc_cali.h"
 #include "esp_adc/adc_cali_scheme.h"
 #include "esp_adc/adc_oneshot.h"
-#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "nvs_flash.h"
 
 /* amy_update_handle is needed by AMY's multithreaded I2S renderer to
@@ -223,9 +223,6 @@ static void beat_report_task(void *param)
 /* ─── app_main ─────────────────────────────────────────────────────── */
 extern "C" void app_main(void)
 {
-    /* ── Startup delay: let USB serial enumerate and power rails settle ── */
-    vTaskDelay(pdMS_TO_TICKS(500));
-
     esp_err_t nvs_ret = nvs_flash_init();
     if (nvs_ret == ESP_ERR_NVS_NO_FREE_PAGES ||
         nvs_ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -233,6 +230,15 @@ extern "C" void app_main(void)
         nvs_ret = nvs_flash_init();
     }
     ESP_ERROR_CHECK(nvs_ret);
+
+    /* Set the USB-C Data port 5V enable as soon as the persisted USB role is
+     * known: HIGH for the USB-audio host, LOW for the USB-MIDI device role.
+     * A connected USB audio device is then powered and settled through the
+     * startup delay and peripheral init, before usb_host_install() runs. */
+    usb_audio_host_power_prepare();
+
+    /* ── Startup delay: let USB serial enumerate and power rails settle ── */
+    vTaskDelay(pdMS_TO_TICKS(500));
 
     audio_power_prepare();
 
@@ -257,8 +263,17 @@ extern "C" void app_main(void)
     uart_slave_c_init();
     bt_antenna_test_init(); /* low-duty broadcast only; no scan/poll task */
     /* The OTG is a single peripheral: either the audio host (USB mic) or the
-     * MIDI + HID device owns it, chosen by midi_out's persisted role. */
-    if (!midi_out_usb_requested()) {
+     * MIDI + HID device owns it.  The audio role wins if both are stored
+     * (enabling USB audio clears USB-MIDI in usb_audio_host_set_enabled; this
+     * also resolves a board left with both by an older build). */
+    if (usb_audio_host_is_enabled()) {
+        midi_out_usb_role_clear();
+        esp_err_t usb_ret = usb_audio_host_start();
+        if (usb_ret != ESP_OK) {
+            ESP_LOGE(TAG, "USB audio host unavailable: %s",
+                     esp_err_to_name(usb_ret));
+        }
+    } else if (!midi_out_usb_requested()) {
         esp_err_t usb_ret = usb_audio_host_start();
         if (usb_ret != ESP_OK) {
             ESP_LOGE(TAG, "USB audio host unavailable: %s",

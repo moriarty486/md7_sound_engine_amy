@@ -33,6 +33,7 @@ static const char *TAG = "MIDI_OUT";
 
 static atomic_bool s_ble_on;
 static atomic_bool s_usb_on;
+static atomic_bool s_ready;        /* set once midi_out_init() loaded the role */
 static atomic_uint s_channel;      /* 1..16, 0 = unset */
 static atomic_uint s_notes_sent;
 
@@ -71,6 +72,22 @@ static uint8_t load_channel(void)
     return (ch >= 1 && ch <= 16) ? ch : 1;
 }
 
+bool midi_out_usb_role_clear(void)
+{
+    bool was = atomic_load(&s_ready)
+        ? atomic_exchange(&s_usb_on, false)
+        : midi_out_usb_requested();
+    if (!was) return false;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, KEY_USB, 0);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    ESP_LOGW(TAG, "USB-MIDI device role cleared for the USB-audio host");
+    return true;
+}
+
 esp_err_t midi_out_init(void)
 {
     nvs_handle_t h;
@@ -98,6 +115,7 @@ esp_err_t midi_out_init(void)
         if (err != ESP_OK) ESP_LOGW(TAG, "USB MIDI device failed");
     }
 
+    atomic_store(&s_ready, true);
     ESP_LOGI(TAG, "ready: ble=%d usb=%d ch=%u",
              atomic_load(&s_ble_on), atomic_load(&s_usb_on),
              atomic_load(&s_channel));
@@ -158,6 +176,24 @@ void midi_out_get_status(midi_out_status_t *status)
 {
     if (!status) return;
     memset(status, 0, sizeof(*status));
+    if (!atomic_load(&s_ready)) {
+        /* uart_slave_c_init() can answer a status poll before midi_out_init()
+         * has loaded the role.  Report the persisted role rather than the
+         * zero-initialised flags, or Board A adopts usb=0 and saves it. */
+        uint8_t ble = 0, usb = 0, ch = 1;
+        nvs_handle_t h;
+        if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+            ble = nvs_get_u8_or(h, KEY_BLE, 0);
+            usb = nvs_get_u8_or(h, KEY_USB, 0);
+            ch = nvs_get_u8_or(h, KEY_CH, 1);
+            nvs_close(h);
+        }
+        resolve_exclusive(&ble, &usb);
+        status->ble_enabled = ble != 0;
+        status->usb_enabled = usb != 0;
+        status->channel = (uint8_t)((ch >= 1 && ch <= 16) ? ch : 1);
+        return;
+    }
     status->ble_enabled = atomic_load(&s_ble_on);
     status->usb_enabled = atomic_load(&s_usb_on);
     status->ble_advertising = ble_midi_is_advertising();

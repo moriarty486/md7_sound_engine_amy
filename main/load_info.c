@@ -9,6 +9,7 @@
  * See load_info.h for the schema and slot<->bank mapping.
  */
 #include "load_info.h"
+#include "esp_attr.h"
 #include "midi_in.h"
 #include "sd_card_bridge.h"
 #include "esp_log.h"
@@ -48,7 +49,7 @@ typedef struct {
 /* User slots 258..359 (LI_SLOT_BASE / LI_SLOT_COUNT live in load_info.h). */
 
 /* Indexed by (slot - LI_SLOT_BASE); RAM mirror of the JSON file. */
-static load_info_entry_t s_ent[LI_SLOT_COUNT];
+static load_info_entry_t s_ent[LI_SLOT_COUNT] EXT_RAM_BSS_ATTR;
 
 /* True once the boot restore has finished — the UART task starts before
  * load_info_restore() runs, so pre-restore queries must not answer

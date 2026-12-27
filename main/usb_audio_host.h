@@ -22,6 +22,10 @@ void usb_audio_host_get_diagnostics(uint8_t *status, uint16_t *error);
 void usb_audio_host_get_mic_diagnostics(uint8_t *status, uint16_t *error);
 /** Previous mic-path diagnostics value (one record of history). */
 void usb_audio_host_get_mic_prev_diagnostics(uint8_t *status, uint16_t *error);
+/** Drive the USB-C Data port 5V enable from the persisted USB audio role:
+ *  HIGH when USB audio is enabled, LOW otherwise.  Call right after NVS init
+ *  so a connected device is powered before usb_host_install() runs. */
+void usb_audio_host_power_prepare(void);
 esp_err_t usb_audio_host_start(void);
 esp_err_t usb_audio_host_set_enabled(bool enabled);
 esp_err_t usb_audio_host_set_volume(uint8_t pct);
