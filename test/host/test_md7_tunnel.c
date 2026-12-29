@@ -459,7 +459,7 @@ static void test_screen_quiet_host(void)
     /* PINGs keep it going. */
     for (int i = 0; i < 5; i++) {
         now += 1000;
-        md7_tunnel_heard(&tunnel, now);
+        md7_tunnel_heard(&tunnel, 0, now);
         CHECK(md7_tunnel_poll(&tunnel, now) <= MD7_TUNNEL_QUIET_MS);
     }
     CHECK(tunnel.screen_on && a_count == sent_a);
@@ -480,8 +480,56 @@ static void test_screen_quiet_host(void)
     CHECK(a_count == sent_a + 1);
 }
 
+/* Two wired hosts, USB (0) and Power In (2): each gets its own replies, and
+ * notices go only to the one that asked. */
+static void test_power_in(void)
+{
+    const uint8_t changed[] = { 0, 0x00, 0x70, 0x00, 0x0D, 0x7F, 0x3F };
+    const uint8_t state[] = { 0, 0x00, 0x71, 0, 1, 0x7F, 0, 0 };
+    uint8_t rsp[sizeof(SET_RSP)];
+    memcpy(rsp, SET_RSP, sizeof(rsp));
+
+    reset();
+    source = 2;
+    request(SET, sizeof(SET));
+    CHECK(a_count == 1 && a_data[0] == 2);
+    md7_tunnel_from_a(&tunnel, rsp, sizeof(rsp));      /* for source 0: no */
+    CHECK(host_count == 0);
+    rsp[0] = 2;
+    md7_tunnel_from_a(&tunnel, rsp, sizeof(rsp));
+    CHECK(host_count == 1 && host_source == 2);
+    SENT_HOST(SET_REPLY);
+    md7_tunnel_from_a(&tunnel, changed, sizeof(changed));
+    CHECK(host_count == 2 && host_source == 2);
+
+    /* The screen for Power In, parameters for USB: neither gets the other's. */
+    request(SUBSCRIBE_ALL, sizeof(SUBSCRIBE_ALL));
+    CHECK(tunnel.screen_on);
+    md7_sysex_session_reset(&session);
+    source = 0;
+    request(SET, sizeof(SET));
+    md7_tunnel_from_a(&tunnel, state, sizeof(state));
+    CHECK(host_msg[6] == 0x71 && host_source == 2);
+    md7_tunnel_from_a(&tunnel, changed, sizeof(changed));
+    CHECK(host_msg[6] == 0x70 && host_source == 0);
+
+    /* USB talking does not keep Power In's screen going. */
+    now += MD7_TUNNEL_QUIET_MS;
+    md7_tunnel_heard(&tunnel, 0, now);
+    md7_tunnel_poll(&tunnel, now);
+    CHECK(!tunnel.screen_on);
+
+    /* A BLE request changes neither. */
+    source = 1;
+    md7_sysex_session_reset(&session);
+    request(SET, sizeof(SET));
+    md7_tunnel_from_a(&tunnel, changed, sizeof(changed));
+    CHECK(host_msg[6] == 0x70 && host_source == 0);
+}
+
 int main(void)
 {
+    test_power_in();
     test_screen_pieces();
     test_screen_hostile_pieces();
     test_screen_gate();

@@ -9,11 +9,31 @@
 // the card's root and deletes it again, inside one sync session, so sample
 // playback stops for the run.
 //
-//   sysex_bench [MB] [read|write|all]
+//   sysex_bench [MB] [read|write|all] [--port NAME] [--window N]
+//
+// NAME picks the first port whose name contains it (default "MD-7"), such as
+// "Power In" or "MD-7 MIDI + HID" when both are there. Lists them if none does.
 
 import CoreMIDI
 import CryptoKit
 import Foundation
+
+var args = Array(CommandLine.arguments.dropFirst())
+var portName = "MD-7"
+if let i = args.firstIndex(of: "--port") {
+    guard i + 1 < args.count else { print("--port needs a name"); exit(1) }
+    portName = args[i + 1]
+    args.removeSubrange(i...(i + 1))
+}
+
+var windows = [1, 2, 4]
+if let i = args.firstIndex(of: "--window") {
+    guard i + 1 < args.count, let w = Int(args[i + 1]), (1...8).contains(w) else {
+        print("--window needs 1 to 8"); exit(1)
+    }
+    windows = [w]
+    args.removeSubrange(i...(i + 1))
+}
 
 // MARK: - Encodings (doc/sysex_implementation.md §3)
 
@@ -69,6 +89,15 @@ func message(seq: UInt8, cmd: UInt8, _ payload: [UInt8]) -> [UInt8] {
 
 // MARK: - CoreMIDI
 
+/// Milliseconds on the clock CoreMIDI stamps packets with. Replies are timed by
+/// their stamp: a busy Mac can wake this program 100 ms after they arrived.
+let timebase: Double = {
+    var t = mach_timebase_info_data_t()
+    mach_timebase_info(&t)
+    return Double(t.numer) / Double(t.denom) / 1e6
+}()
+func clockMs(_ t: UInt64) -> Double { Double(t) * timebase }
+
 final class Link {
     var client = MIDIClientRef()
     var inPort = MIDIPortRef()
@@ -86,9 +115,9 @@ final class Link {
         }
         let dests = (0..<MIDIGetNumberOfDestinations()).map { MIDIGetDestination($0) }
         let srcs = (0..<MIDIGetNumberOfSources()).map { MIDIGetSource($0) }
-        guard let d = dests.first(where: { name($0).contains("MD-7") }),
-              let s = srcs.first(where: { name($0).contains("MD-7") }) else {
-            print("No MD-7 MIDI port. Ports: \(dests.map(name))")
+        guard let d = dests.first(where: { name($0).contains(portName) }),
+              let s = srcs.first(where: { name($0).contains(portName) }) else {
+            print("No port called \"\(portName)\". Ports: \(dests.map(name))")
             return nil
         }
         print("Using \(name(d))")
@@ -110,13 +139,19 @@ final class Link {
                     if b >= 0x80 && b != 0xF7 { if b < 0xF8 { partial = [] }; continue }
                     partial.append(b)
                     // Notices (seq 0) are not replies.
-                    if b == 0xF7 { if partial.count > 5 && partial[5] != 0 { replies.append(partial) }; partial = [] }
+                    if b == 0xF7 { if partial.count > 5 && partial[5] != 0 {
+                            replies.append(partial)
+                            arrived = clockMs(packet.pointee.timeStamp)
+                        }; partial = [] }
                 }
             }
         }
         lock.signal()
         lock.unlock()
     }
+
+    /// When the newest reply reached the Mac.
+    private(set) var arrived = 0.0
 
     func send(_ bytes: [UInt8]) {
         let size = 1024 + bytes.count
@@ -161,27 +196,31 @@ print("HELLO reply: \(hello.map { String(format: "%02X", $0) }.joined(separator:
 print("  Board C firmware \(hello[9]).\(hello[10]).\(hello[11]), max message \(Int(hello[20]) | Int(hello[21]) << 7), max chunk \(Int(hello[22]) | Int(hello[23]) << 7)")
 
 var times: [Double] = []
-for _ in 0..<200 {
-    let t = Date()
+for _ in 0..<1000 {
+    let t = clockMs(mach_absolute_time())
     guard request(0x02, []) != nil else { print("PING lost"); exit(1) }
-    times.append(Date().timeIntervalSince(t) * 1000)
+    times.append(link.arrived - t)
 }
 times.sort()
 print(String(format: "PING round trip: median %.2f ms, 95th %.2f ms, max %.2f ms",
-             times[100], times[190], times[199]))
+             times[500], times[950], times[999]))
+
+// PARAM_GET, page 0 id 1 (modulation): Board A answers, so both hops count.
+let params = (0..<100).filter { _ in request(0x10, [0x00, 0x01]).map { $0[7] == 0 } ?? false }.count
+print("Parameter reads: \(params) of 100")
 
 let chunk = 384
-let megabytes = Double(CommandLine.arguments.dropFirst().first ?? "") ?? 0.5
+let megabytes = Double(args.first ?? "") ?? 0.5
 let total = Int(megabytes * 1_048_576) / chunk * chunk
 
 /// Runs `count` requests with up to `window` in flight. `make(i)` builds request i's
-/// payload; `check(i, reply)` validates its reply. With window 1 a failed request is
-/// retried (up to 3 times), as a real transfer would; larger windows count failures.
+/// payload; `check(i, reply)` validates its reply. After a lost or refused request it
+/// starts again from there, as a real transfer would, and counts both.
 func run(_ label: String, cmd: UInt8, window: Int, make: (Int) -> [UInt8],
          check: (Int, [UInt8]) -> Bool) {
     link.drain()
     let count = total / chunk
-    var sent = 0, done = 0, failed = 0, retries = 0
+    var sent = 0, done = 0, lost = 0, refused = 0
     var statuses: [UInt8: Int] = [:]
     var seqs: [UInt8] = []
     let start = Date()
@@ -192,26 +231,29 @@ func run(_ label: String, cmd: UInt8, window: Int, make: (Int) -> [UInt8],
             link.send(message(seq: s, cmd: cmd, make(sent)))
             sent += 1
         }
-        guard let r = link.next(timeout: 3) else { print("\(label): timed out at \(done)"); return }
-        if !(r.count >= 9 && r[5] == seqs[done] && r[7] == 0 && check(done, r)) {
-            let status = r.count > 7 ? r[7] : 0xFF
-            if status == 0x0D {
+        let r = link.next(timeout: 1)
+        if let r = r, r.count >= 9, r[5] == seqs[done], r[7] == 0, check(done, r) {
+            done += 1
+            continue
+        }
+        if let r = r, r.count > 7, r[5] == seqs[done] {
+            if r[7] == 0x0D {
                 print("\(label): cancelled on the device after \(done) chunks")
                 exit(2)
             }
-            statuses[status, default: 0] += 1
-            if window == 1 && retries < 3 * count {
-                retries += 1
-                sent -= 1
-                seqs.removeLast()
-                continue
-            }
-            failed += 1
+            statuses[r[7], default: 0] += 1
+            refused += 1
+        } else {
+            lost += 1
+            print(String(format: "  no answer to chunk %d, %.1f s in", done, Date().timeIntervalSince(start)))
         }
-        done += 1
+        if lost + refused > 50 { print("\(label): gave up at chunk \(done)"); return }
+        link.drain()
+        seqs.removeSubrange(done...)
+        sent = done
     }
     let secs = Date().timeIntervalSince(start)
-    let errors = statuses.isEmpty ? "no errors" : "\(retries) retried, \(failed) failed \(statuses)"
+    let errors = lost + refused == 0 ? "no errors" : "\(lost) lost, \(refused) refused \(statuses), all resent"
     print(String(format: "%@: %d KB in %.2f s = %.1f KB/s, %@", label, total / 1024, secs,
                  Double(total) / 1024 / secs, errors))
 }
@@ -256,10 +298,10 @@ func write(_ label: String?, window: Int) {
 }
 
 print("Moving \(total / 1024) KB per run, \(chunk)-byte chunks")
-let only = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "all"
+let only = args.count > 1 ? args[1] : "all"
 must("SYNC_BEGIN", 0x2A, [])
 if only == "read" { write(nil, window: 1) }
-for window in [1, 2, 4] {
+for window in windows {
     if only == "all" || only == "write" {
         write("Host → device SD, window \(window)", window: window)
     }

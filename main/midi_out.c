@@ -21,6 +21,7 @@
 #include "freertos/task.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "uart_slave_c.h"
 #include "usb_audio_host.h"
 #include "usb_midi_dev.h"
 
@@ -217,6 +218,8 @@ static void send_message(const uint8_t *msg, size_t len)
         memcpy(&pkt[1], msg, len);
         usb_midi_dev_write(pkt, sizeof(pkt));
     }
+    /* Power In has no setting: Board A drops it when no computer is there. */
+    if (msg[0] < 0xF0) uart_slave_c_send_relay(msg, (uint8_t)len);
 }
 
 void midi_out_note_on(uint8_t note, uint8_t velocity)

@@ -1,5 +1,6 @@
 /*
- * midi_in.h — MIDI input from the USB and BLE hosts
+ * midi_in.h — MIDI input from the USB and BLE hosts, and from the Power In
+ * host, which Board A relays
  *
  * USB (usb_midi_dev.c) and BLE (ble_midi.c) hand their received bytes here.
  * A task parses them (midi_in_parse.c), answers a Universal Device Inquiry
@@ -41,6 +42,10 @@ void midi_in_host_rsp(const uint8_t *data, size_t len);
  *  mirror). Copied; safe to call from the UART task. Dropped, never
  *  waited for, when the MIDI input task is behind. */
 void midi_in_host_part(const uint8_t *data, size_t len);
+
+/** CMD_RELAY_TO_C from Board A: one piece of a SysEx message, or a channel
+ *  message, from the Power In host. Copied, never waits; call from the UART task only. */
+void midi_in_relay_part(const uint8_t *data, size_t len);
 
 /** Board A's user cancelled the card sync. Safe to call from the UART task;
  *  md7_host_sync_cancelled() then runs on the MIDI input task. */
