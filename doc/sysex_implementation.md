@@ -13,13 +13,15 @@ MIDI connection the MD-7 already has. No second cable, no serial console.
 
 ## 1. Who answers what
 
-**Board C answers every message**, because it owns the USB and BLE endpoints and the SD card.
+**Board C answers every message**, because it owns the USB and BLE endpoints and the SD card. For a
+host on the Power In port, Board A passes each message on as it is (`CMD_RELAY_TO_C`,
+`CMD_RELAY_TO_A`, `md7_relay.h`).
 
 - **Card commands** (§6) run on Board C itself.
 - **Everything else** (parameters, screen) is about Board A's state. Board C passes the request to
   Board A over the UART in one new command pair, and passes Board A's reply back to the host
   unchanged:
-  - `CMD_HOST_REQ` (C → A): source (0 USB, 1 BLE) + the message body (from `<seq>` to the byte
+  - `CMD_HOST_REQ` (C → A): source (0 USB, 1 BLE, 2 Power In) + the message body (from `<seq>` to the byte
     before `F7`).
   - `CMD_HOST_RSP` (A → C): source + a reply or notice body. Board C adds the header and `F7`.
 - Board C learns Board A's version and capability bits by sending it `HELLO` itself. Board A
@@ -28,7 +30,7 @@ MIDI connection the MD-7 already has. No second cable, no serial console.
 - Board C answers `NAK busy` itself if Board A doesn't reply within 200 ms.
 - Board C answers `01`–`02` (session) and `20`–`3F` (card) itself, and forwards `03`–`1F` to
   Board A. A tunnelled request or reply is at most 127 bytes (one UART frame).
-- Notices from Board A go to the USB host only. A notice longer than one frame (screen state and
+- Notices from Board A go only to a host on a cable (USB or Power In), the one that last asked. A notice longer than one frame (screen state and
   tiles, §7) crosses as `CMD_HOST_RSP_PART` pieces: a flags byte (first, last, and a counter that
   goes up by one per piece across all messages) and up to 64 body bytes. Board C joins them into
   one message of up to 504 body bytes; a lost piece drops that notice, never half of one.
@@ -262,8 +264,8 @@ areas are sent, compressed and rate-limited. Nothing is sent unless a USB host h
 | `71` | `SCREEN_STATE`     | notice: `u7` mode, `u7` page, `u7` highlighted row (`7F` none), `blob` UTF-8 text on screen, one line per `0A`     |
 | `72` | `SCREEN_TILE`      | notice: `u14` frame, `u14` x, `u14` y, `u14` width, `u14` height, `u7` format, `blob` pixels, `crc`                 |
 
-- Only a USB host can subscribe (notices go there): a BLE host gets `not-supported`. Bad flags or
-  length get `bad-format`.
+- Only a host on a cable (USB or Power In) can subscribe: a BLE host gets `not-supported`. There is
+  one stream, and the last to subscribe has it. Bad flags or length get `bad-format`.
 - **State** is the mode and page as Board A numbers them (mode: 0 Free Play, 1 Chord, 2 Looper,
   3 Beat & Sampler, 4 Sequencer, 5 Turntable, 6 MIDI, 7 Settings; page: 0 boot, 1 main, 2 effects,
   3 motor assign, 4 settings, 5 sound browser, 6 looper, 7 sequencer, 8 turntable, 9 turntable files,
@@ -346,10 +348,10 @@ thing to give way:
 - **Never blocks LVGL**: the flush only copies (and only while tiles are on); encoding runs in the
   priority-1 task.
 - **Board C** puts a screen piece in its MIDI input queue only while three slots are free, so
-  pieces never push out a reply or the host's notes. It sends screen notices only while a USB host
+  pieces never push out a reply or the host's notes. It sends screen notices only while a host
   is subscribed and has spoken in the last 3 s; otherwise it drops them and asks Board A to stop
   (so a restarted Board C silences a stream nobody asked it for). If a screen notice takes over
-  50 ms to leave over USB, it sends no screen notices for a second.
+  50 ms to leave, it sends no screen notices for a second.
 
 ### 7.2 What it costs
 

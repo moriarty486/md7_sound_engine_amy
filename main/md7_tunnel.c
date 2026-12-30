@@ -51,7 +51,7 @@ static bool screen_notice(uint8_t cmd)
     return cmd == MD7_NOTICE_SCREEN_STATE || cmd == MD7_NOTICE_SCREEN_TILE;
 }
 
-/* A notice body (seq 0, cmd 70-7F, payload) for the USB host. */
+/* A notice body (seq 0, cmd 70-7F, payload) for the host that asked. */
 static void notice(md7_tunnel_t *t, const uint8_t *body, size_t n)
 {
     static uint8_t msg[sizeof(HEADER) + MD7_TUNNEL_LONG_MAX + 1];
@@ -63,7 +63,8 @@ static void notice(md7_tunnel_t *t, const uint8_t *body, size_t n)
         return;
     }
     size_t len = wrap(body, n, msg);
-    t->io.to_host(t->io.ctx, 0 /* USB */, msg, len);
+    t->io.to_host(t->io.ctx, screen_notice(body[1]) ? t->screen_host : t->notice_host,
+                  msg, len);
 }
 
 void md7_tunnel_forward(md7_tunnel_t *t, uint8_t source,
@@ -72,8 +73,13 @@ void md7_tunnel_forward(md7_tunnel_t *t, uint8_t source,
 {
     if (n < 2) return;
     uint8_t seq = body[0], cmd = body[1];
-    if (cmd == MD7_CMD_SCREEN_SUBSCRIBE && source == 0 && n == 3) {
-        /* Board A answers; a refusal only means no stream comes. */
+    if (source != MD7_TUNNEL_SRC_BLE && cmd != MD7_CMD_SCREEN_SUBSCRIBE) {
+        t->notice_host = source;
+    }
+    if (cmd == MD7_CMD_SCREEN_SUBSCRIBE && source != MD7_TUNNEL_SRC_BLE && n == 3) {
+        /* Board A answers; a refusal only means no stream comes. It has one
+         * stream, so the last host to ask has it. */
+        t->screen_host = source;
         t->screen_on = body[2] != 0;
         t->heard_ms = now_ms;
         if (t->screen_on) t->stop_due = false;
@@ -179,9 +185,9 @@ void md7_tunnel_part_from_a(md7_tunnel_t *t, const uint8_t *data, size_t n)
     }
 }
 
-void md7_tunnel_heard(md7_tunnel_t *t, uint32_t now_ms)
+void md7_tunnel_heard(md7_tunnel_t *t, uint8_t source, uint32_t now_ms)
 {
-    t->heard_ms = now_ms;
+    if (source == t->screen_host) t->heard_ms = now_ms;
 }
 
 uint32_t md7_tunnel_poll(md7_tunnel_t *t, uint32_t now_ms)

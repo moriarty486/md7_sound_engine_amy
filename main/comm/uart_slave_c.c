@@ -24,6 +24,7 @@
 #include "midi_in.h"
 #include "midi_out.h"
 #include "midi_clock_esp.h"
+#include "uart_slave_c.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdlib.h>
@@ -90,6 +91,13 @@ static uint8_t s_wave_tx[128];
 
 /* ── Track driver state ──────────────────────────────────── */
 static bool s_initialised = false;
+
+/* The Power In relay can keep the line busy without a break. The driver's
+ * default leaves 8 bytes (0.2 ms) to empty the UART in time, too little
+ * while the card is being written: take it at 32 bytes, 2 ms to spare, and
+ * hold 90 ms for a receive task that is kept waiting. */
+#define RX_BUFFER        4096
+#define RX_THRESHOLD     32
 static int64_t s_last_ping_rx_us = 0;
 #define PING_TIMEOUT_US (2 * 1000 * 1000)  /* 2 seconds */
 
@@ -121,7 +129,7 @@ esp_err_t uart_slave_send_framed_response(uint8_t cmd,
     /* Hex dump only for low-rate frames — building it costs ~133
      * snprintf() for every 30 Hz waveform frame otherwise. */
     if (cmd != CMD_PONG && cmd != CMD_BTN_EVENT && cmd != CMD_VU_LEVEL &&
-        cmd != CMD_WAVE_DATA && cmd != CMD_MIDI_IN) {
+        cmd != CMD_WAVE_DATA && cmd != CMD_MIDI_IN && cmd != CMD_RELAY_TO_A) {
         char hex_buf[256];
         size_t off = 0;
         for (uint8_t i = 0; i < pos && off < sizeof(hex_buf) - 4; i++) {
@@ -285,6 +293,11 @@ esp_err_t uart_slave_c_send_host_req(const uint8_t *data, uint8_t len)
 esp_err_t uart_slave_c_send_host_sync(uint8_t state)
 {
     return uart_slave_send_framed_response(CMD_HOST_SYNC, &state, 1);
+}
+
+esp_err_t uart_slave_c_send_relay(const uint8_t *data, uint8_t len)
+{
+    return uart_slave_send_framed_response(CMD_RELAY_TO_A, data, len);
 }
 
 /* ── Headphone detect status to Board A ───────────────────── */
@@ -1453,6 +1466,10 @@ static void handle_command(const uint8_t *buf, int len)
         if (len >= 3) midi_in_host_part(&buf[1], (size_t)(len - 1));
         break;
 
+    case CMD_RELAY_TO_C:
+        if (len >= 3) midi_in_relay_part(&buf[1], (size_t)(len - 1));
+        break;
+
     case CMD_HOST_SYNC:
         if (len >= 2 && buf[1] == MD7_SYNC_CANCELLED) midi_in_sync_cancel();
         break;
@@ -1852,11 +1869,13 @@ esp_err_t uart_slave_c_init(void)
         return err;
     }
 
-    err = uart_driver_install(UART_PORT, 1024, 1024, 0, NULL, 0);
+    err = uart_driver_install(UART_PORT, RX_BUFFER, 1024, 0, NULL, 0);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "uart_driver_install: %s", esp_err_to_name(err));
         return err;
     }
+
+    uart_set_rx_full_threshold(UART_PORT, RX_THRESHOLD);
 
     /* TX floating (driven by UART), RX pulled UP to hold idle HIGH */
     gpio_set_pull_mode(PIN_UART_TX, GPIO_FLOATING);
