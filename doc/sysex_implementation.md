@@ -1,7 +1,7 @@
 # MD-7 SysEx protocol (proposed)
 
 Status: draft for discussion, 2026-12-14. `HELLO`, `PING`, the card commands (§6) and the tunnel
-to Board A are implemented in PRs #11–#13 and passed on a unit. Parameter pages 0 and 1 are built and
+to Board A are implemented in PRs #11–#13 and passed on a unit. Parameter pages 0, 1 and 4 are built and
 passed on a unit (pages 2 and 3 are built, not yet tried on one). The screen mirror (§7) is built and
 host-tested, not yet tried on a unit. It builds on
 `midi_implementation.md` (MIDI in, the CC map and read-back) and Board C's Device Inquiry reply
@@ -137,7 +137,8 @@ Pages and ids (`md7_protocol.h`; new ids go at the end):
 | 1    | Settings: `0` USB audio (0/1), `1` dual out (0/1), `2` LED brightness (0–100), `3` mic gain (0–100)          |
 | 2    | MIDI / USB page, below                                                                                       |
 | 3    | Volumes of the mode showing: `0` speaker, `1` headphone, `2` USB (0–100)                                     |
-| 4–   | Later: effects, sequencer and looper tracks, once the firmware has them                                      |
+| 4    | Drum Looper, below                                                                                           |
+| 5–   | Later: effects and sequencer tracks, once the firmware has them                                              |
 
 Page 0 ids, the AUX3 roles first in the device's order:
 
@@ -157,7 +158,7 @@ Page 0 ids, the AUX3 roles first in the device's order:
   turns to it); the patch can't be set while the sound browser is open. In both cases the reply
   carries the unchanged value.
 - `PARAM_SET` during a card sync is answered `NAK busy`.
-- A dump of either page fits one reply.
+- A dump of any page but 4 fits one reply. Page 4 takes two: 40 values, then 6.
 - Notices start once a USB host has sent a `PARAM_*` request.
 - Board A remembers only `PARAM_SET` for the repeat rule, and for 5 s: reads change nothing, so
   a resent one is simply answered again.
@@ -180,6 +181,26 @@ Page 2 ids (the MIDI / USB page's rows, in order):
 - Page 3 changes the volume of the mode showing, as M1 does in the mode menu. It is left
   unchanged in a mode with no volume (Settings) and while the mode menu is open. Capability bit 5
   says pages 2 and 3 exist; older Board A firmware answers `not-found`.
+
+Page 4 ids (the Drum Looper), in runs of one id per step or voice:
+
+| Id        | Parameter                                       | Range                                        |
+| --------- | ----------------------------------------------- | -------------------------------------------- |
+| `0`–`15`  | Steps 1–16: bit v set means voice v plays there | 0–127                                        |
+| `16`      | Playing                                         | 0–1                                          |
+| `17`      | Tempo, BPM                                      | 60–400                                       |
+| `18`–`24` | Sound of voices 0–6                             | 0–20 built-in drum, 258–359 user sample slot |
+| `25`–`31` | Volume of voices 0–6                            | 0–127                                        |
+| `32`–`38` | Pan of voices 0–6                               | 0–127, 64 = centre                           |
+| `39`–`45` | Pitch of voices 0–6, semitones                  | −12–12                                       |
+
+- It can be read in any mode, but set only while the Drum Looper is showing and the mode menu is
+  closed: entering the mode loads its saved state over anything set before.
+- While the page's sound menu is open, only the steps can be set. The tempo can't be set while M0
+  is setting it or a MIDI host's clock leads.
+- A sound between the two ranges, or a slot without a file, changes nothing. In every refused case
+  the reply carries the unchanged value.
+- There is no capability bit: older Board A firmware answers `not-found`.
 
 Settings that reboot Board C (USB audio and USB MIDI) are applied 150 ms after the reply is
 sent, so the host hears the result before the connection drops. The reply carries the new value,
