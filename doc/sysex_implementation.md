@@ -106,6 +106,7 @@ Capability bits, so a host enables only what this firmware has:
 | 4   | Screen tiles                        |
 | 5   | Parameter pages 2 and 3 (MIDI, volumes) |
 | 6   | Edited patches: `patches.txt` on the card ([patches_file.md](patches_file.md)) |
+| 7   | An edited patch played from memory: `PATCH_EDIT` (§5.1) |
 
 A host that has sent nothing for 3 s is gone: the device ends its screen subscription and any
 sync session (§6.3). Hosts send `PING` every second while either is open. Board C tracks this for
@@ -210,6 +211,27 @@ Page 4 ids (the Drum Looper), in runs of one id per step or voice:
 Settings that reboot Board C (USB audio and USB MIDI) are applied 150 ms after the reply is
 sent, so the host hears the result before the connection drops. The reply carries the new value,
 so there is no `PARAM_CHANGED` for it; the host reconnects and reads the page again.
+
+### 5.1 Playing an edited patch
+
+An editor can have the keys play a patch as it is being changed, without writing to the card.
+Board C answers.
+
+| Cmd  | Name         | Request                                                      | Reply payload |
+| ---- | ------------ | ------------------------------------------------------------ | ------------- |
+| `2C` | `PATCH_EDIT` | `u14` patch (0–255), `u14` total length, `u14` offset, text  | none          |
+
+- The text is a patch as `patches.txt` holds it ([patches_file.md](patches_file.md)), at most 1,024
+  characters. It is ASCII, so it travels as it is, up to the end of the message. A longer text goes
+  in order, in pieces with the same patch and total; offset 0 starts again.
+- Once whole, the text is checked by the rules for `patches.txt` and stands in for the patch with
+  its number. If that patch is on the keyboard it is loaded again at once, which ends notes held on
+  it. It doesn't choose the patch: send Bank Select and Program Change for that.
+- Total 0 with no text ends it, and the card's version or the factory's plays again.
+- One patch is held at a time. It goes when another is sent, when a card goes in or out, at
+  `SYNC_END` and at power off.
+- `bad-format`: not a patch the device accepts, or more text than the total. `out-of-order`: not the
+  piece that comes next; start again from offset 0.
 
 ## 6. SD card
 

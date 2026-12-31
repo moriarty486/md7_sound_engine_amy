@@ -5,6 +5,7 @@
 #include "md7_sysex.h"
 #include "md7_card.h"
 #include "md7_wire.h"
+#include "patch_live.h"
 
 #include <string.h>
 
@@ -115,6 +116,24 @@ static size_t handle_request(const md7_sysex_device_t *dev, uint8_t seq,
         if (r->at != r->n) break;
         begin_reply(&w, seq, MD7_REPLY(cmd), MD7_OK);
         return end_reply(&w);
+
+    case MD7_CMD_PATCH_EDIT: {
+        if (!dev->live || !dev->play_edit) {
+            begin_reply(&w, seq, MD7_REPLY(cmd), MD7_ERR_UNKNOWN_CMD);
+            return end_reply(&w);
+        }
+        uint16_t patch = get_u14(r), total = get_u14(r), offset = get_u14(r);
+        if (r->bad) break;
+        /* The text is ASCII, so it travels as it is. */
+        patch_live_result_t got = patch_live_piece(dev->live, dev->host, patch, total,
+                                                   offset, r->p + r->at, r->n - r->at);
+        if (got == PATCH_LIVE_BAD) break;
+        if (got == PATCH_LIVE_DONE) dev->play_edit(patch, dev->live->text);
+        if (got == PATCH_LIVE_DROP) dev->play_edit(patch, NULL);
+        begin_reply(&w, seq, MD7_REPLY(cmd),
+                    got == PATCH_LIVE_ORDER ? MD7_ERR_OUT_OF_ORDER : MD7_OK);
+        return end_reply(&w);
+    }
 
     default:
         begin_reply(&w, seq, MD7_REPLY(cmd), MD7_ERR_UNKNOWN_CMD);

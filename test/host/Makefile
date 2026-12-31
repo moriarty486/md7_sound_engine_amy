@@ -12,9 +12,10 @@ BUILD := build
 
 TESTS := $(BUILD)/test_midi_in_parse $(BUILD)/test_md7_sysex $(BUILD)/test_md7_card \
          $(BUILD)/test_md7_tunnel $(BUILD)/test_part_mix
-SYSEX := $(MAIN)/md7_sysex.c $(MAIN)/md7_card.c
-SYSEX_H := $(MAIN)/md7_sysex.h $(MAIN)/md7_card.h $(MAIN)/md7_wire.h
-TESTS += $(BUILD)/test_midi_clock $(BUILD)/test_patch_text
+SYSEX := $(MAIN)/md7_sysex.c $(MAIN)/md7_card.c $(MAIN)/patch_live.c $(MAIN)/patch_text.c
+SYSEX_H := $(MAIN)/md7_sysex.h $(MAIN)/md7_card.h $(MAIN)/md7_wire.h \
+           $(MAIN)/patch_live.h $(MAIN)/patch_text.h
+TESTS += $(BUILD)/test_midi_clock $(BUILD)/test_patch_text $(BUILD)/test_patch_live
 
 all: test
 
@@ -41,6 +42,9 @@ $(BUILD)/test_md7_tunnel: test_md7_tunnel.c $(MAIN)/md7_tunnel.c $(MAIN)/md7_tun
 $(BUILD)/test_patch_text: test_patch_text.c $(MAIN)/patch_text.c $(MAIN)/patch_text.h \
 		$(MAIN)/amy/patches.h | $(BUILD)
 	$(CC) $(CFLAGS) -I$(MAIN) -o $@ test_patch_text.c $(MAIN)/patch_text.c
+
+$(BUILD)/test_patch_live: test_patch_live.c $(SYSEX) $(SYSEX_H) $(MAIN)/amy/patches.h | $(BUILD)
+	$(CC) $(CFLAGS) -I$(MAIN) -o $@ test_patch_live.c $(SYSEX)
 
 $(BUILD)/test_midi_clock: test_midi_clock.c $(MAIN)/midi_clock.c $(MAIN)/midi_clock.h | $(BUILD)
 	$(CC) $(CFLAGS) -I$(MAIN) -o $@ test_midi_clock.c $(MAIN)/midi_clock.c

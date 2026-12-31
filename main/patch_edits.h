@@ -20,6 +20,11 @@ void patch_edits_init(void);
  *  the patch now on the keyboard changed, it is loaded again. */
 void patch_edits_restore(void);
 
+/** Plays text as patch n, in place of the card's version and the factory's,
+ *  until another is played, a card goes in or out, or a sync ends.  text must
+ *  have passed patch_text_ok(); NULL ends it for patch n. */
+void patch_edits_play(uint16_t n, const char *text);
+
 /** The card is gone, so every patch is the factory's again. */
 void patch_edits_clear(void);
 
