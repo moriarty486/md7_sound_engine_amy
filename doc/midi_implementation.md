@@ -32,6 +32,11 @@ others and sends its own channel messages there too (`CMD_RELAY_TO_A`). Board A 
 Inquiry on that port itself, with model `02 00`. Clock, Start, Stop, system common and other SysEx
 do not cross.
 
+The Data port's USB role (audio host or USB-MIDI device) is parked while Board A's Settings →
+Firmware page is open: `CMD_USB_UPDATE_MODE 1` makes Board C boot with both roles skipped so the
+USB-Serial-JTAG console the web updater flashes enumerates, without touching the saved roles;
+`CMD_USB_UPDATE_MODE 0` returns to the saved role. Both restart Board C.
+
 ## 2. Channel
 
 Board A acts on messages on the MIDI channel set on the MIDI / USB page (the one MIDI out

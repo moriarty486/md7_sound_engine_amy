@@ -45,6 +45,11 @@ bool es8388_get_dual_out(void);
  *  the first plug state.  Board A pushes the authoritative value later. */
 void es8388_dual_out_init(void);
 
+/** Re-apply the output routing and volume.  Called when the USB-audio stream
+ *  starts/stops or its volume changes: with Dual Audio Output ON the local
+ *  speaker/headphones then play alongside USB and follow the USB-Audio volume. */
+void es8388_refresh_output(void);
+
 /** Last volumes pushed by Board A (0–100) — saved/restored by the factory
  *  speaker test so the tone plays at a known level. */
 uint8_t es8388_get_speaker_vol(void);

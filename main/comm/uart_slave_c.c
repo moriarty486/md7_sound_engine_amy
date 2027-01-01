@@ -43,6 +43,7 @@
 #include "../amy_bridge.h"
 #include "../usb_audio_host.h"
 #include "../usb_headset_hid.h"
+#include "../usb_update_mode.h"
 
 /* ES8388 codec volume control */
 #include "../es8388_driver.h"
@@ -765,6 +766,15 @@ static void handle_command(const uint8_t *buf, int len)
             }
             ESP_LOGI(TAG, "DISPATCH: SAMPLER_KIT");
             amy_bridge_set_sampler_kit(slots, banks);
+        }
+        break;
+
+    case CMD_USB_UPDATE_MODE:
+        /* Settings → Firmware on Board A: park the OTG role so the Data
+         * port's serial console (the updater's port) appears. */
+        if (len >= 2) {
+            ESP_LOGW(TAG, "USB_UPDATE_MODE enabled=%d", buf[1] != 0);
+            usb_update_mode_set(buf[1] != 0);
         }
         break;
 

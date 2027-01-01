@@ -19,11 +19,13 @@
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "hal/usb_serial_jtag_ll.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "uart_slave_c.h"
 #include "usb_audio_host.h"
 #include "usb_midi_dev.h"
+#include "usb_update_mode.h"
 
 static const char *TAG = "MIDI_OUT";
 
@@ -111,7 +113,7 @@ esp_err_t midi_out_init(void)
         ble_hid_set_enabled(atomic_load(&s_ble_on));
     }
 
-    if (atomic_load(&s_usb_on)) {
+    if (atomic_load(&s_usb_on) && !usb_update_mode_active()) {
         err = usb_midi_dev_start();
         if (err != ESP_OK) ESP_LOGW(TAG, "USB MIDI device failed");
     }
@@ -154,6 +156,13 @@ esp_err_t midi_out_set_enabled(bool ble, bool usb)
      * into the new role. */
     ESP_LOGW(TAG, "USB role change (usb=%d) saved; rebooting", (int)usb);
     usb_audio_host_set_enabled(false);   /* persists; reboots if it was on */
+    if (!usb) {
+        /* The internal USB PHY mux is in the RTC domain and survives
+         * esp_restart(): give the PHY back to USB-Serial-JTAG so the Data
+         * port's console returns when the device role is off. */
+        usb_serial_jtag_ll_phy_enable_external(false);
+        usb_serial_jtag_ll_phy_enable_pad(true);
+    }
     vTaskDelay(pdMS_TO_TICKS(120));
     esp_restart();
     return ESP_OK;

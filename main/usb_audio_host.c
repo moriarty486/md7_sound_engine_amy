@@ -1,6 +1,8 @@
 #include "usb_audio_host.h"
 #include "usb_headset_hid.h"
 #include "midi_out.h"
+#include "usb_update_mode.h"
+#include "es8388_driver.h"
 #include "pin_config_c.h"
 
 #include <inttypes.h>
@@ -506,6 +508,9 @@ static esp_err_t open_speaker(uint8_t addr, uint8_t iface_num)
                retried_stale ? (esp_err_t)0xBEEF : ESP_OK);
     ESP_LOGI(TAG, "USB speaker active: %" PRIu32 "Hz 16-bit stereo, volume %u%%",
              selected_rate, volume);
+    /* Dual Audio Output ON: the local codec now plays alongside USB and
+     * follows the USB-Audio volume / headphone-jack route. */
+    es8388_refresh_output();
     return ESP_OK;
 
 fail:
@@ -522,6 +527,8 @@ static void close_speaker(uac_host_device_handle_t handle)
     xQueueReset(s_pcm_queue);
     uac_host_device_close(handle);
     ESP_LOGW(TAG, "USB speaker disconnected");
+    /* Back to the local-only routing, volume and Dual Audio Output rules. */
+    es8388_refresh_output();
 }
 
 static void clear_mic_ring(void)
@@ -790,8 +797,10 @@ void usb_audio_host_power_prepare(void)
     /* USB audio and USB-MIDI share the OTG and are exclusive; the audio role
      * wins if a pre-fix build left both stored (app_main clears the MIDI flag
      * before starting the host).  Switching USB-MIDI on always clears the
-     * audio flag, so this is LOW for a genuine device-role boot. */
-    usb_audio_set_5v(usb_audio_host_is_enabled());
+     * audio flag, so this is LOW for a genuine device-role boot.
+     * In update mode the Data port belongs to the computer (serial console),
+     * so its 5V output stays off. */
+    usb_audio_set_5v(!usb_update_mode_active() && usb_audio_host_is_enabled());
 }
 
 bool usb_audio_host_is_streaming(void)
@@ -882,6 +891,10 @@ esp_err_t usb_audio_host_set_volume(uint8_t pct)
 {
     if (pct > 100) pct = 100;
     atomic_store_explicit(&s_volume, pct, memory_order_relaxed);
+    /* With Dual Audio Output ON the nav knob also drives the local codec. */
+    if (atomic_load_explicit(&s_streaming, memory_order_acquire)) {
+        es8388_refresh_output();
+    }
     if (!s_event_queue) return ESP_OK;
 
     usb_audio_event_t event = {
@@ -910,6 +923,9 @@ uint8_t usb_audio_host_adjust_volume(int8_t delta)
         &s_volume, &current, updated, memory_order_relaxed,
         memory_order_relaxed));
 
+    if (atomic_load_explicit(&s_streaming, memory_order_acquire)) {
+        es8388_refresh_output();
+    }
     if (s_event_queue) {
         usb_audio_event_t event = {
             .group = USB_AUDIO_EVENT_VOLUME,
@@ -1009,7 +1025,8 @@ esp_err_t usb_audio_host_start(void)
     return ESP_OK;
 }
 
-bool usb_audio_host_write(const int16_t *samples, size_t bytes)
+bool usb_audio_host_write(const int16_t *samples, size_t bytes,
+                          bool wait)
 {
     if (!samples || bytes != USB_AUDIO_BLOCK_BYTES || !s_pcm_queue ||
         !atomic_load_explicit(&s_streaming, memory_order_acquire)) return false;
@@ -1028,6 +1045,12 @@ bool usb_audio_host_write(const int16_t *samples, size_t bytes)
         if (!output_frames) return false;
         block.bytes = output_frames * USB_AUDIO_CHANNELS * sizeof(int16_t);
     } else {
+        return false;
+    }
+    if (!wait) {
+        /* Shared-output mode: never stall the render pump on the USB side. */
+        if (xQueueSend(s_pcm_queue, &block, 0) == pdTRUE) return true;
+        atomic_fetch_add_explicit(&s_dropped_blocks, 1, memory_order_relaxed);
         return false;
     }
     while (atomic_load_explicit(&s_streaming, memory_order_acquire)) {

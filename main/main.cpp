@@ -17,6 +17,7 @@
 #include "es8388_driver.h"
 #include "bt_antenna_test.h"
 #include "usb_audio_host.h"
+#include "usb_update_mode.h"
 #include "midi_out.h"
 #include "midi_clock_esp.h"
 #include "midi_in.h"
@@ -231,6 +232,9 @@ extern "C" void app_main(void)
     }
     ESP_ERROR_CHECK(nvs_ret);
 
+    /* Read the updater's update-mode flag (and drop it after a power-on). */
+    usb_update_mode_init();
+
     /* Set the USB-C Data port 5V enable as soon as the persisted USB role is
      * known: HIGH for the USB-audio host, LOW for the USB-MIDI device role.
      * A connected USB audio device is then powered and settled through the
@@ -265,8 +269,16 @@ extern "C" void app_main(void)
     /* The OTG is a single peripheral: either the audio host (USB mic) or the
      * MIDI + HID device owns it.  The audio role wins if both are stored
      * (enabling USB audio clears USB-MIDI in usb_audio_host_set_enabled; this
-     * also resolves a board left with both by an older build). */
-    if (usb_audio_host_is_enabled()) {
+     * also resolves a board left with both by an older build).
+     *
+     * While Settings → Firmware is open (CMD_USB_UPDATE_MODE from Board A)
+     * neither role starts: the OTG stays free so the Data port enumerates as
+     * the USB-Serial-JTAG console the web updater flashes.  The saved roles
+     * are untouched and return on the next boot once the flag is cleared. */
+    const bool update_mode = usb_update_mode_active();
+    if (update_mode) {
+        ESP_LOGW(TAG, "USB update mode: OTG roles parked, console on Data port");
+    } else if (usb_audio_host_is_enabled()) {
         midi_out_usb_role_clear();
         esp_err_t usb_ret = usb_audio_host_start();
         if (usb_ret != ESP_OK) {

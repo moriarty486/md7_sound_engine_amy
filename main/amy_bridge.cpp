@@ -1431,15 +1431,24 @@ void amy_bridge_update(void)
         s_wave_pos = pos;
     }
 
-    if (!s_diag_force_local && usb_audio_host_is_streaming()) {
-        set_usb_output_active(true);
-        if (usb_audio_host_write(buf,
-                                 AMY_BLOCK_SIZE * 2 * sizeof(int16_t))) {
-            return;
-        }
+    /* USB-Audio host output (Data port).  Dual Audio Output OFF: the USB
+     * device is the only output — its queue send paces this loop and the
+     * local I2S channel stays disabled.  Dual Audio Output ON: the same
+     * block also goes to the local ES8388 speaker/headphones (jack-switched,
+     * volume following USB-Audio), so the USB send is non-blocking there —
+     * a full queue drops a USB block rather than holding up the I2S ring
+     * that paces all audio. */
+    const bool usb_streaming = !s_diag_force_local && usb_audio_host_is_streaming();
+    const bool dual_output = es8388_get_dual_out();
+    bool usb_playing = false;
+    if (usb_streaming) {
+        usb_playing = usb_audio_host_write(buf,
+                                           AMY_BLOCK_SIZE * 2 * sizeof(int16_t),
+                                           !dual_output);
     }
-
-    set_usb_output_active(false);
+    const bool usb_only = usb_playing && !dual_output;
+    set_usb_output_active(usb_only);
+    if (usb_only) return;
 
     if (s_tx_handle) {
         /* The raw output-power test supplies its own samples: AMY still
