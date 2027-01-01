@@ -158,7 +158,7 @@ Page 0 ids, the AUX3 roles first in the device's order:
   turns to it); the patch can't be set while the sound browser is open. In both cases the reply
   carries the unchanged value.
 - `PARAM_SET` during a card sync is answered `NAK busy`.
-- A dump of any page but 4 fits one reply. Page 4 takes two: 40 values, then 6.
+- A dump of any page but 4 fits one reply. Page 4 takes two: 40 values, then 7.
 - Notices start once a USB host has sent a `PARAM_*` request.
 - Board A remembers only `PARAM_SET` for the repeat rule, and for 5 s: reads change nothing, so
   a resent one is simply answered again.
@@ -193,6 +193,7 @@ Page 4 ids (the Drum Looper), in runs of one id per step or voice:
 | `25`–`31` | Volume of voices 0–6                            | 0–127                                        |
 | `32`–`38` | Pan of voices 0–6                               | 0–127, 64 = centre                           |
 | `39`–`45` | Pitch of voices 0–6, semitones                  | −12–12                                       |
+| `46`      | Swing, percent                                  | 50–75, 50 = straight                         |
 
 - It can be read in any mode, but set only while the Drum Looper is showing and the mode menu is
   closed: entering the mode loads its saved state over anything set before.
@@ -200,7 +201,10 @@ Page 4 ids (the Drum Looper), in runs of one id per step or voice:
   is setting it or a MIDI host's clock leads.
 - A sound between the two ranges, or a slot without a file, changes nothing. In every refused case
   the reply carries the unchanged value.
-- There is no capability bit: older Board A firmware answers `not-found`.
+- Swing is the first 16th's share of each pair, so 67 is triplets. At fast tempos the MD-7 plays
+  less of it than is set, to leave its disc 50 ms to reach the next step.
+- There is no capability bit: older Board A firmware answers `not-found`. Firmware with the page
+  but no swing ends the dump at `45`, and answers `not-found` for `46`.
 
 Settings that reboot Board C (USB audio and USB MIDI) are applied 150 ms after the reply is
 sent, so the host hears the result before the connection drops. The reply carries the new value,
