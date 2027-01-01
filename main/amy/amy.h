@@ -1153,6 +1153,12 @@ int pcm_seek_file_preset(uint16_t preset_number, uint32_t frame);
  *  from the transport command, never from the audio task). */
 int pcm_prime_file_stream(uint16_t preset_number, uint32_t frame);
 bool pcm_file_stream_covers(uint16_t preset_number, uint32_t frame);
+/** True when either RAM stream window already holds `frame` (no SD I/O). */
+bool pcm_file_frame_cached(uint16_t preset_number, uint32_t frame);
+/** Per-oscillator transport fade gate for streamed files (DJ deck). */
+void pcm_osc_gate_open(uint16_t osc, bool open);
+void pcm_osc_gate_reset(uint16_t osc);
+bool pcm_osc_gate_is_closed(uint16_t osc);
 int pcm_set_file_direction(uint16_t preset_number, int8_t direction);
 /** Longest backward refill stall seen (us) — sets the minimum I2S ring depth. */
 int64_t pcm_reverse_refill_max_us(void);
@@ -1161,6 +1167,8 @@ int64_t pcm_reverse_refill_max_us(void);
 void pcm_fwd_refill_stats(uint32_t *count, int64_t *max_us, int64_t *avg_us);
 /** Prefetch reads done off the audio task since the last call. */
 void pcm_prefetch_stats(uint32_t *count, int64_t *max_us);
+/** Cumulative streamed-file bytes and busy read time, for throughput tests. */
+void pcm_file_read_stats(uint64_t *bytes, int64_t *busy_us, uint32_t *calls);
 /** Service one pending forward prefetch.  False when nothing was pending.
  *  Must not be called from the audio render task. */
 bool pcm_service_prefetch(void);
