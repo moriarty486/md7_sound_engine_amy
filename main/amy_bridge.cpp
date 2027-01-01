@@ -247,7 +247,9 @@ static const char *s_patch_name(uint16_t fx_id) {
 }
 
 static uint8_t s_active_synth = 1;  /* AMY synth number (MIDI ch 1) */
-static uint16_t s_last_fx = 1;      /* last set_sound_fx id (for ALL_NOTES_OFF reload) */
+/* Last set_sound_fx id, for reloads.  Starts as the patch AMY's default synth 1
+ * loads: Board A does not send its patch again when only this board restarts. */
+static uint16_t s_last_fx = 0;
 
 /* Filter-modulation LFO rate — the 200 Hz sweep lives in flt_service(). */
 #define FILTER_LFO_HZ   5.5f
@@ -2537,6 +2539,17 @@ void amy_bridge_set_sound_fx(uint16_t fx_id)
 {
     seq_track_buses_release();
     sound_fx_apply(fx_id);
+}
+
+uint16_t amy_bridge_get_sound_fx(void)
+{
+    return s_last_fx;
+}
+
+void amy_bridge_reload_sound_fx(void)
+{
+    if (s_patch_sampler_on || !instrument_number_exists(s_active_synth, NULL)) return;
+    sound_fx_apply(s_last_fx);
 }
 
 static void sound_fx_apply(uint16_t fx_id)

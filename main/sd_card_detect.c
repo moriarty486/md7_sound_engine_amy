@@ -19,6 +19,7 @@
 #include "pin_config_c.h"
 #include "sd_card_bridge.h"
 #include "load_info.h"
+#include "patch_edits.h"
 #include "comm/uart_slave_c.h"
 
 #include "driver/gpio.h"
@@ -79,6 +80,7 @@ static void sd_detect_task(void *arg)
                 ESP_LOGI(TAG, "card inserted — mounting");
                 if (sd_card_init() == ESP_OK) {
                     load_info_restore();
+                    patch_edits_restore();
                     ESP_LOGI(TAG, "card inserted — mounted (stack hwm %u)",
                              (unsigned)uxTaskGetStackHighWaterMark(NULL));
                 } else {
@@ -88,6 +90,7 @@ static void sd_detect_task(void *arg)
                 ESP_LOGI(TAG, "card removed — unmounting");
                 sd_card_unmount();
                 load_info_clear();
+                patch_edits_clear();
                 ESP_LOGI(TAG, "card removed — done (stack hwm %u)",
                          (unsigned)uxTaskGetStackHighWaterMark(NULL));
             }

@@ -40,6 +40,9 @@ extern "C" {
 #define MD7_CMD_RENAME       0x29
 #define MD7_CMD_SYNC_BEGIN   0x2A
 #define MD7_CMD_SYNC_END     0x2B
+/* Plays an edited patch from memory (§5.1). Commands stop at 0x2F: a reply is
+ * c + 0x40, and 0x70 up are notices. */
+#define MD7_CMD_PATCH_EDIT   0x2C
 #define MD7_CMD_CARD_FIRST   MD7_CMD_CARD_INFO
 #define MD7_CMD_CARD_LAST    MD7_CMD_SYNC_END
 #define MD7_CMD_SCREEN_SUBSCRIBE 0x18   /* answered by Board A (§7) */
@@ -74,6 +77,8 @@ extern "C" {
 #define MD7_CAP_SCREEN_STATE 0x08   /* likewise */
 #define MD7_CAP_SCREEN_TILES 0x10   /* likewise */
 #define MD7_CAP_PAGES_2_3    0x20   /* the MIDI and volume pages: Board A says, too */
+#define MD7_CAP_PATCH_EDITS  0x40   /* patches.txt is read (doc/patches_file.md) */
+#define MD7_CAP_PATCH_LIVE   0x80   /* PATCH_EDIT */
 
 /* ── Encodings (spec §3) ─────────────────────────────────────────────── */
 
@@ -107,6 +112,10 @@ typedef struct {
     /* The card commands (md7_card.h); NULL = MD7_ERR_NOT_SUPPORTED. */
     struct md7_card *card;
     uint8_t host;                  /* which connection sent the message */
+    /* PATCH_EDIT: the text so far, and what plays a whole, checked one (NULL
+     * text = no live version). Both NULL = MD7_ERR_UNKNOWN_CMD. */
+    struct patch_live *live;
+    void (*play_edit)(uint16_t patch, const char *text);
     /* A request for Board A (spec §1): body is <seq> <cmd> <payload…>, all
      * 7-bit. The reply is sent later, not by md7_sysex_handle().
      * NULL = answered MD7_ERR_UNKNOWN_CMD. */

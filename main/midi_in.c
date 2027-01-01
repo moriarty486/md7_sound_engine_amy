@@ -29,6 +29,8 @@
 #include "midi_clock_esp.h"
 #include "midi_in_parse.h"
 #include "midi_out.h"
+#include "patch_edits.h"
+#include "patch_live.h"
 #include "uart_slave_c.h"
 #include "usb_midi_dev.h"
 
@@ -105,6 +107,7 @@ static void reply(uint8_t source, const uint8_t *msg, size_t len)
 
 static md7_sysex_session_t s_sysex_session[MIDI_IN_SRC_COUNT];
 static md7_card_t s_card;
+static EXT_RAM_BSS_ATTR patch_live_t s_live;   /* all zero = none under way */
 static bool s_editor[MIDI_IN_SRC_COUNT];   /* said HELLO since boot: wants card notices */
 
 static uint32_t now_ms(void)
@@ -202,10 +205,13 @@ static void handle_md7_sysex(uint8_t source, const uint8_t *msg, size_t len)
         .version_a = { s_tunnel.version_a[0], s_tunnel.version_a[1],
                        s_tunnel.version_a[2] },
         .version_b = { 0x7F, 0x7F, 0x7F },
-        .capabilities = MD7_CAP_CARD_READ | MD7_CAP_CARD_WRITE |
+        .capabilities = MD7_CAP_CARD_READ | MD7_CAP_CARD_WRITE | MD7_CAP_PATCH_EDITS |
+                        MD7_CAP_PATCH_LIVE |
                         (s_tunnel.caps_a & (MD7_CAP_PARAMS | MD7_CAP_SCREEN_STATE |
                                             MD7_CAP_SCREEN_TILES | MD7_CAP_PAGES_2_3)),
         .card = &s_card,
+        .live = &s_live,
+        .play_edit = patch_edits_play,
         .host = source,
         .forward = forward_to_a,
     };
