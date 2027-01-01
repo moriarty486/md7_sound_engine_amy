@@ -28,6 +28,9 @@ void usb_audio_host_get_mic_prev_diagnostics(uint8_t *status, uint16_t *error);
 void usb_audio_host_power_prepare(void);
 esp_err_t usb_audio_host_start(void);
 esp_err_t usb_audio_host_set_enabled(bool enabled);
+/** Track the selected mode's USB volume (0-100) for status and inline headset
+ *  button reports.  The UAC feature-unit volume stays at full scale; Board A
+ *  applies the actual per-source level as an AMY gain. */
 esp_err_t usb_audio_host_set_volume(uint8_t pct);
 uint8_t usb_audio_host_get_volume(void);
 /** USB mic input volume 0-100 — drives the chip's UAC capture feature unit

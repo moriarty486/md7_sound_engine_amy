@@ -46,12 +46,13 @@ bool es8388_get_dual_out(void);
 void es8388_dual_out_init(void);
 
 /** Re-apply the output routing and volume.  Called when the USB-audio stream
- *  starts/stops or its volume changes: with Dual Audio Output ON the local
- *  speaker/headphones then play alongside USB and follow the USB-Audio volume. */
+ *  starts/stops: with Dual Audio Output ON the local speaker/headphones then
+ *  play alongside USB using the same AMY per-source gains. */
 void es8388_refresh_output(void);
 
-/** Last volumes pushed by Board A (0–100) — saved/restored by the factory
- *  speaker test so the tone plays at a known level. */
+/** Last hardware output percentages (100% in normal use — user volume is
+ *  applied in AMY per-source) — saved/restored by the factory speaker test
+ *  so the tone plays at a known level. */
 uint8_t es8388_get_speaker_vol(void);
 uint8_t es8388_get_hp_vol(void);
 

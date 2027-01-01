@@ -488,7 +488,10 @@ static esp_err_t open_speaker(uint8_t addr, uint8_t iface_num)
         goto fail;
     }
 
-    uint8_t volume = atomic_load_explicit(&s_volume, memory_order_relaxed);
+    /* The UAC feature-unit volume stays at full scale: Board A applies the
+     * user's per-mode level as a source gain in AMY, so attenuating here
+     * would also change the background Turntable WAV's level. */
+    const uint8_t volume = 100;
     esp_err_t volume_ret = uac_host_device_set_volume(handle, volume);
     if (volume_ret != ESP_OK && volume_ret != ESP_ERR_NOT_SUPPORTED) {
         ESP_LOGW(TAG, "Set volume failed: %s", esp_err_to_name(volume_ret));
@@ -890,19 +893,12 @@ esp_err_t usb_audio_host_set_enabled(bool enabled)
 esp_err_t usb_audio_host_set_volume(uint8_t pct)
 {
     if (pct > 100) pct = 100;
+    /* State only: the UAC hardware volume is fixed at full scale and Board A
+     * applies the active mode's level as an AMY source gain.  This value is
+     * what status/inline-headset reports carry so the host page and the
+     * headset buttons track the selected mode's USB volume. */
     atomic_store_explicit(&s_volume, pct, memory_order_relaxed);
-    /* With Dual Audio Output ON the nav knob also drives the local codec. */
-    if (atomic_load_explicit(&s_streaming, memory_order_acquire)) {
-        es8388_refresh_output();
-    }
-    if (!s_event_queue) return ESP_OK;
-
-    usb_audio_event_t event = {
-        .group = USB_AUDIO_EVENT_VOLUME,
-        .volume = pct,
-    };
-    return xQueueSend(s_event_queue, &event, pdMS_TO_TICKS(20)) == pdTRUE
-        ? ESP_OK : ESP_ERR_TIMEOUT;
+    return ESP_OK;
 }
 
 uint8_t usb_audio_host_get_volume(void)
@@ -922,17 +918,8 @@ uint8_t usb_audio_host_adjust_volume(int8_t delta)
     } while (!atomic_compare_exchange_weak_explicit(
         &s_volume, &current, updated, memory_order_relaxed,
         memory_order_relaxed));
-
-    if (atomic_load_explicit(&s_streaming, memory_order_acquire)) {
-        es8388_refresh_output();
-    }
-    if (s_event_queue) {
-        usb_audio_event_t event = {
-            .group = USB_AUDIO_EVENT_VOLUME,
-            .volume = updated,
-        };
-        xQueueSend(s_event_queue, &event, 0);
-    }
+    /* Reported to Board A, which turns it into the selected mode's source
+     * gain; the UAC feature-unit volume is not touched (it stays at 100). */
     return updated;
 }
 

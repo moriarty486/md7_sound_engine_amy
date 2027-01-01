@@ -110,6 +110,10 @@ void amy_bridge_all_notes_off(void);
 /** Stop both DJ decks and every voice: nothing may stream from the card. */
 void amy_bridge_stop_samples(void);
 void amy_bridge_set_volume(uint8_t volume);
+/** Per-source linear Q15 volume: source SRC_GAIN_SYNTH scales buses 0-3
+ *  (melodic / sequencer tracks), SRC_GAIN_DECK scales the Turntable deck
+ *  bus.  The codec/USB output stage stays at full scale. */
+void amy_bridge_set_source_gain(uint8_t source, uint16_t gain_q15);
 /** A MIDI host's CC7, CC11 or CC10: param is PARAM_PART_VOLUME,
  *  PARAM_PART_EXPRESSION or PARAM_PART_PAN, value 0..127. */
 void amy_bridge_set_part(uint8_t param, uint8_t value);

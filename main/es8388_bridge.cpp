@@ -34,8 +34,8 @@ static const char *TAG = "ES8388_BRIDGE";
 #define ES8388_OUT1_MAX     0x21
 
 static SemaphoreHandle_t s_codec_mutex;
-static uint8_t s_speaker_pct = 80;
-static uint8_t s_headphone_pct = 60;
+static uint8_t s_speaker_pct = 100;
+static uint8_t s_headphone_pct = 100;
 static bool s_headphone_active;
 static bool s_playback_started;
 /* Dual output: keep the speaker alive while headphones are plugged.  Board A
@@ -116,8 +116,8 @@ static_assert(volume_to_out1_reg(100) == ES8388_OUT1_MAX, "100% must select maxi
 /* USB-Audio host streaming with Dual Audio Output ON: the USB device and the
  * local codec play the same block together, but the local side is the normal
  * jack-switched output (headphones take over from the speaker, not speaker +
- * headphones together), and its level follows the USB-Audio volume so the nav
- * knob stays the one volume control for everything the user hears. */
+ * headphones together).  Both carry the same per-source gains already applied
+ * in the AMY mix, so the local side stays at its full-scale codec setting. */
 static bool usb_dual_active(void)
 {
     return s_dual_out && usb_audio_host_is_streaming();
@@ -159,16 +159,21 @@ static void apply_output_gate_locked(void)
  *      speaker      -> OUT2 (LOUT2/ROUT2), 0x00 … 0x13 ceiling
  *      headphones   -> OUT1 (LOUT1/ROUT1), full analogue range
  * so the DAC always receives full-scale samples and no patch can be made
- * quiet by a stray digital gain.  The volume control is the only thing that
- * changes the level the user hears.
+ * quiet by a stray digital gain.  The user volume is the AMY per-source
+ * mixer gain (see amy_bridge_set_source_gain); this stage is normally held
+ * at 100 % (full scale / OUT2 ceiling), and only the factory speaker test
+ * moves it to a known level.
  */
 static void apply_active_volume_locked(void)
 {
     const bool dual_both = local_dual_both();
     const bool usb_dual = usb_dual_active();
-    const uint8_t pct = usb_dual
-        ? usb_audio_host_get_volume()
-        : (s_headphone_active ? s_headphone_pct : s_speaker_pct);
+    /* The output stage runs at full scale: per-mode volumes are applied as
+     * per-source gains in the AMY mixer (Board A's source-gain commands), so
+     * attenuating the codec here would also attenuate the background
+     * Turntable WAV.  Diagnostic tones still use set_speaker/hp_vol to pick
+     * their known test level. */
+    const uint8_t pct = s_headphone_active ? s_headphone_pct : s_speaker_pct;
     const bool muted = !s_playback_started || pct == 0;
     esp_err_t ret = ESP_OK;
 

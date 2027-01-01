@@ -881,6 +881,13 @@ static void handle_command(const uint8_t *buf, int len)
         }
         break;
 
+    case CMD_SET_SOURCE_GAIN:
+        if (len >= 4) {
+            uint16_t gain_q15 = (uint16_t)(((uint16_t)buf[2] << 8) | buf[3]);
+            amy_bridge_set_source_gain(buf[1], gain_q15);
+        }
+        break;
+
     case CMD_SET_MIC_VOL:
         if (len >= 2) {
             ESP_LOGI(TAG, "DISPATCH: SET_MIC_VOL  pct=%d", buf[1]);

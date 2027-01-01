@@ -646,6 +646,10 @@ static bool s_usb_output_active = false;
 /* Factory speaker test: render to the local DAC even while USB streams. */
 static bool s_diag_force_local = false;
 
+/* Re-applies the synth buses' current gain.  Defined after the mixer-gain
+ * helpers below; the diagnostic tone uses it to bypass a quiet user volume. */
+static void amy_bridge_refresh_synth_buses(void);
+
 /* Ring depth = Turntable scratch latency: a sample written now reaches the DAC
  * after (DESC_NUM - 1) x 256/48000 s, so each descriptor removed is 5.33 ms less
  * lag between the platter moving and the user hearing it.
@@ -1115,7 +1119,11 @@ void amy_bridge_diag_tone(uint16_t freq_hz, uint16_t duration_ms)
 
 void amy_bridge_diag_set_local_output(bool on)
 {
+    if (s_diag_force_local == on) return;
     s_diag_force_local = on;
+    /* While the diagnostic tone owns the output, synth buses run at full
+     * scale so a quiet user volume cannot make the test fail. */
+    amy_bridge_refresh_synth_buses();
 }
 
 /* ── Output-power test tone ───────────────────────────────────────────
@@ -1853,6 +1861,19 @@ static void seq_track_queue_tone(uint8_t track)
  * the same calibration. */
 static float s_master_frac = 1.0f;
 
+/* Per-source output gains sent by Board A's per-mode volume knob.  The
+ * synth/sampler/looper buses (0-3) and the dedicated Turntable deck bus
+ * (AMY_DJ_DECK_BUS) are scaled independently, so changing the current
+ * synth mode's volume never changes a background WAV's level.  The codec /
+ * UAC output stage runs at full scale and carries no user volume. */
+static float s_synth_gain = 1.0f;
+static float s_deck_gain  = 1.0f;
+
+static float synth_gain_scale(void)
+{
+    return s_diag_force_local ? 1.0f : s_synth_gain;
+}
+
 /* What a MIDI host set with CC7, CC11 and CC10 (see part_mix.h): a gain on
  * bus 0, where the melodic synth plays, and a pan on that synth.  Board A
  * sends them only while Free Play is up, and neutral ones on leaving.  This is
@@ -1883,13 +1904,31 @@ static float seq_trk_frac(uint8_t track)
     return frac;
 }
 
-/** Write one bus's mixer gain: calibration × master × track fader. */
+/** Write one synth bus's mixer gain: calibration × master × synth source
+ *  gain × track fader.  The deck bus has its own gain (deck_bus_apply_volume). */
 static void bus_apply_volume(uint8_t bus, float track_frac)
 {
+    if (bus >= SEQ_TRK_COUNT) return;
     amy_event e = amy_default_event();
-    e.volume[bus] = AMY_BUS_FULL_SCALE * s_master_frac * track_frac *
-                    (bus == 0 ? s_part_gain : 1.0f);
+    e.volume[bus] = AMY_BUS_FULL_SCALE * s_master_frac * synth_gain_scale() *
+                    track_frac * (bus == 0 ? s_part_gain : 1.0f);
     amy_add_event(&e);
+}
+
+/** Write the Turntable deck bus gain: its own calibration × master × deck
+ *  source gain.  Nothing else writes this bus. */
+static void deck_bus_apply_volume(void)
+{
+    amy_event e = amy_default_event();
+    e.volume[AMY_DJ_DECK_BUS] = AMY_BUS_DECK_SCALE * s_master_frac * s_deck_gain;
+    amy_add_event(&e);
+}
+
+static void amy_bridge_refresh_synth_buses(void)
+{
+    for (uint8_t bus = 0; bus < SEQ_TRK_COUNT; bus++) {
+        bus_apply_volume(bus, s_seq_trk_owned[bus] ? seq_trk_frac(bus) : 1.0f);
+    }
 }
 
 static void seq_track_apply_volume(uint8_t track)
@@ -1901,7 +1940,8 @@ static void seq_track_apply_volume(uint8_t track)
 /** The gain actually written to a track's bus (AMY scales it by 0.1). */
 static float seq_track_bus_gain(uint8_t track)
 {
-    return AMY_BUS_FULL_SCALE * s_master_frac * seq_trk_frac(track);
+    return AMY_BUS_FULL_SCALE * s_master_frac * synth_gain_scale() *
+           seq_trk_frac(track);
 }
 
 static void seq_track_buses_release(void)
@@ -1915,7 +1955,7 @@ static void seq_track_buses_release(void)
     }
     if (any)
         printf("[SEQ_TRK] buses released → calibration %.2f each\n",
-               (double)(AMY_BUS_FULL_SCALE * s_master_frac));
+               (double)(AMY_BUS_FULL_SCALE * s_master_frac * synth_gain_scale()));
 }
 
 void amy_bridge_seq_track_setup(uint8_t track, uint8_t type, uint16_t patch)
@@ -2592,9 +2632,10 @@ void amy_bridge_set_volume(uint8_t volume)
 {
     /* Diagnostic/service hook (PARAM_VOLUME).  Maps the 0–127 wire value
      * onto the engine's calibrated range (AMY multiplies by 0.1 internally)
-     * so a "max" command lands exactly on AMY_BUS_FULL_SCALE and can never
-     * push a bus past the chosen headroom.  All four buses are written, so
-     * the sequencer's per-track faders stay relative to this master. */
+     * so a "max" command lands exactly on calibration and can never push a
+     * bus past the chosen headroom.  All four synth buses plus the deck bus
+     * are written, so the sequencer's per-track faders stay relative to this
+     * master. */
     s_master_frac = (float)volume / 127.0f;
     for (uint8_t bus = 0; bus < SEQ_TRK_COUNT; bus++) {
         /* A bus a sequencer track drives keeps that track's fader (and the
@@ -2604,9 +2645,22 @@ void amy_bridge_set_volume(uint8_t volume)
          * single instrument on bus 0. */
         bus_apply_volume(bus, s_seq_trk_owned[bus] ? seq_trk_frac(bus) : 1.0f);
     }
-    /* The deck's bus is never a track bus, so it always runs at calibration,
-     * scaled by the same master. */
-    bus_apply_volume(AMY_DJ_DECK_BUS, 1.0f);
+    /* The deck's bus is never a track bus, so it always runs at its own
+     * calibration, scaled by the master and its source gain. */
+    deck_bus_apply_volume();
+}
+
+void amy_bridge_set_source_gain(uint8_t source, uint16_t gain_q15)
+{
+    if (gain_q15 > 0x7FFFu) gain_q15 = 0x7FFFu;
+    const float gain = (float)gain_q15 / 32767.0f;
+    if (source == SRC_GAIN_SYNTH) {
+        s_synth_gain = gain;
+        amy_bridge_refresh_synth_buses();
+    } else if (source == SRC_GAIN_DECK) {
+        s_deck_gain = gain;
+        deck_bus_apply_volume();
+    }
 }
 
 /* The host's pan, on every voice of the melodic synth.  Re-sent after each
