@@ -1,7 +1,7 @@
 # MD-7 SysEx protocol (proposed)
 
 Status: draft for discussion, 2026-12-14. `HELLO`, `PING`, the card commands (§6) and the tunnel
-to Board A are implemented in PRs #11–#13 and passed on a unit. Parameter pages 0 and 1 are built and
+to Board A are implemented in PRs #11–#13 and passed on a unit. Parameter pages 0, 1 and 4 are built and
 passed on a unit (pages 2 and 3 are built, not yet tried on one). The screen mirror (§7) is built and
 host-tested, not yet tried on a unit. It builds on
 `midi_implementation.md` (MIDI in, the CC map and read-back) and Board C's Device Inquiry reply
@@ -13,13 +13,15 @@ MIDI connection the MD-7 already has. No second cable, no serial console.
 
 ## 1. Who answers what
 
-**Board C answers every message**, because it owns the USB and BLE endpoints and the SD card.
+**Board C answers every message**, because it owns the USB and BLE endpoints and the SD card. For a
+host on the Power In port, Board A passes each message on as it is (`CMD_RELAY_TO_C`,
+`CMD_RELAY_TO_A`, `md7_relay.h`).
 
 - **Card commands** (§6) run on Board C itself.
 - **Everything else** (parameters, screen) is about Board A's state. Board C passes the request to
   Board A over the UART in one new command pair, and passes Board A's reply back to the host
   unchanged:
-  - `CMD_HOST_REQ` (C → A): source (0 USB, 1 BLE) + the message body (from `<seq>` to the byte
+  - `CMD_HOST_REQ` (C → A): source (0 USB, 1 BLE, 2 Power In) + the message body (from `<seq>` to the byte
     before `F7`).
   - `CMD_HOST_RSP` (A → C): source + a reply or notice body. Board C adds the header and `F7`.
 - Board C learns Board A's version and capability bits by sending it `HELLO` itself. Board A
@@ -28,7 +30,7 @@ MIDI connection the MD-7 already has. No second cable, no serial console.
 - Board C answers `NAK busy` itself if Board A doesn't reply within 200 ms.
 - Board C answers `01`–`02` (session) and `20`–`3F` (card) itself, and forwards `03`–`1F` to
   Board A. A tunnelled request or reply is at most 127 bytes (one UART frame).
-- Notices from Board A go to the USB host only. A notice longer than one frame (screen state and
+- Notices from Board A go only to a host on a cable (USB or Power In), the one that last asked. A notice longer than one frame (screen state and
   tiles, §7) crosses as `CMD_HOST_RSP_PART` pieces: a flags byte (first, last, and a counter that
   goes up by one per piece across all messages) and up to 64 body bytes. Board C joins them into
   one message of up to 504 body bytes; a lost piece drops that notice, never half of one.
@@ -136,7 +138,8 @@ Pages and ids (`md7_protocol.h`; new ids go at the end):
 | 1    | Settings: `0` USB audio (0/1), `1` dual out (0/1), `2` LED brightness (0–100), `3` mic gain (0–100)          |
 | 2    | MIDI / USB page, below                                                                                       |
 | 3    | Volumes of the mode showing: `0` speaker, `1` headphone, `2` USB (0–100)                                     |
-| 4–   | Later: effects, sequencer and looper tracks, once the firmware has them                                      |
+| 4    | Drum Looper, below                                                                                           |
+| 5–   | Later: effects and sequencer tracks, once the firmware has them                                              |
 
 Page 0 ids, the AUX3 roles first in the device's order:
 
@@ -156,7 +159,7 @@ Page 0 ids, the AUX3 roles first in the device's order:
   turns to it); the patch can't be set while the sound browser is open. In both cases the reply
   carries the unchanged value.
 - `PARAM_SET` during a card sync is answered `NAK busy`.
-- A dump of either page fits one reply.
+- A dump of any page but 4 fits one reply. Page 4 takes two: 40 values, then 7.
 - Notices start once a USB host has sent a `PARAM_*` request.
 - Board A remembers only `PARAM_SET` for the repeat rule, and for 5 s: reads change nothing, so
   a resent one is simply answered again.
@@ -179,6 +182,30 @@ Page 2 ids (the MIDI / USB page's rows, in order):
 - Page 3 changes the volume of the mode showing, as M1 does in the mode menu. It is left
   unchanged in a mode with no volume (Settings) and while the mode menu is open. Capability bit 5
   says pages 2 and 3 exist; older Board A firmware answers `not-found`.
+
+Page 4 ids (the Drum Looper), in runs of one id per step or voice:
+
+| Id        | Parameter                                       | Range                                        |
+| --------- | ----------------------------------------------- | -------------------------------------------- |
+| `0`–`15`  | Steps 1–16: bit v set means voice v plays there | 0–127                                        |
+| `16`      | Playing                                         | 0–1                                          |
+| `17`      | Tempo, BPM                                      | 60–400                                       |
+| `18`–`24` | Sound of voices 0–6                             | 0–20 built-in drum, 258–359 user sample slot |
+| `25`–`31` | Volume of voices 0–6                            | 0–127                                        |
+| `32`–`38` | Pan of voices 0–6                               | 0–127, 64 = centre                           |
+| `39`–`45` | Pitch of voices 0–6, semitones                  | −12–12                                       |
+| `46`      | Swing, percent                                  | 50–75, 50 = straight                         |
+
+- It can be read in any mode, but set only while the Drum Looper is showing and the mode menu is
+  closed: entering the mode loads its saved state over anything set before.
+- While the page's sound menu is open, only the steps can be set. The tempo can't be set while M0
+  is setting it or a MIDI host's clock leads.
+- A sound between the two ranges, or a slot without a file, changes nothing. In every refused case
+  the reply carries the unchanged value.
+- Swing is the first 16th's share of each pair, so 67 is triplets. At fast tempos the MD-7 plays
+  less of it than is set, to leave its disc 50 ms to reach the next step.
+- There is no capability bit: older Board A firmware answers `not-found`. Firmware with the page
+  but no swing ends the dump at `45`, and answers `not-found` for `46`.
 
 Settings that reboot Board C (USB audio and USB MIDI) are applied 150 ms after the reply is
 sent, so the host hears the result before the connection drops. The reply carries the new value,
@@ -263,8 +290,8 @@ areas are sent, compressed and rate-limited. Nothing is sent unless a USB host h
 | `71` | `SCREEN_STATE`     | notice: `u7` mode, `u7` page, `u7` highlighted row (`7F` none), `blob` UTF-8 text on screen, one line per `0A`     |
 | `72` | `SCREEN_TILE`      | notice: `u14` frame, `u14` x, `u14` y, `u14` width, `u14` height, `u7` format, `blob` pixels, `crc`                 |
 
-- Only a USB host can subscribe (notices go there): a BLE host gets `not-supported`. Bad flags or
-  length get `bad-format`.
+- Only a host on a cable (USB or Power In) can subscribe: a BLE host gets `not-supported`. There is
+  one stream, and the last to subscribe has it. Bad flags or length get `bad-format`.
 - **State** is the mode and page as Board A numbers them (mode: 0 Free Play, 1 Chord, 2 Looper,
   3 Beat & Sampler, 4 Sequencer, 5 Turntable, 6 MIDI, 7 Settings; page: 0 boot, 1 main, 2 effects,
   3 motor assign, 4 settings, 5 sound browser, 6 looper, 7 sequencer, 8 turntable, 9 turntable files,
@@ -347,10 +374,10 @@ thing to give way:
 - **Never blocks LVGL**: the flush only copies (and only while tiles are on); encoding runs in the
   priority-1 task.
 - **Board C** puts a screen piece in its MIDI input queue only while three slots are free, so
-  pieces never push out a reply or the host's notes. It sends screen notices only while a USB host
+  pieces never push out a reply or the host's notes. It sends screen notices only while a host
   is subscribed and has spoken in the last 3 s; otherwise it drops them and asks Board A to stop
   (so a restarted Board C silences a stream nobody asked it for). If a screen notice takes over
-  50 ms to leave over USB, it sends no screen notices for a second.
+  50 ms to leave, it sends no screen notices for a second.
 
 ### 7.2 What it costs
 

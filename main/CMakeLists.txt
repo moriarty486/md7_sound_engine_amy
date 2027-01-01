@@ -18,6 +18,7 @@ idf_component_register(
         "usb_audio_host.c"
         "usb_headset_hid.c"
         "usb_midi_dev.c"       # USB MIDI + HID device (composite)
+        "usb_update_mode.c"    # release the Data port for the firmware updater
         "ble_midi.c"           # BLE-MIDI + BLE-HID GATT services
         "midi_out.c"           # MIDI/HID fan-out + persisted role
         "midi_clock.c"         # MIDI clock and transport rules (host-tested)

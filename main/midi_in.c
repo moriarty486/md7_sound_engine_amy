@@ -11,9 +11,11 @@
 #include <stdatomic.h>
 #include <string.h>
 
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/message_buffer.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
@@ -21,6 +23,7 @@
 #include "fw_version.h"
 #include "md7_card_esp.h"
 #include "md7_protocol.h"
+#include "md7_relay.h"
 #include "md7_sysex.h"
 #include "md7_tunnel.h"
 #include "midi_clock_esp.h"
@@ -42,6 +45,7 @@ static const char *TAG = "MIDI_IN";
 #define ITEM_SYNC_CANCEL  0x81
 #define ITEM_CARD_CHANGED 0x82   /* bytes: the path */
 #define ITEM_HOST_PART    0x83   /* bytes: CMD_HOST_RSP_PART from Board A */
+#define ITEM_RELAY        0x84   /* only wakes the task: see s_relay */
 
 /* Screen pieces take a queue slot only while this many are free, so a burst
  * of them never pushes out a reply or a host's notes. */
@@ -56,6 +60,8 @@ _Static_assert(MD7_HOST_BODY_MAX < BLE_PKT_MAX, "CMD_HOST_RSP fits an item");
 _Static_assert(MD7_TUNNEL_LONG_MAX == MD7_HOST_LONG_BODY_MAX, "long body size");
 _Static_assert(MD7_TUNNEL_PART_FIRST == MD7_HOST_PART_FIRST &&
                MD7_TUNNEL_PART_LAST == MD7_HOST_PART_LAST, "piece flags");
+_Static_assert(MD7_TUNNEL_SRC_BLE == MIDI_IN_SRC_BLE, "BLE source");
+_Static_assert(MD7_RELAY_MSG_MAX == MD7_SYSEX_MAX_MSG, "relayed message size");
 _Static_assert(MD7_CMD_SCREEN_SUBSCRIBE == MD7_HOST_SCREEN_SUBSCRIBE &&
                MD7_NOTICE_SCREEN_STATE == MD7_HOST_SCREEN_STATE &&
                MD7_NOTICE_SCREEN_TILE == MD7_HOST_SCREEN_TILE, "screen commands");
@@ -70,6 +76,15 @@ typedef struct {
 
 static QueueHandle_t s_queue;
 static _Atomic uint32_t s_dropped;
+
+/* Pieces from the Power In host. They have their own buffer because a burst
+ * of them would fill s_queue and push out Board A's replies: it holds the
+ * four messages an editor may have in flight, with room to spare. */
+#define RELAY_BUFFER 4096
+static EXT_RAM_BSS_ATTR uint8_t s_relay_store[RELAY_BUFFER];
+static StaticMessageBuffer_t s_relay_struct;
+static MessageBufferHandle_t s_relay;
+static atomic_bool s_relay_woken;      /* an ITEM_RELAY is on its way */
 
 /* Device ID for SysEx addressed to this unit: MIDI channel - 1 (0..15), the
  * usual convention. Device Inquiry to 7F (everyone) is answered as well. */
@@ -88,9 +103,9 @@ static void reply(uint8_t source, const uint8_t *msg, size_t len)
 
 /* ── MD-7 SysEx protocol (md7_sysex.h) ──────────────────────────────── */
 
-static md7_sysex_session_t s_sysex_session[2];   /* per MIDI_IN_SRC_* */
+static md7_sysex_session_t s_sysex_session[MIDI_IN_SRC_COUNT];
 static md7_card_t s_card;
-static bool s_editor[2];   /* said HELLO since boot: wants card notices */
+static bool s_editor[MIDI_IN_SRC_COUNT];   /* said HELLO since boot: wants card notices */
 
 static uint32_t now_ms(void)
 {
@@ -98,6 +113,31 @@ static uint32_t now_ms(void)
 }
 
 static md7_tunnel_t s_tunnel;                    /* requests for Board A */
+
+/* A whole message to the Power In host, through Board A. Runs on this task
+ * only, so messages never mix. */
+static bool send_relay(const uint8_t *msg, size_t len)
+{
+    static uint8_t counter;
+    static md7_relay_pace_t pace;
+    uint8_t data[MD7_RELAY_DATA_MAX];
+    size_t off = 0, n;
+    while ((n = md7_relay_split(msg, len, &off, &counter, data)) > 0) {
+        uint32_t us;
+        while ((us = md7_relay_wait_us(&pace, esp_timer_get_time())) > 0) {
+            vTaskDelay(pdMS_TO_TICKS((us + 999) / 1000));
+        }
+        if (uart_slave_c_send_relay(data, (uint8_t)n) != ESP_OK) return false;
+        md7_relay_sent(&pace, esp_timer_get_time(), n);
+    }
+    return true;
+}
+
+static bool send_wired(uint8_t source, const uint8_t *msg, size_t len)
+{
+    return source == MIDI_IN_SRC_POWER_IN ? send_relay(msg, len)
+                                          : usb_midi_dev_write_all(msg, len, 500);
+}
 
 static void send_sysex(void *ctx, uint8_t source, const uint8_t *msg,
                        size_t len)
@@ -110,18 +150,16 @@ static void send_sysex(void *ctx, uint8_t source, const uint8_t *msg,
         /* The mirror is the first thing to give way on a slow host. */
         uint32_t start = now_ms();
         if ((int32_t)(screen_quiet_until - start) > 0) return;
-        bool sent = usb_midi_dev_write_all(msg, len, 500);
+        bool sent = send_wired(source, msg, len);
         if (!sent || now_ms() - start > SCREEN_SLOW_MS) {
             screen_quiet_until = now_ms() + SCREEN_BACKOFF_MS;
         }
         return;
     }
-    if (source == MIDI_IN_SRC_USB) {
-        if (!usb_midi_dev_write_all(msg, len, 500)) {
-            ESP_LOGW(TAG, "SysEx message of %u bytes not sent", (unsigned)len);
-        }
-    } else {
+    if (source == MIDI_IN_SRC_BLE) {
         ble_midi_send_bytes(msg, len);
+    } else if (!send_wired(source, msg, len)) {
+        ESP_LOGW(TAG, "SysEx message of %u bytes not sent", (unsigned)len);
     }
 }
 
@@ -158,7 +196,6 @@ void md7_host_sync_cancelled(void)
 static void handle_md7_sysex(uint8_t source, const uint8_t *msg, size_t len)
 {
     static uint8_t reply_buf[MD7_SYSEX_MAX_MSG];
-    uint8_t host = source ? 1 : 0;
     const md7_sysex_device_t dev = {
         .ctx = (void *)(uintptr_t)source,
         .version_c = { FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH },
@@ -169,14 +206,14 @@ static void handle_md7_sysex(uint8_t source, const uint8_t *msg, size_t len)
                         (s_tunnel.caps_a & (MD7_CAP_PARAMS | MD7_CAP_SCREEN_STATE |
                                             MD7_CAP_SCREEN_TILES | MD7_CAP_PAGES_2_3)),
         .card = &s_card,
-        .host = host,
+        .host = source,
         .forward = forward_to_a,
     };
-    if (host == MIDI_IN_SRC_USB) md7_tunnel_heard(&s_tunnel, now_ms());
-    size_t n = md7_sysex_handle(&s_sysex_session[host], &dev, msg, len, reply_buf);
-    if (n && msg[6] == MD7_CMD_HELLO) s_editor[host] = true;
+    md7_tunnel_heard(&s_tunnel, source, now_ms());
+    size_t n = md7_sysex_handle(&s_sysex_session[source], &dev, msg, len, reply_buf);
+    if (n && msg[6] == MD7_CMD_HELLO) s_editor[source] = true;
     /* After the work: a long HASH or reload must not count as silence. */
-    md7_card_heard(&s_card, host, now_ms());
+    md7_card_heard(&s_card, source, now_ms());
     if (n) send_sysex(NULL, source, reply_buf, n);
 }
 
@@ -217,6 +254,29 @@ static void feed(midi_parser_t *p, uint8_t source, const uint8_t *bytes,
     }
 }
 
+static void drain_relay(void)
+{
+    static EXT_RAM_BSS_ATTR md7_relay_join_t join;
+    static EXT_RAM_BSS_ATTR midi_parser_t parser;   /* all zero = reset */
+    uint8_t data[MD7_RELAY_DATA_MAX];
+    uint32_t bad = join.bad;
+    size_t n;
+    atomic_store(&s_relay_woken, false);     /* before looking, not after */
+    while ((n = xMessageBufferReceive(s_relay, data, sizeof(data), 0)) > 0) {
+        if (md7_relay_is_short(data, n)) {
+            feed(&parser, MIDI_IN_SRC_POWER_IN, data, n);
+            continue;
+        }
+        size_t len = md7_relay_join(&join, data, n);
+        if (len && md7_sysex_is_ours(join.msg, len)) {
+            handle_md7_sysex(MIDI_IN_SRC_POWER_IN, join.msg, len);
+        }
+    }
+    if (join.bad != bad) {
+        ESP_LOGW(TAG, "Power In: %u bad piece(s) so far", (unsigned)join.bad);
+    }
+}
+
 static void midi_in_task(void *arg)
 {
     (void)arg;
@@ -240,7 +300,7 @@ static void midi_in_task(void *arg)
         if (item.source == ITEM_CARD_CHANGED) {
             static uint8_t notice[MD7_SYSEX_MAX_MSG];
             size_t n = md7_card_changed_notice((const char *)item.bytes, notice);
-            for (uint8_t src = 0; src < 2; src++) {
+            for (uint8_t src = 0; src < MIDI_IN_SRC_COUNT; src++) {
                 if (s_editor[src]) send_sysex(NULL, src, notice, n);
             }
         }
@@ -263,6 +323,8 @@ static void midi_in_task(void *arg)
         while ((n = usb_midi_dev_read(buf, sizeof(buf))) > 0) {
             feed(&usb_parser, MIDI_IN_SRC_USB, buf, n);
         }
+
+        drain_relay();       /* on every wake, for the same reason */
 
         midi_clock_poll();   /* a clock that stopped hands back to our own */
 
@@ -295,10 +357,13 @@ esp_err_t midi_in_init(void)
     md7_tunnel_init(&s_tunnel, &tunnel_io);
     s_queue = xQueueCreate(QUEUE_DEPTH, sizeof(midi_in_item_t));
     if (!s_queue) return ESP_ERR_NO_MEM;
-    /* 8192: the SysEx card commands (FatFs, and load_info.json's JSON parse
+    s_relay = xMessageBufferCreateStatic(sizeof(s_relay_store) - 1, s_relay_store,
+                                         &s_relay_struct);
+    /* 12288: the SysEx card commands (FatFs, and load_info.json's JSON parse
      * at the end of a sync) on top of the frame buffer
-     * uart_slave_send_framed_response() puts on the stack. */
-    if (xTaskCreate(midi_in_task, "midi_in", 8192, NULL, 5, NULL) != pdPASS) {
+     * uart_slave_send_framed_response() puts on the stack. Card writes alone
+     * have used 7032. */
+    if (xTaskCreate(midi_in_task, "midi_in", 12288, NULL, 5, NULL) != pdPASS) {
         vQueueDelete(s_queue);
         s_queue = NULL;
         return ESP_ERR_NO_MEM;
@@ -330,6 +395,17 @@ void midi_in_host_part(const uint8_t *data, size_t len)
     midi_in_item_t item = { .source = ITEM_HOST_PART, .len = (uint8_t)len };
     memcpy(item.bytes, data, len);
     xQueueSend(s_queue, &item, 0);
+}
+
+void midi_in_relay_part(const uint8_t *data, size_t len)
+{
+    if (!s_queue || !data || len == 0 || len > MD7_RELAY_DATA_MAX) return;
+    /* Full: the counter shows the gap, that message is dropped, and the host
+     * resends it. */
+    xMessageBufferSend(s_relay, data, len, 0);
+    if (atomic_exchange(&s_relay_woken, true)) return;
+    static const midi_in_item_t wake = { .source = ITEM_RELAY, .len = 0 };
+    xQueueSend(s_queue, &wake, 0);   /* full: the task is awake anyway */
 }
 
 void midi_in_sync_cancel(void)

@@ -25,6 +25,7 @@ extern "C" {
 #define MD7_TUNNEL_LONG_MAX    504   /* MD7_HOST_LONG_BODY_MAX: a notice in pieces */
 #define MD7_TUNNEL_QUIET_MS    3000  /* a host this quiet is gone (spec §4) */
 #define MD7_TUNNEL_STOP_MS     1000  /* at most one unasked stop to Board A */
+#define MD7_TUNNEL_SRC_BLE     1     /* MIDI_IN_SRC_BLE: gets no notices */
 /* CMD_HOST_RSP_PART flags (md7_protocol.h) */
 #define MD7_TUNNEL_PART_FIRST  0x01
 #define MD7_TUNNEL_PART_LAST   0x02
@@ -58,10 +59,14 @@ typedef struct {
     bool long_open;                /* a first piece came, the last not yet */
     bool part_known;
     uint8_t part_next;             /* the counter the next piece should carry */
-    /* The screen mirror: on while the USB host has subscribed and keeps
+    /* Notices go only to the wired host (USB or Power In) that last asked
+     * Board A about that kind of thing. */
+    uint8_t notice_host;
+    /* The screen mirror: on while screen_host has subscribed and keeps
      * talking; screen notices go nowhere otherwise, and Board A is told. */
+    uint8_t screen_host;
     bool screen_on;
-    uint32_t heard_ms;             /* USB host's last MD-7 message */
+    uint32_t heard_ms;             /* screen_host's last MD-7 message */
     bool stop_due;
     uint32_t next_stop_ms;
 } md7_tunnel_t;
@@ -81,14 +86,14 @@ void md7_tunnel_forward(md7_tunnel_t *t, uint8_t source,
 void md7_tunnel_from_a(md7_tunnel_t *t, const uint8_t *data, size_t n);
 
 /** CMD_HOST_RSP_PART data (flags + piece). The joined pieces are one notice
- *  body for the USB host; a lost piece drops that notice. */
+ *  body; a lost piece drops that notice. */
 void md7_tunnel_part_from_a(md7_tunnel_t *t, const uint8_t *data, size_t n);
 
-/** The USB host sent an MD-7 message (PING included): it is still there. */
-void md7_tunnel_heard(md7_tunnel_t *t, uint32_t now_ms);
+/** A host sent an MD-7 message (PING included): it is still there. */
+void md7_tunnel_heard(md7_tunnel_t *t, uint8_t source, uint32_t now_ms);
 
 /** Times out requests and asks Board A's version while it is unknown.
- *  Stops Board A's screen stream once the USB host has gone quiet.
+ *  Stops Board A's screen stream once its host has gone quiet.
  *  Returns how long until it needs calling again, UINT32_MAX = never. */
 uint32_t md7_tunnel_poll(md7_tunnel_t *t, uint32_t now_ms);
 

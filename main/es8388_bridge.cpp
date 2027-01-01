@@ -5,6 +5,7 @@
  * Uses I2C bus (initialized in amy_bridge.cpp).
  */
 #include "es8388_driver.h"
+#include "usb_audio_host.h"
 #include "pin_config_c.h"
 #include <cmath>   /* std::lround in volume_to_out1_reg */
 #include "driver/gpio.h"
@@ -33,8 +34,8 @@ static const char *TAG = "ES8388_BRIDGE";
 #define ES8388_OUT1_MAX     0x21
 
 static SemaphoreHandle_t s_codec_mutex;
-static uint8_t s_speaker_pct = 80;
-static uint8_t s_headphone_pct = 60;
+static uint8_t s_speaker_pct = 100;
+static uint8_t s_headphone_pct = 100;
 static bool s_headphone_active;
 static bool s_playback_started;
 /* Dual output: keep the speaker alive while headphones are plugged.  Board A
@@ -112,6 +113,24 @@ static constexpr uint8_t volume_to_out1_reg(uint8_t pct)
 static_assert(volume_to_out1_reg(0) == ES8388_OUT1_MIN, "0% must select minimum OUT1 gain");
 static_assert(volume_to_out1_reg(100) == ES8388_OUT1_MAX, "100% must select maximum OUT1 gain");
 
+/* USB-Audio host streaming with Dual Audio Output ON: the USB device and the
+ * local codec play the same block together, but the local side is the normal
+ * jack-switched output (headphones take over from the speaker, not speaker +
+ * headphones together).  Both carry the same per-source gains already applied
+ * in the AMY mix, so the local side stays at its full-scale codec setting. */
+static bool usb_dual_active(void)
+{
+    return s_dual_out && usb_audio_host_is_streaming();
+}
+
+/* Dual Audio Output's speaker+headphones-together applies to the local codec
+ * only; while USB-Audio streams, "dual" pairs the USB device with whichever
+ * local output the headphone jack has selected. */
+static bool local_dual_both(void)
+{
+    return s_dual_out && !usb_audio_host_is_streaming();
+}
+
 /* Dual output drives the speaker amplifier from the same jack decision as the
  * codec path, so the amp has to follow a settings change immediately (not on
  * the next plug event) — hence it lives here.  A 5 ms settle before enabling
@@ -119,7 +138,7 @@ static_assert(volume_to_out1_reg(100) == ES8388_OUT1_MAX, "100% must select maxi
  * settle, then unmute the amp, which avoids a pop. */
 static void apply_output_gate_locked(void)
 {
-    const bool want_amp = s_dual_out || !s_headphone_active;
+    const bool want_amp = local_dual_both() || !s_headphone_active;
     static bool s_amp_on = false;
     static bool s_pin_ready = false;
     if (!s_pin_ready) {
@@ -140,11 +159,20 @@ static void apply_output_gate_locked(void)
  *      speaker      -> OUT2 (LOUT2/ROUT2), 0x00 … 0x13 ceiling
  *      headphones   -> OUT1 (LOUT1/ROUT1), full analogue range
  * so the DAC always receives full-scale samples and no patch can be made
- * quiet by a stray digital gain.  The volume control is the only thing that
- * changes the level the user hears.
+ * quiet by a stray digital gain.  The user volume is the AMY per-source
+ * mixer gain (see amy_bridge_set_source_gain); this stage is normally held
+ * at 100 % (full scale / OUT2 ceiling), and only the factory speaker test
+ * moves it to a known level.
  */
 static void apply_active_volume_locked(void)
 {
+    const bool dual_both = local_dual_both();
+    const bool usb_dual = usb_dual_active();
+    /* The output stage runs at full scale: per-mode volumes are applied as
+     * per-source gains in the AMY mixer (Board A's source-gain commands), so
+     * attenuating the codec here would also attenuate the background
+     * Turntable WAV.  Diagnostic tones still use set_speaker/hp_vol to pick
+     * their known test level. */
     const uint8_t pct = s_headphone_active ? s_headphone_pct : s_speaker_pct;
     const bool muted = !s_playback_started || pct == 0;
     esp_err_t ret = ESP_OK;
@@ -158,8 +186,8 @@ static void apply_active_volume_locked(void)
      * moment the amp came up, while the nav knob moved only the headphones —
      * one knob has to own everything the user hears.  OUT2 still passes
      * through volume_to_out2_reg(), so the ceiling above always applies. */
-    const bool want_out1 = s_headphone_active || s_dual_out;
-    const bool want_out2 = !s_headphone_active || s_dual_out;
+    const bool want_out1 = s_headphone_active || dual_both;
+    const bool want_out2 = !s_headphone_active || dual_both;
     const uint8_t out1_reg = volume_to_out1_reg(pct);
     const uint8_t out2_reg = volume_to_out2_reg(pct);
     if (want_out1) {
@@ -180,7 +208,7 @@ static void apply_active_volume_locked(void)
          * always be 0.0 dB (or "muted"), which is the invariant above. */
         ESP_LOGI(TAG, "volume path: %s%s %u%%%s → DAC digital %s, OUT1=0x%02X OUT2=0x%02X",
                  s_headphone_active ? "headphone" : "speaker",
-                 s_dual_out ? "+dual" : "", pct,
+                 usb_dual ? "+usb-dual" : (dual_both ? "+dual" : ""), pct,
                  muted ? " (muted)" : "",
                  muted ? "-96 dB" : "0.0 dB", out1_reg, out2_reg);
     }
@@ -259,6 +287,17 @@ void es8388_dual_out_init(void)
 bool es8388_get_dual_out(void)
 {
     return s_dual_out;
+}
+
+/* Re-apply routing/volume after the USB-audio stream starts/stops or its
+ * volume changes: with Dual Audio Output ON the local codec then follows the
+ * USB-Audio volume and the jack-switched speaker/headphone route. */
+void es8388_refresh_output(void)
+{
+    SemaphoreHandle_t mutex = codec_mutex();
+    if (!mutex || xSemaphoreTake(mutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
+    apply_active_volume_locked();
+    xSemaphoreGive(mutex);
 }
 
 uint8_t es8388_get_speaker_vol(void)

@@ -581,6 +581,11 @@ void set_event_for_osc(int base_osc, int rel_osc, struct amy_event *event) {
     // We assume event has already been cleared.
     // We do not set the osc field of the event.
     int osc = base_osc + rel_osc;
+    // Oscs are lazily allocated; an instrument's claimed osc range can
+    // include oscs no delta has touched yet.  Unallocated means all-default,
+    // so the cleared event is already the right answer.
+    if (osc < 0 || osc >= (int)(AMY_OSCS + AMY_NUM_BUSES)
+        || synth[osc] == NULL) return;
     // Generate the reference "empty synth".
     struct synthinfo empty_synth;
     // We need to have space for the breakpoints.
@@ -790,6 +795,9 @@ void patches_store_patch(amy_event *e, char * patch_string) {
                 (int32_t)(patch_index + _PATCHES_FIRST_USER_PATCH),
                 (int32_t)_PATCHES_FIRST_USER_PATCH,
                 (int32_t)(_PATCHES_FIRST_USER_PATCH + (int32_t)max_num_memory_patches));
+        // Don't leave the rejected (possibly auto-assigned) number in the
+        // event, or the rest of event handling would try to load it.
+        AMY_UNSET(e->patch_number);
         return;
     }
     if (patch_index >= next_user_patch_index)  next_user_patch_index = patch_index + 1;
@@ -1021,6 +1029,8 @@ uint8_t patches_voices_for_event(amy_event *e, uint16_t voices[]) {
                 uint32_t playback_time = amy_sysclock();
                 if(AMY_IS_SET(e->time)) playback_time = e->time;
                 playback_time += instrument_noteon_delay_ms(e->synth);
+                // See amy_process_event(): dodge the u32 "unset" sentinel.
+                if(AMY_IS_UNSET(playback_time)) playback_time++;
                 e->time = playback_time;
                 //fprintf(stderr, "synth %d note %d delay %d time %d\n", e->synth, (int)roundf(e->midi_note), instrument_noteon_delay_ms(e->synth), e->time);
             }
@@ -1111,9 +1121,17 @@ uint8_t patches_voices_for_load_synth(amy_event *e, uint16_t voices[]) {
     // When load_patch specifies a synth, convert that into voices.
     // e->synth is assumed to be set.
     int num_voices = 0;
+    uint16_t requested_voices = e->num_voices;
+    // The voices[] array (and instrument_init, which aborts) can only take
+    // MAX_VOICES_PER_INSTRUMENT; the wire can ask for anything.
+    if (AMY_IS_SET(requested_voices) && requested_voices > MAX_VOICES_PER_INSTRUMENT) {
+        fprintf(stderr, "synth %" PRId32 ": num_voices %" PRIu16 " clamped to %d\n",
+                (int32_t)e->synth, requested_voices, MAX_VOICES_PER_INSTRUMENT);
+        requested_voices = MAX_VOICES_PER_INSTRUMENT;
+    }
     // If the instrument is alread initialized, copy the voice numbers.
     num_voices = instrument_get_num_voices(e->synth, voices);
-    if (AMY_IS_SET(e->num_voices) && e->num_voices != num_voices) {
+    if (AMY_IS_SET(requested_voices) && requested_voices != num_voices) {
         // If we did already have voice oscs, release them.
         for (int32_t i = 0; i < num_voices; ++i) {
             release_voice_oscs(voices[i]);
@@ -1121,14 +1139,14 @@ uint8_t patches_voices_for_load_synth(amy_event *e, uint16_t voices[]) {
         num_voices = 0;
         // Find avaliable voices with a single pass through voice_to_base_osc.
         uint32_t v = 0;
-        for (int32_t i = 0; i < e->num_voices; ++i) {
+        for (int32_t i = 0; i < requested_voices; ++i) {
             while (v < amy_global.config.max_voices) {
                 if (AMY_IS_UNSET(voice_to_base_osc[v])) break;
                 ++v;
             }
             if (v == amy_global.config.max_voices)  {
                 fprintf(stderr, "ran out of voices allocating %" PRId32 " voices to synth %" PRId32 ", ignoring.",
-                        (int32_t)e->num_voices, (int32_t)e->synth);
+                        (int32_t)requested_voices, (int32_t)e->synth);
                 patches_debug();
                 return 0;
             }
@@ -1214,8 +1232,17 @@ void patches_load_patch(amy_event *e) {
             message = edited ? edited : (char*)patch_commands[patch_number];
             oscs_per_voice = patch_oscs[patch_number];
         } else {
-            // User-defined patch
+            // User-defined patch.  patch_number can be out of range here (an
+            // unset instrument patch reads back as UNSET/0xffff, and a wire
+            // message can name any number), so bounds-check before indexing.
             int32_t patch_index = patch_number - _PATCHES_FIRST_USER_PATCH;
+            if (patch_index < 0 || patch_index >= (int32_t)max_num_memory_patches) {
+                fprintf(stderr, "load patch number %" PRIu16 " is out of range (%" PRId32 " .. %" PRId32 ") (synth %" PRId32 "), ignored\n",
+                        patch_number, (int32_t)_PATCHES_FIRST_USER_PATCH,
+                        (int32_t)(_PATCHES_FIRST_USER_PATCH + (int32_t)max_num_memory_patches - 1),
+                        (int32_t)e->synth);
+                return;
+            }
             oscs_per_voice = memory_patch_oscs[patch_index];
             if(oscs_per_voice > 0){
                 deltas = memory_patch_deltas[patch_index];

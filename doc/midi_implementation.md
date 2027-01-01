@@ -13,7 +13,7 @@ Board C stay in step, and nothing new needs storing.
 
 | Message                                | Board C                                                           |
 | -------------------------------------- | ----------------------------------------------------------------- |
-| Channel messages (all channels)        | Forwarded to A: `CMD_MIDI_IN` + source (0 USB, 1 BLE) + 1–3 bytes |
+| Channel messages (all channels)        | Forwarded to A: `CMD_MIDI_IN` + source (0 USB, 1 BLE, 2 Power In) + 1–3 bytes |
 | System common                          | Forwarded to A                                                    |
 | Clock `F8`                             | Followed here when the clock setting is External; else dropped (section 5.1) |
 | Start, Continue, Stop (`FA` `FB` `FC`) | Forwarded to A when the setting is External; else dropped         |
@@ -25,6 +25,17 @@ Board C stay in step, and nothing new needs storing.
 Running status, SysEx and real-time bytes inside other messages are already resolved: every
 `CMD_MIDI_IN` holds one complete, valid message. Note on with velocity 0 arrives as sent;
 Board A treats it as note off.
+
+**Power In** is Board A's own USB MIDI port, so one lead can power the MD-7 and connect it. Board A
+passes on channel messages and MD-7 SysEx (`CMD_RELAY_TO_C`), and Board C handles them like the
+others and sends its own channel messages there too (`CMD_RELAY_TO_A`). Board A answers Device
+Inquiry on that port itself, with model `02 00`. Clock, Start, Stop, system common and other SysEx
+do not cross.
+
+The Data port's USB role (audio host or USB-MIDI device) is parked while Board A's Settings →
+Firmware page is open: `CMD_USB_UPDATE_MODE 1` makes Board C boot with both roles skipped so the
+USB-Serial-JTAG console the web updater flashes enumerates, without touching the saved roles;
+`CMD_USB_UPDATE_MODE 0` returns to the saved role. Both restart Board C.
 
 ## 2. Channel
 
@@ -185,7 +196,7 @@ UART is on the path of a key press or a note.
 **Send.** Board C turns each second tick of its own sequencer into `F8` (24 per quarter note). When a
 page starts, Board C sends `FA` on the tick on which the page fires its first step, then `F8`s; when
 the page stops, or the setting changes, it sends `FC` and stops the clock. `FA` and `FC` and the `F8`s
-go out on the connected transport (USB or Bluetooth), on no channel. Continue is not sent.
+go out on the connected transport (USB or Bluetooth, not Power In), on no channel. Continue is not sent.
 
 ## 6. Other modes (later)
 

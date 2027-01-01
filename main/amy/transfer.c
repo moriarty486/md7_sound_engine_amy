@@ -786,11 +786,17 @@ int wave_parse_header(uint32_t handle, wave_info_t *info, uint32_t *data_bytes,
                 fmt_read += sizeof(ext);
                 audio_format = read_u16_le(ext + 8);
             }
-            if (audio_format != 1 || bits_per_sample != 16 ||
+            /* PCM integer only: 16, 24 or 32 bits per sample.  Wider samples
+             * are narrowed to 16 bits as they are read (see
+             * wave_read_pcm_frames_s16). */
+            if (audio_format != 1 ||
+                (bits_per_sample != 16 && bits_per_sample != 24 &&
+                 bits_per_sample != 32) ||
                 tmp_info.sample_rate == 0 ||
                 tmp_info.channels == 0 || tmp_info.channels > 2) {
                 return 0;
             }
+            tmp_info.bytes_per_sample = (uint8_t)(bits_per_sample / 8);
             if (!skip_bytes(handle, chunk_size - fmt_read)) {
                 return 0;
             }
@@ -826,12 +832,22 @@ int wave_parse_header(uint32_t handle, wave_info_t *info, uint32_t *data_bytes,
     }
     return 0;
 }
-uint32_t wave_read_pcm_frames_s16(uint32_t handle, uint16_t channels, 
-        uint32_t *bytes_remaining, int16_t *dest, uint32_t max_frames) {
+/* Frames staged per conversion chunk when the file's samples are wider than
+ * 16 bits: the callers are the audio-render and SD-prefetch tasks, whose
+ * stacks cannot hold a whole read of 24-bit samples.  128 stereo frames of
+ * 4 bytes is 1 KB. */
+#define WAVE_CONVERT_CHUNK_FRAMES 128u
+
+uint32_t wave_read_pcm_frames_s16(uint32_t handle, uint16_t channels,
+        uint8_t bytes_per_sample, uint32_t *bytes_remaining, int16_t *dest,
+        uint32_t max_frames) {
     if (dest == NULL || bytes_remaining == 0 || channels == 0 || channels > 2) {
         return 0;
     }
-    uint32_t bytes_per_frame = channels * 2;
+    if (bytes_per_sample < 2 || bytes_per_sample > 4) {
+        return 0;
+    }
+    uint32_t bytes_per_frame = (uint32_t)channels * bytes_per_sample;
     if (*bytes_remaining < bytes_per_frame) {
         return 0;
     }
@@ -846,14 +862,12 @@ uint32_t wave_read_pcm_frames_s16(uint32_t handle, uint16_t channels,
     if (amy_global.config.amy_external_fread_hook == NULL) {
         return 0;
     }
-    /* Fast path: a streamed 16-bit PCM file has exactly the layout `dest`
-     * wants, so read straight into it.  The generic path below stages each
-     * read through a fixed (AMY_BLOCK_SIZE*PCM_FILE_BUFFER_MULT+1)-frame
-     * stack buffer, which silently capped every read at 2048 stereo frames:
-     * a 64-block read-ahead request arrived here and left as 8 blocks, so
-     * the deck went back to refilling every 42 ms. */
+    /* Fast path: a streamed 16-bit little-endian PCM file has exactly the
+     * layout `dest` wants, so read straight into it.  The chunked path below
+     * capped a large read-ahead request at its buffer, so the deck went back
+     * to refilling every audio block. */
 #if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ != __ORDER_BIG_ENDIAN__)
-    {
+    if (bytes_per_sample == 2) {
         uint32_t got = amy_global.config.amy_external_fread_hook(
             handle, (uint8_t *)dest, max_bytes);
         got -= got % bytes_per_frame;
@@ -863,29 +877,31 @@ uint32_t wave_read_pcm_frames_s16(uint32_t handle, uint16_t channels,
         *bytes_remaining -= got;
         return got / bytes_per_frame;
     }
-#else
-    uint8_t raw_buf[(AMY_BLOCK_SIZE * PCM_FILE_BUFFER_MULT + 1) * 4];
-    if (max_bytes > sizeof(raw_buf)) {
-        max_bytes = sizeof(raw_buf) - (sizeof(raw_buf) % bytes_per_frame);
-        frames_to_read = max_bytes / bytes_per_frame;
-    }
-    uint32_t got = amy_global.config.amy_external_fread_hook(handle, raw_buf, max_bytes);
-    got -= got % bytes_per_frame;
-    if (got == 0) {
-        return 0;
-    }
-    frames_to_read = got / bytes_per_frame;
-    *bytes_remaining -= got;
-    if (channels == 1) {
-        for (uint32_t i = 0; i < frames_to_read; i++) {
-            dest[i] = (int16_t)read_u16_le(raw_buf + i * 2);
-        }
-    } else {
-        for (uint32_t i = 0; i < frames_to_read; i++) {
-            dest[i * 2] = (int16_t)read_u16_le(raw_buf + i * 4);
-            dest[i * 2 + 1] = (int16_t)read_u16_le(raw_buf + i * 4 + 2);
-        }
-    }
-    return frames_to_read;
 #endif
+    /* 24- and 32-bit PCM: each sample is little-endian; keep the top 16 bits
+     * (truncating the low 8/16 bits) and stage the raw bytes in a small
+     * chunk buffer so the stack stays small. */
+    uint8_t raw[WAVE_CONVERT_CHUNK_FRAMES * 2 * 4];
+    uint32_t frames_done = 0;
+    while (frames_done < frames_to_read) {
+        uint32_t chunk_frames = frames_to_read - frames_done;
+        if (chunk_frames > WAVE_CONVERT_CHUNK_FRAMES) {
+            chunk_frames = WAVE_CONVERT_CHUNK_FRAMES;
+        }
+        uint32_t chunk_bytes = chunk_frames * bytes_per_frame;
+        uint32_t got = amy_global.config.amy_external_fread_hook(handle, raw, chunk_bytes);
+        uint32_t got_frames = got / bytes_per_frame;
+        int16_t *out = dest + (size_t)frames_done * (uint32_t)channels;
+        uint32_t samples = got_frames * (uint32_t)channels;
+        for (uint32_t i = 0; i < samples; i++) {
+            const uint8_t *s = raw + (size_t)i * bytes_per_sample;
+            out[i] = (int16_t)read_u16_le(s + bytes_per_sample - 2);
+        }
+        frames_done += got_frames;
+        *bytes_remaining -= got_frames * bytes_per_frame;
+        if (got < chunk_bytes) {
+            break;      /* short read: end of the data chunk */
+        }
+    }
+    return frames_done;
 }

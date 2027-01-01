@@ -1,5 +1,8 @@
 #include "usb_audio_host.h"
 #include "usb_headset_hid.h"
+#include "midi_out.h"
+#include "usb_update_mode.h"
+#include "es8388_driver.h"
 #include "pin_config_c.h"
 
 #include <inttypes.h>
@@ -17,6 +20,7 @@
 #include "usb/usb_host.h"
 #include "usb/uac.h"
 #include "usb/uac_host.h"
+#include "soc/usb_dwc_struct.h"
 
 static const char *TAG = "USB_AUDIO";
 
@@ -56,6 +60,7 @@ enum {
     USB_AUDIO_STATUS_START_ERROR = 6,
     USB_AUDIO_STATUS_TRANSFER_ERROR = 7,
     USB_AUDIO_STATUS_WRITE_ERROR = 8,
+    USB_AUDIO_STATUS_LOADING = 9,   /* device attached, stream starting */
 };
 
 typedef struct {
@@ -483,7 +488,10 @@ static esp_err_t open_speaker(uint8_t addr, uint8_t iface_num)
         goto fail;
     }
 
-    uint8_t volume = atomic_load_explicit(&s_volume, memory_order_relaxed);
+    /* The UAC feature-unit volume stays at full scale: Board A applies the
+     * user's per-mode level as a source gain in AMY, so attenuating here
+     * would also change the background Turntable WAV's level. */
+    const uint8_t volume = 100;
     esp_err_t volume_ret = uac_host_device_set_volume(handle, volume);
     if (volume_ret != ESP_OK && volume_ret != ESP_ERR_NOT_SUPPORTED) {
         ESP_LOGW(TAG, "Set volume failed: %s", esp_err_to_name(volume_ret));
@@ -503,6 +511,9 @@ static esp_err_t open_speaker(uint8_t addr, uint8_t iface_num)
                retried_stale ? (esp_err_t)0xBEEF : ESP_OK);
     ESP_LOGI(TAG, "USB speaker active: %" PRIu32 "Hz 16-bit stereo, volume %u%%",
              selected_rate, volume);
+    /* Dual Audio Output ON: the local codec now plays alongside USB and
+     * follows the USB-Audio volume / headphone-jack route. */
+    es8388_refresh_output();
     return ESP_OK;
 
 fail:
@@ -519,6 +530,8 @@ static void close_speaker(uac_host_device_handle_t handle)
     xQueueReset(s_pcm_queue);
     uac_host_device_close(handle);
     ESP_LOGW(TAG, "USB speaker disconnected");
+    /* Back to the local-only routing, volume and Dual Audio Output rules. */
+    es8388_refresh_output();
 }
 
 static void clear_mic_ring(void)
@@ -580,12 +593,74 @@ static void drain_microphone(void)
     }
 }
 
+/* ── Hot-plug assist ─────────────────────────────────────────────────
+ * Plugged into an already-powered USB-C Data port, some bus-powered dongles
+ * never bring up their USB side (D+ stays low, HPRT.PRTCONNSTS stays 0), so
+ * the host does not see a connection until the port 5V is cycled.  While no
+ * device is attached, briefly drop the 5V enable so a freshly inserted
+ * device gets a clean power-up.  Only runs while PCSTS reports no device, so
+ * an enumerating or streaming device is never disturbed. */
+#define USB_HOTPLUG_PULSE_MS     200
+#define USB_HOTPLUG_PERIOD_MS    1000
+#define USB_LOADING_TIMEOUT_MS   4000
+
+static bool usb_port_device_connected(void)
+{
+    /* HPRT.PRTCONNSTS (bit 0): a device is attached to the root port. */
+    return (USB_DWC.hprt_reg.val & 0x1U) != 0;
+}
+
+static void usb_hotplug_poll(void)
+{
+    static TickType_t loading_since;
+    static TickType_t last_pulse;
+    static bool loading_hold;
+    TickType_t now = xTaskGetTickCount();
+    bool connected = usb_port_device_connected();
+    uint8_t status = usb_audio_host_get_status();
+
+    if (connected) {
+        /* Device attached but not streaming yet: tell Board A so the nav and
+         * Free Play volume readouts can show "Loading..." while the UAC
+         * interface opens and starts. */
+        if (status == USB_AUDIO_STATUS_WAITING && !loading_hold) {
+            set_status(USB_AUDIO_STATUS_LOADING, ESP_OK);
+            loading_since = now;
+            loading_hold = true;
+        } else if (status == USB_AUDIO_STATUS_LOADING &&
+                   (now - loading_since) >
+                       pdMS_TO_TICKS(USB_LOADING_TIMEOUT_MS)) {
+            /* Attached device with no usable UAC interface — stop claiming
+             * it is loading. */
+            set_status(USB_AUDIO_STATUS_WAITING, ESP_OK);
+        }
+        return;
+    }
+
+    loading_hold = false;
+    if (status == USB_AUDIO_STATUS_LOADING ||
+        status >= USB_AUDIO_STATUS_UNSUPPORTED) {
+        /* Device gone: clear a stale loading/error state. */
+        set_status(USB_AUDIO_STATUS_WAITING, ESP_OK);
+    }
+
+    if ((now - last_pulse) < pdMS_TO_TICKS(USB_HOTPLUG_PERIOD_MS)) return;
+    last_pulse = now;
+    gpio_set_level(PIN_USB_AUDIO_EN, 0);
+    vTaskDelay(pdMS_TO_TICKS(USB_HOTPLUG_PULSE_MS));
+    gpio_set_level(PIN_USB_AUDIO_EN, 1);
+}
+
 static void usb_audio_manager_task(void *arg)
 {
     (void)arg;
     for (;;) {
         QueueSetMemberHandle_t ready = xQueueSelectFromSet(s_queue_set,
-                                                           portMAX_DELAY);
+                                                           pdMS_TO_TICKS(50));
+        if (ready == NULL) {
+            usb_hotplug_poll();
+            continue;
+        }
         if (ready == s_event_queue) {
             usb_audio_event_t event;
             if (xQueueReceive(s_event_queue, &event, 0) != pdTRUE) continue;
@@ -683,33 +758,52 @@ bool usb_audio_host_is_enabled(void)
     return enabled != 0;
 }
 
-/* ── Enable indicator (PIN_USB_AUDIO_EN) ─────────────────────────────
- * This will turn on 5v (HIGH) while USB audio is enabled, LOW otherwise.  
- * 5.1k pulldown to GND on CC1/CC2 pins so usb-c controllers can detect the device as a sink.
- * But when usb-audio is enabled, e.g. usb-c headphone or speaker, we still want 5v to power the device. 
- * So we use a GPIO to drive the 5v pin, and set it HIGH when usb-audio is enabled.
- * Driven at boot and on
- * every change of the setting: toggling reboots the board to switch USB
- * roles, so the boot-time call is what holds the new level afterwards,
- * while the toggle-time call makes the pin move immediately (before the
- * restart) instead of at the next boot. */
-static void usb_audio_sync_indicator(void)
-{
-    bool enabled = usb_audio_host_is_enabled();
+/* ── 5V port enable (PIN_USB_AUDIO_EN) ───────────────────────────────
+ * HIGH powers the USB-C Data port's 5V output for the USB-audio host role,
+ * LOW otherwise.  5.1k pulldowns on CC1/CC2 identify the board as a sink,
+ * so the port needs this GPIO to power a USB-C speaker or headset.
+ *
+ * Timing:
+ *   - Boot: usb_audio_host_power_prepare() sets it right after NVS init,
+ *     before the startup delay and peripheral init, so a connected device
+ *     has VBUS well before usb_host_install() starts the host.
+ *   - Role switch: usb_audio_host_set_enabled() drops it before rebooting;
+ *     the next boot raises it again only if the audio-host role won.
+ *   - usb_audio_host_start() re-asserts it before usb_host_install() for
+ *     callers that skip power_prepare(). */
+static bool s_5v_configured;
+static bool s_5v_port_on;
 
-    gpio_config_t cfg = {
-        .pin_bit_mask = 1ULL << PIN_USB_AUDIO_EN,
-        /* Input kept enabled so the pad level can be read back and logged */
-        .mode         = GPIO_MODE_INPUT_OUTPUT,
-        .pull_up_en   = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type    = GPIO_INTR_DISABLE,
-    };
-    if (gpio_config(&cfg) != ESP_OK) return;
-    gpio_set_level(PIN_USB_AUDIO_EN, enabled ? 1 : 0);
-    ESP_LOGI(TAG, "USB-audio indicator GPIO%d = %d (pad reads %d)",
-             PIN_USB_AUDIO_EN, (int)enabled,
+static void usb_audio_set_5v(bool on)
+{
+    if (!s_5v_configured) {
+        gpio_config_t cfg = {
+            .pin_bit_mask = 1ULL << PIN_USB_AUDIO_EN,
+            /* Input kept enabled so the pad level can be read back and logged */
+            .mode         = GPIO_MODE_INPUT_OUTPUT,
+            .pull_up_en   = GPIO_PULLUP_DISABLE,
+            .pull_down_en = GPIO_PULLDOWN_DISABLE,
+            .intr_type    = GPIO_INTR_DISABLE,
+        };
+        if (gpio_config(&cfg) != ESP_OK) return;
+        s_5v_configured = true;
+    }
+    gpio_set_level(PIN_USB_AUDIO_EN, on ? 1 : 0);
+    s_5v_port_on = on;
+    ESP_LOGI(TAG, "USB 5V port enable GPIO%d = %d (pad reads %d)",
+             PIN_USB_AUDIO_EN, (int)on,
              gpio_get_level(PIN_USB_AUDIO_EN));
+}
+
+void usb_audio_host_power_prepare(void)
+{
+    /* USB audio and USB-MIDI share the OTG and are exclusive; the audio role
+     * wins if a pre-fix build left both stored (app_main clears the MIDI flag
+     * before starting the host).  Switching USB-MIDI on always clears the
+     * audio flag, so this is LOW for a genuine device-role boot.
+     * In update mode the Data port belongs to the computer (serial console),
+     * so its 5V output stays off. */
+    usb_audio_set_5v(!usb_update_mode_active() && usb_audio_host_is_enabled());
 }
 
 bool usb_audio_host_is_streaming(void)
@@ -772,9 +866,18 @@ esp_err_t usb_audio_host_set_enabled(bool enabled)
     ret = nvs_set_u8(handle, USB_AUDIO_NVS_KEY, enabled ? 1 : 0);
     if (ret == ESP_OK) ret = nvs_commit(handle);
     nvs_close(handle);
-    if (ret != ESP_OK || previous == enabled) return ret;
+    if (ret != ESP_OK) return ret;
 
-    usb_audio_sync_indicator();
+    /* USB audio host and the USB-MIDI device role share the OTG: enabling
+     * the host wins, mirroring midi_out_set_enabled() making USB-MIDI win
+     * when it is switched on.  Without this, a boot with USB-MIDI active
+     * skipped usb_audio_host_start() and the 5V port never came up. */
+    bool midi_role_was_on = enabled && midi_out_usb_role_clear();
+    if (previous == enabled && !midi_role_was_on) return ret;
+
+    /* Cut the 5V port across the restart: the next boot raises it early
+     * only if the audio-host role actually starts (power_prepare). */
+    usb_audio_set_5v(false);
     ESP_LOGW(TAG, "USB-Audio %s saved; rebooting USB role",
              enabled ? "ON" : "OFF");
     if (!enabled) {
@@ -790,15 +893,12 @@ esp_err_t usb_audio_host_set_enabled(bool enabled)
 esp_err_t usb_audio_host_set_volume(uint8_t pct)
 {
     if (pct > 100) pct = 100;
+    /* State only: the UAC hardware volume is fixed at full scale and Board A
+     * applies the active mode's level as an AMY source gain.  This value is
+     * what status/inline-headset reports carry so the host page and the
+     * headset buttons track the selected mode's USB volume. */
     atomic_store_explicit(&s_volume, pct, memory_order_relaxed);
-    if (!s_event_queue) return ESP_OK;
-
-    usb_audio_event_t event = {
-        .group = USB_AUDIO_EVENT_VOLUME,
-        .volume = pct,
-    };
-    return xQueueSend(s_event_queue, &event, pdMS_TO_TICKS(20)) == pdTRUE
-        ? ESP_OK : ESP_ERR_TIMEOUT;
+    return ESP_OK;
 }
 
 uint8_t usb_audio_host_get_volume(void)
@@ -818,26 +918,25 @@ uint8_t usb_audio_host_adjust_volume(int8_t delta)
     } while (!atomic_compare_exchange_weak_explicit(
         &s_volume, &current, updated, memory_order_relaxed,
         memory_order_relaxed));
-
-    if (s_event_queue) {
-        usb_audio_event_t event = {
-            .group = USB_AUDIO_EVENT_VOLUME,
-            .volume = updated,
-        };
-        xQueueSend(s_event_queue, &event, 0);
-    }
+    /* Reported to Board A, which turns it into the selected mode's source
+     * gain; the UAC feature-unit volume is not touched (it stays at 100). */
     return updated;
 }
 
 esp_err_t usb_audio_host_start(void)
 {
-    /* Runs whether or not USB audio is enabled: the indicator must be LOW
-     * on a disabled boot as well. */
-    usb_audio_sync_indicator();
-    if (!usb_audio_host_is_enabled()) {
+    /* Runs whether or not USB audio is enabled: the 5V port must be LOW on a
+     * disabled boot as well.  power_prepare() normally set it early in boot;
+     * re-assert here in case that was skipped. */
+    bool enabled = usb_audio_host_is_enabled();
+    bool was_on = s_5v_port_on;
+    usb_audio_set_5v(enabled);
+    if (!enabled) {
         set_status(USB_AUDIO_STATUS_DISABLED, ESP_OK);
         return ESP_OK;
     }
+    /* If VBUS was only just switched on, let it rise before the host starts. */
+    if (!was_on) vTaskDelay(pdMS_TO_TICKS(50));
     s_event_queue = xQueueCreate(USB_AUDIO_EVENT_DEPTH,
                                  sizeof(usb_audio_event_t));
     s_pcm_queue = xQueueCreate(USB_AUDIO_QUEUE_DEPTH,
@@ -900,19 +999,21 @@ esp_err_t usb_audio_host_start(void)
         return ret;
     }
 
+    set_status(USB_AUDIO_STATUS_WAITING, ESP_OK);
+    set_mic_status(USB_AUDIO_STATUS_WAITING, ESP_OK);
+
     if (xTaskCreatePinnedToCore(usb_audio_manager_task, "usb_audio", 6144,
                                 NULL, USB_AUDIO_MANAGER_PRIO, NULL, 0) != pdPASS) {
         set_error_status(USB_AUDIO_STATUS_INIT_ERROR, ESP_ERR_NO_MEM);
         return ESP_ERR_NO_MEM;
     }
 
-    set_status(USB_AUDIO_STATUS_WAITING, ESP_OK);
-    set_mic_status(USB_AUDIO_STATUS_WAITING, ESP_OK);
     ESP_LOGW(TAG, "USB host mode active on GPIO19/20; programming USB offline");
     return ESP_OK;
 }
 
-bool usb_audio_host_write(const int16_t *samples, size_t bytes)
+bool usb_audio_host_write(const int16_t *samples, size_t bytes,
+                          bool wait)
 {
     if (!samples || bytes != USB_AUDIO_BLOCK_BYTES || !s_pcm_queue ||
         !atomic_load_explicit(&s_streaming, memory_order_acquire)) return false;
@@ -931,6 +1032,12 @@ bool usb_audio_host_write(const int16_t *samples, size_t bytes)
         if (!output_frames) return false;
         block.bytes = output_frames * USB_AUDIO_CHANNELS * sizeof(int16_t);
     } else {
+        return false;
+    }
+    if (!wait) {
+        /* Shared-output mode: never stall the render pump on the USB side. */
+        if (xQueueSend(s_pcm_queue, &block, 0) == pdTRUE) return true;
+        atomic_fetch_add_explicit(&s_dropped_blocks, 1, memory_order_relaxed);
         return false;
     }
     while (atomic_load_explicit(&s_streaming, memory_order_acquire)) {

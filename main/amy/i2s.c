@@ -58,6 +58,7 @@
 
 #include "driver/i2s_std.h"
 #include "esp_timer.h"
+#include "freertos/semphr.h"
 
 extern void amy_bridge_render_timing(int64_t used_us);
 extern void amy_bridge_render_split(int64_t deltas_us, int64_t cores_us,
@@ -260,24 +261,27 @@ TaskHandle_t amy_fill_buffer_handle;
 // Task to notify when amy_update is waiting for a completed buffer
 TaskHandle_t amy_update_handle = NULL;
 
-// Who esp_render_task tells that it is done.
-TaskHandle_t amy_render_task_done_handle = NULL;
+// Signals completion from esp_render_task back to esp_render_on_cores.  A
+// dedicated semaphore, not a task notification: the joining task can be any app
+// task (e.g. the one running amy_update()), and apps commonly pace such a task
+// with task notifications of their own.  A join on the shared default-index
+// notification counter can be released early by an unrelated notify, making the
+// caller combine the worker's half-written buffer.
+static SemaphoreHandle_t esp_render_done_sem = NULL;
 
 // Render the second core
 void esp_render_task( void * pvParameters) {
     while(1) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);  // from esp_render_on_cores
         amy_render(0, AMY_OSCS/2, 1);
-        // Tell (someone) we're done.
-        xTaskNotifyGive(amy_render_task_done_handle);  // to esp_render_on_cores
+        // Tell the caller we're done.
+        xSemaphoreGive(esp_render_done_sem);  // to esp_render_on_cores
     }
 }
 
 void esp_render_on_cores() {
     // Call amy_render on all the oscs, using multicore if available.
     if (amy_global.config.platform.multicore) {
-        // Tell the esp_render_task to inform *us* when it's done.
-        amy_render_task_done_handle = xTaskGetCurrentTaskHandle();
         // Tell the other core to start rendering.
         xTaskNotifyGive(amy_render_handle);  // to esp_render_task
         // Render me
@@ -285,7 +289,7 @@ void esp_render_on_cores() {
         amy_render(AMY_OSCS/2, AMY_OSCS, 0);
         int64_t own_t1 = esp_timer_get_time();
         // Wait for the other core to finish
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);  // from esp_render_task
+        xSemaphoreTake(esp_render_done_sem, portMAX_DELAY);  // from esp_render_task
         amy_bridge_render_core_wait(own_t1 - own_t0,
                                     esp_timer_get_time() - own_t1);
     } else {
@@ -331,6 +335,11 @@ void esp_fill_audio_buffer_task() {
 	}
         // Get ready to render
         int64_t block_t0 = esp_timer_get_time();
+        // The whole block, flush to mix, under the render lock (released
+        // before the timing/log and the i2s write, so a flush or patch load
+        // gets in while we wait on the DMA). esp_render_task renders its half
+        // on the other core inside this hold without taking the lock itself.
+        amy_grab_render_lock();
         amy_execute_deltas();
         int64_t seg1 = esp_timer_get_time();
 
@@ -340,6 +349,7 @@ void esp_fill_audio_buffer_task() {
 
         // Write to i2s
         output_sample_type *block = amy_fill_buffer();
+        amy_release_render_lock();
         /* MD-7: block render cost, for the budget meter in amy_bridge.cpp.
          * Split into deltas / render / mix so a slow block can be attributed
          * instead of guessed at. */
@@ -378,7 +388,8 @@ void amy_platform_init() {
     }
     if (amy_global.config.platform.multicore) {
         // On ESP, multicore starts a second thread even if multithread is not requested.
-        // Create the second core rendering task
+        // Create the second core rendering task and its completion semaphore
+        esp_render_done_sem = xSemaphoreCreateBinary();
         xTaskCreatePinnedToCore(&esp_render_task, AMY_RENDER_TASK_NAME, AMY_RENDER_TASK_STACK_SIZE, NULL, AMY_RENDER_TASK_PRIORITY, &amy_render_handle, AMY_RENDER_TASK_COREID);
     }
     if (amy_global.config.platform.multithread) {
@@ -397,6 +408,8 @@ void amy_platform_deinit() {
     }
     if (amy_global.config.platform.multicore) {
         vTaskDelete(amy_render_handle);
+        vSemaphoreDelete(esp_render_done_sem);
+        esp_render_done_sem = NULL;
     }
     if (amy_global.config.platform.multithread) {
         vTaskDelete(amy_fill_buffer_handle);
@@ -427,8 +440,10 @@ int16_t *amy_render_audio() {
         }
     } else {
         // No multithread, we have to render here.
+        amy_grab_render_lock();
         esp_render_on_cores();
         buf = amy_fill_buffer();
+        amy_release_render_lock();
     }
     return buf;
 }

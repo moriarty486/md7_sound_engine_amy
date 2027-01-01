@@ -204,16 +204,35 @@ void amy_set_external_input_buffer(output_sample_type * samples) {
 }
 
 output_sample_type * amy_simple_fill_buffer() {
+    // One block under the render lock: no flush's frees or resets can run
+    // between this block's flush and the end of its mix.
+    amy_grab_render_lock();
     amy_execute_deltas();
     amy_render(0, AMY_OSCS, 0);
-    return amy_fill_buffer();
+    output_sample_type *block = amy_fill_buffer();
+    amy_release_render_lock();
+    return block;
 }
 
 
 // on all platforms, sysclock is based on total samples played, using audio out (i2s or etc) as system clock
+// 64-bit milliseconds since start. total_blocks is u32 and increments once per
+// AMY_BLOCK_SIZE samples, so this does not wrap for ~219 years at 44.1 kHz.
+// Anything that stores an absolute deadline and compares it later must use this
+// rather than amy_sysclock(); see sequencer_check_and_fill().
+uint64_t amy_sysclock64() {
+    // Integer math: computing this through float quantizes the clock once
+    // total samples exceed the 24-bit mantissa (~6 min at 48 kHz), and the
+    // u32 samples-domain multiply wrapped after 2^32 samples (~25 h).
+    return ((uint64_t)amy_global.total_blocks * (AMY_BLOCK_SIZE * 1000u)) / AMY_SAMPLE_RATE;
+}
+
 uint32_t amy_sysclock() {
-    // Time is returned in integer milliseconds.  uint32_t rollover is 49.7 days.
-    return (uint32_t)((amy_global.total_blocks * AMY_BLOCK_SIZE / (float)AMY_SAMPLE_RATE) * 1000);
+    // Time is returned in integer milliseconds; wraps at 2^32 ms = 49.7 days.
+    // This is the wire/event-facing clock and stays 32-bit for compatibility.
+    // Consumers compare event times wrap-relative (AMY_TIME_GEQ), so the
+    // rollover is handled rather than avoided.
+    return (uint32_t)amy_sysclock64();
 }
 
 

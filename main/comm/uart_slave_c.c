@@ -24,6 +24,7 @@
 #include "midi_in.h"
 #include "midi_out.h"
 #include "midi_clock_esp.h"
+#include "uart_slave_c.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdlib.h>
@@ -42,6 +43,7 @@
 #include "../amy_bridge.h"
 #include "../usb_audio_host.h"
 #include "../usb_headset_hid.h"
+#include "../usb_update_mode.h"
 
 /* ES8388 codec volume control */
 #include "../es8388_driver.h"
@@ -90,6 +92,13 @@ static uint8_t s_wave_tx[128];
 
 /* ── Track driver state ──────────────────────────────────── */
 static bool s_initialised = false;
+
+/* The Power In relay can keep the line busy without a break. The driver's
+ * default leaves 8 bytes (0.2 ms) to empty the UART in time, too little
+ * while the card is being written: take it at 32 bytes, 2 ms to spare, and
+ * hold 90 ms for a receive task that is kept waiting. */
+#define RX_BUFFER        4096
+#define RX_THRESHOLD     32
 static int64_t s_last_ping_rx_us = 0;
 #define PING_TIMEOUT_US (2 * 1000 * 1000)  /* 2 seconds */
 
@@ -121,7 +130,7 @@ esp_err_t uart_slave_send_framed_response(uint8_t cmd,
     /* Hex dump only for low-rate frames — building it costs ~133
      * snprintf() for every 30 Hz waveform frame otherwise. */
     if (cmd != CMD_PONG && cmd != CMD_BTN_EVENT && cmd != CMD_VU_LEVEL &&
-        cmd != CMD_WAVE_DATA && cmd != CMD_MIDI_IN) {
+        cmd != CMD_WAVE_DATA && cmd != CMD_MIDI_IN && cmd != CMD_RELAY_TO_A) {
         char hex_buf[256];
         size_t off = 0;
         for (uint8_t i = 0; i < pos && off < sizeof(hex_buf) - 4; i++) {
@@ -285,6 +294,11 @@ esp_err_t uart_slave_c_send_host_req(const uint8_t *data, uint8_t len)
 esp_err_t uart_slave_c_send_host_sync(uint8_t state)
 {
     return uart_slave_send_framed_response(CMD_HOST_SYNC, &state, 1);
+}
+
+esp_err_t uart_slave_c_send_relay(const uint8_t *data, uint8_t len)
+{
+    return uart_slave_send_framed_response(CMD_RELAY_TO_A, data, len);
 }
 
 /* ── Headphone detect status to Board A ───────────────────── */
@@ -755,6 +769,15 @@ static void handle_command(const uint8_t *buf, int len)
         }
         break;
 
+    case CMD_USB_UPDATE_MODE:
+        /* Settings → Firmware on Board A: park the OTG role so the Data
+         * port's serial console (the updater's port) appears. */
+        if (len >= 2) {
+            ESP_LOGW(TAG, "USB_UPDATE_MODE enabled=%d", buf[1] != 0);
+            usb_update_mode_set(buf[1] != 0);
+        }
+        break;
+
     case CMD_SET_USB_AUDIO:
         if (len >= 2) {
             esp_err_t ret = usb_audio_host_set_enabled(buf[1] != 0);
@@ -855,6 +878,13 @@ static void handle_command(const uint8_t *buf, int len)
             if (ret != ESP_OK) {
                 ESP_LOGW(TAG, "SET_USB_VOL failed: %s", esp_err_to_name(ret));
             }
+        }
+        break;
+
+    case CMD_SET_SOURCE_GAIN:
+        if (len >= 4) {
+            uint16_t gain_q15 = (uint16_t)(((uint16_t)buf[2] << 8) | buf[3]);
+            amy_bridge_set_source_gain(buf[1], gain_q15);
         }
         break;
 
@@ -1413,6 +1443,15 @@ static void handle_command(const uint8_t *buf, int len)
         }
         break;
 
+    case CMD_DJ_SHAFT:
+        if (len >= 6) {
+            uint16_t angle_cd = (uint16_t)(((uint16_t)buf[2] << 8) | buf[3]);
+            int16_t rate_dd = (int16_t)(((uint16_t)buf[4] << 8) | buf[5]);
+            amy_bridge_dj_shaft(buf[1], (float)angle_cd / 100.0f,
+                                (float)rate_dd / 10.0f);
+        }
+        break;
+
     case CMD_DJ_POS:
         if (len >= 6) {
             int32_t travel = (int32_t)(((uint32_t)buf[2] << 24) |
@@ -1442,6 +1481,10 @@ static void handle_command(const uint8_t *buf, int len)
 
     case CMD_HOST_RSP_PART:
         if (len >= 3) midi_in_host_part(&buf[1], (size_t)(len - 1));
+        break;
+
+    case CMD_RELAY_TO_C:
+        if (len >= 3) midi_in_relay_part(&buf[1], (size_t)(len - 1));
         break;
 
     case CMD_HOST_SYNC:
@@ -1602,7 +1645,7 @@ static void handle_command(const uint8_t *buf, int len)
         if (len >= 2) {
             amy_bridge_set_pattern_len(buf[1]);
         }
-        /* Optional second byte: ticks per step (12 = 16th, 48 = a beat) */
+        /* Optional second byte: ticks per step (12 = one 16th note) */
         if (len >= 3) {
             amy_bridge_set_step_ticks(buf[2]);
         }
@@ -1843,11 +1886,13 @@ esp_err_t uart_slave_c_init(void)
         return err;
     }
 
-    err = uart_driver_install(UART_PORT, 1024, 1024, 0, NULL, 0);
+    err = uart_driver_install(UART_PORT, RX_BUFFER, 1024, 0, NULL, 0);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "uart_driver_install: %s", esp_err_to_name(err));
         return err;
     }
+
+    uart_set_rx_full_threshold(UART_PORT, RX_THRESHOLD);
 
     /* TX floating (driven by UART), RX pulled UP to hold idle HIGH */
     gpio_set_pull_mode(PIN_UART_TX, GPIO_FLOATING);

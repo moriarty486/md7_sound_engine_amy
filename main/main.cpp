@@ -6,6 +6,7 @@
 #include "config.h"
 #include "comm/uart_slave_c.h"
 #include "amy_bridge.h"
+#include "fw_version.h"
 #include "pin_config_c.h"
 #include "sd_card_bridge.h"
 #include "sd_card_detect.h"
@@ -17,11 +18,14 @@
 #include "es8388_driver.h"
 #include "bt_antenna_test.h"
 #include "usb_audio_host.h"
+#include "usb_update_mode.h"
 #include "midi_out.h"
 #include "midi_clock_esp.h"
 #include "midi_in.h"
 
 #include <stdio.h>
+#include <string.h>
+#include <unistd.h>
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -29,8 +33,8 @@
 #include "esp_adc/adc_cali.h"
 #include "esp_adc/adc_cali_scheme.h"
 #include "esp_adc/adc_oneshot.h"
-#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "nvs_flash.h"
 
 /* amy_update_handle is needed by AMY's multithreaded I2S renderer to
@@ -39,6 +43,76 @@
 extern TaskHandle_t amy_update_handle;
 
 static const char *TAG = "MAIN";
+
+/* ─── Firmware updater handshake ─────────────────────────────────────
+ * The website sends "md7id? <token>" on the USB console and waits for
+ * "MD7ID:C:<version>:<token>"; Board A answers the same command with "A".
+ * The token lets the page ignore stale log lines and earlier replies.
+ * The console is offline while USB-audio host or USB-MIDI owns the OTG;
+ * the updater falls back to the flash application descriptor there. */
+static void updater_identify_task(void *param)
+{
+    (void)param;
+    char line[48];
+    size_t n = 0;
+    bool swallow_lf = false;
+
+    for (;;) {
+        char c;
+        if (read(STDIN_FILENO, &c, 1) != 1) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+        if (c == '\n' && swallow_lf) {
+            swallow_lf = false;
+            continue;
+        }
+        swallow_lf = false;
+        if (c == '\r' || c == '\n') {
+            swallow_lf = (c == '\r');
+            line[n] = '\0';
+            if (strncmp(line, "md7id?", 6) == 0) {
+                char token[17] = "";
+                bool valid = false;
+                if (line[6] == '\0') {
+                    valid = true;
+                } else if (line[6] == ' ') {
+                    const char *arg = line + 7;
+                    size_t len = strlen(arg);
+                    if (len > 0 && len < sizeof(token)) {
+                        bool ok = true;
+                        for (size_t i = 0; i < len; i++) {
+                            const char ch = arg[i];
+                            if (!((ch >= '0' && ch <= '9') ||
+                                  (ch >= 'A' && ch <= 'Z') ||
+                                  (ch >= 'a' && ch <= 'z') ||
+                                  ch == '-' || ch == '_')) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok) {
+                            memcpy(token, arg, len + 1);
+                            valid = true;
+                        }
+                    }
+                }
+                if (valid) {
+                    if (token[0] != '\0') {
+                        ESP_LOGI(TAG, "MD7ID:C:%s:%s", FW_VERSION_STRING, token);
+                    } else {
+                        ESP_LOGI(TAG, "MD7ID:C:%s", FW_VERSION_STRING);
+                    }
+                }
+            }
+            n = 0;
+            continue;
+        }
+        if (n < sizeof(line) - 1) {
+            line[n++] = c;
+        }
+    }
+}
 
 /* ─── Prepare codec power with the Class-D amplifiers held off ─────── */
 static void audio_power_prepare(void) {
@@ -151,9 +225,6 @@ static void beat_report_task(void *param)
 /* ─── app_main ─────────────────────────────────────────────────────── */
 extern "C" void app_main(void)
 {
-    /* ── Startup delay: let USB serial enumerate and power rails settle ── */
-    vTaskDelay(pdMS_TO_TICKS(500));
-
     esp_err_t nvs_ret = nvs_flash_init();
     if (nvs_ret == ESP_ERR_NVS_NO_FREE_PAGES ||
         nvs_ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -161,6 +232,18 @@ extern "C" void app_main(void)
         nvs_ret = nvs_flash_init();
     }
     ESP_ERROR_CHECK(nvs_ret);
+
+    /* Read the updater's update-mode flag (and drop it after a power-on). */
+    usb_update_mode_init();
+
+    /* Set the USB-C Data port 5V enable as soon as the persisted USB role is
+     * known: HIGH for the USB-audio host, LOW for the USB-MIDI device role.
+     * A connected USB audio device is then powered and settled through the
+     * startup delay and peripheral init, before usb_host_install() runs. */
+    usb_audio_host_power_prepare();
+
+    /* ── Startup delay: let USB serial enumerate and power rails settle ── */
+    vTaskDelay(pdMS_TO_TICKS(500));
 
     audio_power_prepare();
 
@@ -186,8 +269,25 @@ extern "C" void app_main(void)
     uart_slave_c_init();
     bt_antenna_test_init(); /* low-duty broadcast only; no scan/poll task */
     /* The OTG is a single peripheral: either the audio host (USB mic) or the
-     * MIDI + HID device owns it, chosen by midi_out's persisted role. */
-    if (!midi_out_usb_requested()) {
+     * MIDI + HID device owns it.  The audio role wins if both are stored
+     * (enabling USB audio clears USB-MIDI in usb_audio_host_set_enabled; this
+     * also resolves a board left with both by an older build).
+     *
+     * While Settings → Firmware is open (CMD_USB_UPDATE_MODE from Board A)
+     * neither role starts: the OTG stays free so the Data port enumerates as
+     * the USB-Serial-JTAG console the web updater flashes.  The saved roles
+     * are untouched and return on the next boot once the flag is cleared. */
+    const bool update_mode = usb_update_mode_active();
+    if (update_mode) {
+        ESP_LOGW(TAG, "USB update mode: OTG roles parked, console on Data port");
+    } else if (usb_audio_host_is_enabled()) {
+        midi_out_usb_role_clear();
+        esp_err_t usb_ret = usb_audio_host_start();
+        if (usb_ret != ESP_OK) {
+            ESP_LOGE(TAG, "USB audio host unavailable: %s",
+                     esp_err_to_name(usb_ret));
+        }
+    } else if (!midi_out_usb_requested()) {
         esp_err_t usb_ret = usb_audio_host_start();
         if (usb_ret != ESP_OK) {
             ESP_LOGE(TAG, "USB audio host unavailable: %s",
@@ -199,6 +299,11 @@ extern "C" void app_main(void)
     /* BLE-MIDI / BLE-HID services + (when enabled) the USB device stack. */
     midi_out_init();
     midi_clock_init();
+
+    if (xTaskCreate(updater_identify_task, "updater_id", 3072, NULL, 2,
+                    NULL) != pdPASS) {
+        ESP_LOGW(TAG, "updater identify task failed to start");
+    }
 
     /* ── Headphone plug detection → Board A ──
      *  Stack 4096: uart_slave_send_framed_response() builds a frame buffer

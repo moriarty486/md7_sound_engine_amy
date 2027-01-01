@@ -71,7 +71,10 @@ void sequencer_debug() {
 
 void sequencer_recompute() {
     amy_global.us_per_tick = (uint32_t) (1000000.0 / ((amy_global.tempo/60.0) * (float)AMY_SEQUENCER_PPQ));    
-    amy_global.next_amy_tick_us = (((uint64_t)amy_sysclock()) * 1000L) + (uint64_t)amy_global.us_per_tick;
+    // A wire message can set an absurd tempo; us_per_tick == 0 would make the
+    // catch-up loop in sequencer_check_and_fill spin forever.
+    if (amy_global.us_per_tick < 50) amy_global.us_per_tick = 50;
+    amy_global.next_amy_tick_us = (amy_sysclock64() * 1000ULL) + (uint64_t)amy_global.us_per_tick;
 }
 
 static void sequencer_process_tick(void) {
@@ -125,7 +128,7 @@ void sequencer_midi_start() {
     }
     // Reset the tick timer to now so sequencer_check_and_fill doesn't try to
     // catch up all the ticks that elapsed while stopped.
-    amy_global.next_amy_tick_us = (uint64_t)amy_sysclock() * 1000L;
+    amy_global.next_amy_tick_us = amy_sysclock64() * 1000ULL;
     sequencer_running = true;
 }
 
@@ -151,7 +154,7 @@ void sequencer_external_clock_disable() {
     sequencer_running = true;
     // Re-anchor the tick timer to now so sequencer_check_and_fill doesn't try to
     // replay every tick that elapsed while we were on external clock.
-    amy_global.next_amy_tick_us = (uint64_t)amy_sysclock() * 1000L;
+    amy_global.next_amy_tick_us = amy_sysclock64() * 1000ULL;
 }
 
 uint8_t sequencer_add_event(amy_event *e) {
@@ -190,12 +193,17 @@ void sequencer_check_and_fill() {
     // If we've fallen behind by more than 1 second (e.g. sequencer was stopped
     // and restarted, or a long blocking operation occurred), skip ahead instead
     // of processing hundreds of backed-up ticks at once.
-    uint64_t now_us = (uint64_t)amy_sysclock() * 1000L;
+    // next_amy_tick_us is a 64-bit accumulator, so it must be anchored to the
+    // 64-bit clock. Seeding it from the 32-bit amy_sysclock() used to kill the
+    // sequencer permanently at the 49.7-day rollover: now_us collapsed to ~0
+    // while next_amy_tick_us stayed at ~4.3e12, and neither the catch-up guard
+    // (which only handles falling behind) nor the tick loop could ever fire.
+    uint64_t now_us = amy_sysclock64() * 1000ULL;
     if (now_us > amy_global.next_amy_tick_us + 1000000ULL) {
         amy_global.next_amy_tick_us = now_us;
     }
     // The while is in case the timer fires later than a tick; (on esp this would be due to SPI or wifi ops)
-    while(amy_sysclock()  >= (uint32_t)(amy_global.next_amy_tick_us / 1000L)) {
+    while(now_us >= amy_global.next_amy_tick_us) {
         sequencer_process_tick();
         amy_global.next_amy_tick_us = amy_global.next_amy_tick_us + (uint64_t)amy_global.us_per_tick;
     }

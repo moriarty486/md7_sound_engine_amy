@@ -37,6 +37,11 @@ typedef struct {
  *  Checked at boot *before* the USB-audio host is started. */
 bool midi_out_usb_requested(void);
 
+/** Clear the persisted USB-MIDI device role without restarting (the USB-audio
+ *  host owns the OTG now and its toggle handles the reboot).  Returns true if
+ *  USB-MIDI was on. */
+bool midi_out_usb_role_clear(void);
+
 /** Start the enabled transports. Safe to call once, after NVS init. */
 esp_err_t midi_out_init(void);
 

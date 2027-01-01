@@ -870,6 +870,13 @@ extern output_sample_type * amy_external_in_block;
 
 int8_t global_init(amy_config_t c);
 void global_deinit();
+void amy_grab_lock();
+void amy_release_lock();
+// Held by the render thread across each block, and around any delta flush
+// (which can free oscs a render in progress is reading); recursive for its
+// owner. Take it before the queue lock.
+void amy_grab_render_lock();
+void amy_release_render_lock();
 void amy_deltas_reset();
 void add_delta_to_queue(struct delta *d, struct delta **queue);
 void amy_add_event_internal(amy_event *e, uint16_t base_osc);
@@ -950,6 +957,15 @@ amy_config_t amy_default_config();
 void amy_clear_event(amy_event *e);
 amy_event amy_default_event();
 uint32_t amy_sysclock();
+uint64_t amy_sysclock64();
+
+// Wrap-relative comparison for the 32-bit millisecond clock. amy_sysclock()
+// rolls over every 2^32 ms (49.7 days), so a plain `now >= then` strands every
+// queued event at the rollover -- and, because the delta queue is time-sorted,
+// misorders a note_off ahead of its own note_on, leaving the note stuck on.
+// Valid as long as the two times are within 2^31 ms (~24.8 days) of each other,
+// which holds for everything AMY schedules.
+#define AMY_TIME_GEQ(a, b)  ((int32_t)((uint32_t)(a) - (uint32_t)(b)) >= 0)
 int amy_get_output_buffer(output_sample_type * samples);
 int amy_get_input_buffer(output_sample_type * samples);
 void amy_set_external_input_buffer(output_sample_type * samples);
@@ -1133,6 +1149,16 @@ extern int16_t * pcm_load(uint16_t preset_number, uint32_t length, uint32_t samp
 extern const int16_t *pcm_get_sample_ram_for_preset(uint16_t preset_number, uint32_t *length);
 extern int pcm_load_file();
 int pcm_seek_file_preset(uint16_t preset_number, uint32_t frame);
+/** Fill the forward stream buffer at `frame` before playback starts (call
+ *  from the transport command, never from the audio task). */
+int pcm_prime_file_stream(uint16_t preset_number, uint32_t frame);
+bool pcm_file_stream_covers(uint16_t preset_number, uint32_t frame);
+/** True when either RAM stream window already holds `frame` (no SD I/O). */
+bool pcm_file_frame_cached(uint16_t preset_number, uint32_t frame);
+/** Per-oscillator transport fade gate for streamed files (DJ deck). */
+void pcm_osc_gate_open(uint16_t osc, bool open);
+void pcm_osc_gate_reset(uint16_t osc);
+bool pcm_osc_gate_is_closed(uint16_t osc);
 int pcm_set_file_direction(uint16_t preset_number, int8_t direction);
 /** Longest backward refill stall seen (us) — sets the minimum I2S ring depth. */
 int64_t pcm_reverse_refill_max_us(void);
@@ -1141,6 +1167,8 @@ int64_t pcm_reverse_refill_max_us(void);
 void pcm_fwd_refill_stats(uint32_t *count, int64_t *max_us, int64_t *avg_us);
 /** Prefetch reads done off the audio task since the last call. */
 void pcm_prefetch_stats(uint32_t *count, int64_t *max_us);
+/** Cumulative streamed-file bytes and busy read time, for throughput tests. */
+void pcm_file_read_stats(uint64_t *bytes, int64_t *busy_us, uint32_t *calls);
 /** Service one pending forward prefetch.  False when nothing was pending.
  *  Must not be called from the audio render task. */
 bool pcm_service_prefetch(void);
