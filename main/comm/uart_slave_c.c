@@ -30,6 +30,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include "esp_heap_caps.h"
 
 /* Shared protocol — the one md7_protocol.h all three boards build */
 #include "fw_version.h"
@@ -514,12 +518,16 @@ static void diag_tone_task(void *arg)
 }
 
 /* ── Factory SD speed test (CMD_DIAG_SD) ─────────────────────────────
- * Writes a pattern file in 16 KB chunks, reads it back verifying the
- * content, reports both throughputs and removes the file again. */
+ * Writes a pattern file through a sector-aligned internal DMA bounce buffer,
+ * reads it back verifying the content, reports both throughputs and removes
+ * the file again.  ESP32-S3 SDMMC cannot DMA from PSRAM and silently falls
+ * back to 512-byte single-sector transfers there, so the test uses the same
+ * direct VFS + internal DMA path as the audio SD reader. */
 
-#define DIAG_SD_PATH        "/sdcard/diag_sd.tmp"
-#define DIAG_SD_CHUNK       16384
-#define DIAG_SD_DEFAULT_KB  256
+#define DIAG_SD_PATH          "/sdcard/diag_sd.tmp"
+#define DIAG_SD_CHUNK         8192
+#define DIAG_SD_FALLBACK_CHUNK 4096
+#define DIAG_SD_DEFAULT_KB    1024
 
 static volatile bool s_diag_sd_running = false;
 static uint16_t s_diag_sd_req_kb = DIAG_SD_DEFAULT_KB;
@@ -532,23 +540,36 @@ static uint8_t diag_sd_pattern(size_t i)
 /* One pattern-file write pass; returns false on any I/O error.  The chunk
  * content is keyed by absolute offset so the later read-back can verify it.
  * *out_us is set only on success. */
-static bool diag_sd_write_pass(uint8_t *buf, uint32_t total_bytes,
-                               uint32_t *out_us)
+static bool diag_sd_write_pass(uint8_t *buf, size_t chunk,
+                               uint32_t total_bytes, uint32_t *out_us)
 {
-    FILE *f = fopen(DIAG_SD_PATH, "wb");
-    if (!f) return false;
+    const int fd = open(DIAG_SD_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) return false;
     const int64_t t0 = esp_timer_get_time();
     uint32_t written = 0;
     bool failed = false;
     while (written < total_bytes) {
-        for (size_t i = 0; i < DIAG_SD_CHUNK; i++) {
+        size_t want = total_bytes - written;
+        if (want > chunk) want = chunk;
+        for (size_t i = 0; i < want; i++) {
             buf[i] = diag_sd_pattern(written + i);
         }
-        size_t n = fwrite(buf, 1, DIAG_SD_CHUNK, f);
-        if (n != DIAG_SD_CHUNK) { failed = true; break; }
-        written += DIAG_SD_CHUNK;
+        size_t off = 0;
+        while (off < want) {
+            const ssize_t n = write(fd, buf + off, want - off);
+            if (n > 0) {
+                off += (size_t)n;
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                failed = true;
+                break;
+            }
+        }
+        if (failed) break;
+        written += (uint32_t)want;
     }
-    if (fclose(f) != 0) failed = true;      /* flushes to the card */
+    if (close(fd) != 0) failed = true;      /* flushes to the card */
     if (failed) return false;
     if (out_us) *out_us = (uint32_t)(esp_timer_get_time() - t0);
     return true;
@@ -575,26 +596,32 @@ static void diag_sd_task(void *arg)
         free_mb = (uint32_t)(free_bytes / (1024 * 1024));
     }
 
-    uint8_t *buf = (uint8_t *)malloc(DIAG_SD_CHUNK);
+    uint8_t *buf = (uint8_t *)heap_caps_aligned_alloc(
+        512, DIAG_SD_CHUNK, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    size_t chunk = DIAG_SD_CHUNK;
+    if (!buf) {
+        buf = (uint8_t *)heap_caps_aligned_alloc(
+            512, DIAG_SD_FALLBACK_CHUNK, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+        chunk = DIAG_SD_FALLBACK_CHUNK;
+    }
     if (!mounted) {
         ESP_LOGE(TAG, "DIAG sd: no card mounted");
     } else if (!buf) {
-        ESP_LOGE(TAG, "DIAG sd: buffer allocation failed");
+        ESP_LOGE(TAG, "DIAG sd: internal DMA buffer allocation failed");
     } else {
         const uint32_t total_bytes = size_kb * 1024u;
 
         /* ── write ──
-         * The first write after a mount / file delete pays one-off FAT
-         * allocation costs on a nearly-full card (measured ~146 KB/s cold
-         * vs ~300 KB/s warm), so up to three measured passes run and the
-         * best one is reported; an obviously healthy card stops after the
-         * first pass.  The last pass keeps the file for the read-back. */
+         * The first write after a mount / file delete can pay one-off FAT
+         * allocation costs, so up to three measured passes run and the best
+         * one is reported; a healthy card stops after the first pass.  The
+         * last pass keeps the file for the read-back. */
         uint32_t best_kbps = 0;
         int passes = 0;
         for (int attempt = 0; attempt < 3 && best_kbps < 400; attempt++) {
             if (attempt > 0) remove(DIAG_SD_PATH);
             uint32_t us = 0;
-            if (!diag_sd_write_pass(buf, total_bytes, &us) || us == 0) break;
+            if (!diag_sd_write_pass(buf, chunk, total_bytes, &us) || us == 0) break;
             const uint32_t kbps = (uint32_t)((uint64_t)total_bytes *
                                              1000000u / us / 1024u);
             if (kbps > best_kbps) best_kbps = kbps;
@@ -611,26 +638,39 @@ static void diag_sd_task(void *arg)
         }
 
         /* ── read back + verify ── */
-        FILE *f = fopen(DIAG_SD_PATH, "rb");
-        if (f) {
+        const int fd = open(DIAG_SD_PATH, O_RDONLY);
+        if (fd >= 0) {
             const int64_t t0 = esp_timer_get_time();
             uint32_t read_bytes = 0;
             bool mismatch = false;
-            for (;;) {
-                size_t n = fread(buf, 1, DIAG_SD_CHUNK, f);
-                if (n == 0) break;
+            bool io_error = false;
+            while (read_bytes < total_bytes) {
+                size_t want = total_bytes - read_bytes;
+                if (want > chunk) want = chunk;
+                size_t got = 0;
+                while (got < want) {
+                    const ssize_t n = read(fd, buf + got, want - got);
+                    if (n > 0) {
+                        got += (size_t)n;
+                    } else if (n < 0 && errno == EINTR) {
+                        continue;
+                    } else {
+                        if (n < 0) io_error = true;
+                        break;
+                    }
+                }
                 if (!mismatch) {
-                    for (size_t i = 0; i < n; i++) {
+                    for (size_t i = 0; i < got; i++) {
                         if (buf[i] != diag_sd_pattern(read_bytes + i)) {
                             mismatch = true;
                             break;
                         }
                     }
                 }
-                read_bytes += n;
-                if (read_bytes >= total_bytes) break;
+                read_bytes += (uint32_t)got;
+                if (got < want) break;
             }
-            fclose(f);
+            close(fd);
             const uint32_t us = (uint32_t)(esp_timer_get_time() - t0);
             if (us > 0 && read_bytes > 0) {
                 uint32_t kbps = (uint32_t)((uint64_t)read_bytes * 1000000u /
@@ -638,7 +678,8 @@ static void diag_sd_task(void *arg)
                 rd_kbps = (kbps > 0xFFFFu) ? 0xFFFFu : (uint16_t)kbps;
                 ok |= 0x02;
             }
-            verified = (!mismatch && read_bytes == total_bytes) ? 1 : 0;
+            verified = (!mismatch && !io_error &&
+                        read_bytes == total_bytes) ? 1 : 0;
             ESP_LOGI(TAG, "DIAG sd read: %u KB in %u ms → %u KB/s verified=%u",
                      (unsigned)(read_bytes / 1024), (unsigned)(us / 1000),
                      (unsigned)rd_kbps, (unsigned)verified);
@@ -649,7 +690,7 @@ static void diag_sd_task(void *arg)
         if (remove(DIAG_SD_PATH) != 0) {
             ESP_LOGW(TAG, "DIAG sd: could not delete %s", DIAG_SD_PATH);
         }
-        free(buf);
+        heap_caps_free(buf);
     }
 
     uint16_t free_mb16 = (free_mb > 0xFFFFu) ? 0xFFFFu : (uint16_t)free_mb;
@@ -1737,11 +1778,18 @@ static void handle_command(const uint8_t *buf, int len)
         break;
 
     case CMD_DIAG_SD:
-        /* Factory SD speed test: [size_kb] (0 = default) */
+        /* Factory SD speed test: 16-bit big-endian size_kb (0 = default).
+         * One-byte 4 KB-unit requests from older Board A firmware are still
+         * accepted for compatibility. */
         if (!s_diag_sd_running) {
-            s_diag_sd_req_kb = (len >= 2 && buf[1] > 0)
-                             ? (uint16_t)buf[1] * 4          /* 4 KB units */
-                             : DIAG_SD_DEFAULT_KB;
+            uint16_t req_kb = DIAG_SD_DEFAULT_KB;
+            if (len >= 3) {
+                const uint16_t kb = (uint16_t)(((uint16_t)buf[1] << 8) | buf[2]);
+                if (kb > 0) req_kb = kb;
+            } else if (len >= 2 && buf[1] > 0) {
+                req_kb = (uint16_t)buf[1] * 4;
+            }
+            s_diag_sd_req_kb = req_kb;
             s_diag_sd_running = true;
             if (xTaskCreate(diag_sd_task, "diag_sd", 4096, NULL, 3,
                             NULL) != pdPASS) {
