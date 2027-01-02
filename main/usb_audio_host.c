@@ -32,7 +32,11 @@ static const char *TAG = "USB_AUDIO";
 #define USB_AUDIO_BITS          16U
 #define USB_AUDIO_SUBFRAME_SIZE 2U
 #define USB_AUDIO_BLOCK_BYTES   1024U
-#define USB_AUDIO_QUEUE_DEPTH   2U
+/* Shared-output (Dual Audio Output) drops a block when this queue is full, so
+ * 2 blocks (~10.7 ms) left no slack for USB scheduling jitter or the MP3
+ * prefetch bursts and produced audible stutter.  4 blocks (~21 ms) keeps
+ * enough internal RAM free for the MP3 decoder in USB-host mode. */
+#define USB_AUDIO_QUEUE_DEPTH   4U
 #define USB_AUDIO_EVENT_DEPTH   8U
 #define USB_AUDIO_UAC_BUFFER    4096U
 #define USB_AUDIO_UAC_THRESHOLD 1024U

@@ -461,6 +461,13 @@ static int32_t s_dj_trim_permille[DJ_DECK_COUNT];
 static int64_t s_dj_last_trim_us[DJ_DECK_COUNT];
 static int64_t s_dj_last_seek_us[DJ_DECK_COUNT];
 static int64_t s_dj_last_dir_flip_us[DJ_DECK_COUNT];
+/* MP3 only: after the platter hits the decoder-limited rate clamp, keep the
+ * position servo suspended briefly even if the velocity estimate dips below
+ * the clamp.  Otherwise one sub-cap sample yanks the play head to the whole
+ * accumulated disc travel, cancels the MP3 prefetch and drops to silence on
+ * every scratch stroke. */
+static int64_t s_dj_fast_until_us[DJ_DECK_COUNT];
+#define DJ_MP3_FAST_HOLD_US 300000
 #define DJ_POS_TRIM_GAIN            0.05f  /* permille per frame of error */
 #define DJ_POS_TRIM_MAX_PERMILLE    100
 #define DJ_POS_TRIM_INTERVAL_US     25000
@@ -519,6 +526,23 @@ static bool s_dj_stop_align_pending[DJ_DECK_COUNT];
  * (measured 154 blocks/s vs the 187.5 ideal, i.e. constant crackle), so reverse
  * stays at 2.5x while forward runs at 3x. */
 #define DJ_REVERSE_MAX_PERMILLE 2500
+/* MP3 decoding on core 1 cannot sustain the WAV scratch ceiling: at 256 kbps
+ * stereo with concurrent AMY fill and USB host tasks, ~2x is the practical
+ * ceiling.  Beyond it the prefetch window empties and the servo's repeated
+ * seeks keep canceling the decode, which went completely silent.  Cap MP3
+ * platter speed lower and suspend the position servo at that cap, so a hard
+ * spin plays at the fastest sustainable rate instead of dropping out. */
+#define DJ_MP3_RATE_MAX_PERMILLE 1800
+static int16_t dj_rate_limit_for_deck(uint8_t deck, int8_t direction)
+{
+    int16_t limit = (direction < 0) ? DJ_REVERSE_MAX_PERMILLE
+                                    : DJ_RATE_MAX_PERMILLE;
+    const uint16_t preset = sd_card_get_wav_preset(deck);
+    if (pcm_file_is_mp3(preset) && limit > DJ_MP3_RATE_MAX_PERMILLE) {
+        limit = DJ_MP3_RATE_MAX_PERMILLE;
+    }
+    return limit;
+}
 /* Restarting a silent deck used to share that 200 ms gate, which put up to a
  * fifth of a second between a nudge and the audio coming back — the "big
  * delay" felt when scratching.  The gate existed because a deck that keeps
@@ -674,6 +698,7 @@ static void dj_reset_deck(uint8_t deck)
     s_dj_stop_align_pending[deck] = false;
     s_dj_rate_permille[deck] = 0;   /* rate must be re-applied on restart */
     s_dj_coasting[deck] = false;
+    s_dj_fast_until_us[deck] = 0;
 }
 
 /* Defined next to dj_deck_is_audible(); used by the transport below. */
@@ -864,13 +889,24 @@ extern "C" void amy_bridge_render_timing(int64_t used_us)
     s_win = esp_timer_get_time();
 }
 
-/* Refills the idle half of the Turntable's stream buffer.  Low priority: it
- * only has to beat the play head, which sits ~186 ms ahead at 1x. */
+/* Refills the idle half of a WAV stream buffer.  Low priority: it only has
+ * to beat the play head, which sits ~186 ms ahead at 1x. */
 static void pcm_reader_task(void *arg)
 {
     (void)arg;
     while (true) {
         if (!pcm_service_prefetch()) vTaskDelay(pdMS_TO_TICKS(2));
+    }
+}
+
+/* MP3 prefetch runs on core 1: the USB host tasks on core 0 can otherwise
+ * starve the low-priority decoder even in USB-only output mode, causing
+ * silent_hold blocks that are inaudible on the local 3.5mm path. */
+static void pcm_mp3_reader_task(void *arg)
+{
+    (void)arg;
+    while (true) {
+        if (!pcm_service_prefetch_mp3()) vTaskDelay(pdMS_TO_TICKS(2));
     }
 }
 
@@ -993,9 +1029,15 @@ void amy_bridge_init(void)
      * 5.33 ms block, so a reader sharing that core only ran in the last
      * millisecond and every prefetch missed — measured 180-330 ms prefetch
      * reads and 116 blocks/s.  Core 0's AMY render task takes ~2.5 ms and
-     * leaves the rest for this. */
+     * leaves the rest for this.
+     *
+     * MP3 prefetch has its own task on core 1 at idle+16 so core 0's high-
+     * priority USB host tasks cannot starve the decoder in USB-only output
+     * mode.  WAV prefetch stays on core 0 for the piano-heavy case. */
     xTaskCreatePinnedToCore(pcm_reader_task, "pcm_read", 6144, NULL,
                             tskIDLE_PRIORITY + 8, NULL, 0);
+    xTaskCreatePinnedToCore(pcm_mp3_reader_task, "mp3_read", 6144, NULL,
+                            tskIDLE_PRIORITY + 16, NULL, 1);
 
     /* ── Register beat sync hook (fires every PPQ tick from 500µs timer) ── */
     amy_global.config.amy_external_sequencer_hook = amy_bridge_beat_hook;
@@ -2934,10 +2976,12 @@ static void dj_apply_rate(uint8_t deck, int16_t rate_permille)
 /* Commanded speed plus the servo trim. */
 static void dj_apply_trimmed_rate(uint8_t deck)
 {
+    const int16_t limit = dj_rate_limit_for_deck(deck, s_dj_direction[deck]);
     int32_t eff = (int32_t)s_dj_rate_permille[deck] + s_dj_trim_permille[deck];
     if (eff < 1) eff = 1;
-    if (eff > DJ_RATE_MAX_PERMILLE + DJ_POS_TRIM_MAX_PERMILLE)
-        eff = DJ_RATE_MAX_PERMILLE + DJ_POS_TRIM_MAX_PERMILLE;
+    const int32_t ceiling = (s_dj_rate_permille[deck] >= limit)
+                                ? limit : limit + DJ_POS_TRIM_MAX_PERMILLE;
+    if (eff > ceiling) eff = ceiling;
     dj_apply_rate(deck, (int16_t)eff);
 }
 
@@ -3115,8 +3159,7 @@ void amy_bridge_dj_set_rate(uint8_t deck, int16_t rate_permille)
 
     int8_t direction = (rate_permille < 0) ? -1 : 1;
     int16_t speed = (rate_permille < 0) ? (int16_t)(-rate_permille) : rate_permille;
-    const int16_t limit = (direction < 0) ? DJ_REVERSE_MAX_PERMILLE
-                                          : DJ_RATE_MAX_PERMILLE;
+    const int16_t limit = dj_rate_limit_for_deck(deck, direction);
     if (speed > limit) speed = limit;
 
     if (speed == 0) {
@@ -3337,16 +3380,23 @@ void amy_bridge_dj_apply_position(uint8_t deck, int32_t delta_centidegrees)
      * leave the servo live at the clamp, and every report then drags the
      * stream forward — measured as a 16% DAC starvation during hard
      * back-spin. */
-    const int16_t susp_limit = (s_dj_direction[deck] < 0)
-                                   ? DJ_REVERSE_MAX_PERMILLE
-                                   : DJ_RATE_MAX_PERMILLE;
+    const bool is_mp3 = pcm_file_is_mp3(preset);
+    const int64_t now_us = esp_timer_get_time();
+    const int16_t susp_limit = dj_rate_limit_for_deck(deck, s_dj_direction[deck]);
     if (s_dj_rate_permille[deck] >= susp_limit) {
-        dj_debug_log(deck, esp_timer_get_time(), delta_centidegrees, expected,
+        if (is_mp3) {
+            s_dj_fast_until_us[deck] = now_us + DJ_MP3_FAST_HOLD_US;
+        }
+        dj_debug_log(deck, now_us, delta_centidegrees, expected,
+                     current, sample_rate);
+        return;
+    }
+    if (is_mp3 && now_us < s_dj_fast_until_us[deck]) {
+        dj_debug_log(deck, now_us, delta_centidegrees, expected,
                      current, sample_rate);
         return;
     }
 
-    const int64_t now_us = esp_timer_get_time();
     int64_t abs_error = error < 0 ? -error : error;
     const uint32_t seek_threshold = dj_seek_threshold(sample_rate);
     /* Too far behind/ahead to close smoothly: jump the stream to the cue the

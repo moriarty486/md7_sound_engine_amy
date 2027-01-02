@@ -2,6 +2,7 @@
 
 #include "amy.h"
 #include "transfer.h"
+#include "mp3_stream.h"
 #include "esp_timer.h"      /* reverse-refill stall measurement */
 #include <stdatomic.h>
 
@@ -19,6 +20,8 @@
 typedef struct {
     uint8_t type; 
     char filename[MAX_FILENAME_LEN];
+    bool is_mp3;
+    mp3_stream_t *mp3;
     uint8_t channels;
     /* Bytes per sample in the streamed file: 2 = 16-bit, 3 = 24-bit,
      * 4 = 32-bit (RAM presets and ROM tables are always 2).  The stream
@@ -123,6 +126,17 @@ static inline uint32_t pcm_bytes_per_sample(const memorypcm_preset_t *preset) {
 
 static inline uint32_t pcm_bytes_per_frame(const memorypcm_preset_t *preset) {
     return (uint32_t)preset->channels * pcm_bytes_per_sample(preset);
+}
+
+static bool pcm_filename_is_mp3(const char *filename) {
+    if (!filename) return false;
+    size_t len = strlen(filename);
+    if (len < 4) return false;
+    const char *ext = filename + len - 4;
+    return ext[0] == '.' &&
+           (ext[1] == 'm' || ext[1] == 'M') &&
+           (ext[2] == 'p' || ext[2] == 'P') &&
+           ext[3] == '3';
 }
 
 
@@ -256,6 +270,27 @@ void pcm_deinit() {
 /* Short bridging read while an in-flight reverse prefetch finishes (it runs
  * on the audio task, so it stays short). */
 #define PCM_REVERSE_FALLBACK_FRAMES (AMY_BLOCK_SIZE * 16)
+/* MP3 uses a double-sized stream buffer: the decoder is much slower than an
+ * SD read, and USB-audio host tasks + AMY fill leave only ~60% of a core.  A
+ * 49k-frame half (557 ms of runahead) gives the decoder enough slack to ride
+ * out CPU jitter and SD-card stalls without silent_hold blocks. */
+#define PCM_MP3_STREAM_BUFFER_FRAMES (AMY_BLOCK_SIZE * 384)
+#define PCM_MP3_HALF_FRAMES (PCM_MP3_STREAM_BUFFER_FRAMES / 2)
+#define PCM_MP3_OVERLAP_FRAMES (PCM_MP3_HALF_FRAMES / 2)
+/* First asynchronous chunk after an uncovered MP3 seek or scrub: the new
+ * portion of a half chunk, so the following full prefetch can copy this whole
+ * window as overlap and decode only the other half while this chunk plays. */
+#define PCM_MP3_URGENT_FRAMES (PCM_MP3_HALF_FRAMES - PCM_MP3_OVERLAP_FRAMES)
+static inline uint32_t pcm_stream_half_frames(const memorypcm_preset_t *p)
+{
+    return (p != NULL && p->is_mp3) ? PCM_MP3_HALF_FRAMES : PCM_FWD_HALF_FRAMES;
+}
+static inline uint32_t pcm_stream_overlap_frames(const memorypcm_preset_t *p)
+{
+    return (p != NULL && p->is_mp3) ? PCM_MP3_OVERLAP_FRAMES
+                                    : PCM_FWD_OVERLAP_FRAMES;
+}
+
 #define PCM_PF_IDLE    0
 #define PCM_PF_REQUEST 1
 #define PCM_PF_READY   2
@@ -265,6 +300,7 @@ void pcm_deinit() {
 
 static inline bool pcm_scrub_hold(const memorypcm_preset_t *preset,
                                   int64_t now_us) {
+    if (preset->is_mp3) return false;
     if (preset->scrub_event_us == 0) return false;
     if (now_us - preset->scrub_event_us >= PCM_SCRUB_CALM_US) return false;
     return preset->scrub_prev_event_us != 0 &&
@@ -354,25 +390,38 @@ bool pcm_osc_gate_is_closed(uint16_t osc)
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 static SemaphoreHandle_t s_file_mutex;
+static SemaphoreHandle_t s_buffer_mutex;
 static void pcm_file_lock(void) {
     if (s_file_mutex) xSemaphoreTake(s_file_mutex, portMAX_DELAY);
 }
 static void pcm_file_unlock(void) {
     if (s_file_mutex) xSemaphoreGive(s_file_mutex);
 }
+/* Protects the active stream buffer from being read for an overlap copy
+ * while the render task reverses it in place on a direction flip. */
+static void pcm_buffer_lock(void) {
+    if (s_buffer_mutex) xSemaphoreTake(s_buffer_mutex, portMAX_DELAY);
+}
+static void pcm_buffer_unlock(void) {
+    if (s_buffer_mutex) xSemaphoreGive(s_buffer_mutex);
+}
 void pcm_streaming_init(void) {
     if (s_file_mutex == NULL) s_file_mutex = xSemaphoreCreateMutex();
+    if (s_buffer_mutex == NULL) s_buffer_mutex = xSemaphoreCreateMutex();
     pcm_osc_gate_init();
 }
 #else
 #define pcm_file_lock()   do {} while (0)
 #define pcm_file_unlock() do {} while (0)
+#define pcm_buffer_lock() do {} while (0)
+#define pcm_buffer_unlock() do {} while (0)
 void pcm_streaming_init(void) { pcm_osc_gate_init(); }
 #endif
 
 static volatile int64_t s_rev_refill_max_us;
 
 int64_t pcm_reverse_refill_max_us(void) { return s_rev_refill_max_us; }
+
 
 /* Actual media-read throughput: bytes returned and time spent inside the
  * streamed-file read hook (including 16-bit narrowing).  Used by the
@@ -456,7 +505,8 @@ void pcm_note_on(uint16_t osc) {
                  * amy_execute_deltas(), starving the DAC while scratching.
                  * The load path filled all of this in already; only a preset
                  * that somehow has no format yet falls back to the parse. */
-                if (preset->file_data_offset == 0 || preset->channels == 0) {
+                if (!preset->is_mp3 &&
+                    (preset->file_data_offset == 0 || preset->channels == 0)) {
                     wave_info_t info = {0};
                     uint32_t data_bytes = 0;
                     uint32_t data_offset = 0;
@@ -529,6 +579,11 @@ uint32_t fill_sample_from_file(memorypcm_preset_t *preset_p, uint32_t frames_nee
 static uint32_t fill_sample_from_file_at(memorypcm_preset_t *preset_p,
                                          int16_t *dest, uint32_t frames_needed) {
     //fprintf(stderr, "fsff %ld frames\n", frames_needed);
+    if (preset_p->is_mp3) {
+        /* MP3 streams are decoded by the reader task into the PCM window;
+         * the render task must never decode MPEG frames synchronously. */
+        return 0;
+    }
     uint32_t bytes_per_frame = pcm_bytes_per_frame(preset_p);
     uint32_t frames_available = 0;
     if (bytes_per_frame > 0) {
@@ -555,16 +610,77 @@ static uint32_t fill_sample_from_file_at(memorypcm_preset_t *preset_p,
  * backwards through the file.  Reverse playback still uses a positive step,
  * which is why the direction lives in the buffer order, not in the phase. */
 static void reverse_file_buffer_at(int16_t *ram, uint8_t channels, uint32_t frames) {
-    if (ram == NULL || channels == 0) return;
-    for (uint32_t i = 0, j = frames; i < j; ++i) {
-        --j;
-        if (i >= j) break;
+    if (ram == NULL || channels == 0 || frames < 2) return;
+    if (channels == 2 && (((uintptr_t)ram) & 3u) == 0) {
+        uint32_t *pairs = (uint32_t *)ram;
+        uint32_t i = 0, j = frames;
+        while (i < --j) {
+            uint32_t tmp = pairs[i];
+            pairs[i] = pairs[j];
+            pairs[j] = tmp;
+            ++i;
+        }
+        return;
+    }
+    for (uint32_t i = 0, j = frames - 1; i < j; ++i, --j) {
         for (uint8_t c = 0; c < channels; ++c) {
             int16_t tmp = ram[i * channels + c];
             ram[i * channels + c] = ram[j * channels + c];
             ram[j * channels + c] = tmp;
         }
     }
+}
+
+/* Copy the part of an MP3 prefetch window that is already decoded in the
+ * active half of the stream buffer, so the decoder only produces the new
+ * frames.  Keeping a WAV-sized overlap then costs decoder time no more than
+ * a contiguous forward stream.  The caller holds pcm_buffer_lock(). */
+static uint32_t pcm_mp3_copy_overlap(memorypcm_preset_t *preset, int8_t dir,
+                                     uint32_t start, uint32_t want,
+                                     int16_t *dest)
+{
+    if (!preset->is_mp3 || want == 0 ||
+        preset->sample_ram == NULL || preset->channels == 0) {
+        return 0;
+    }
+    const size_t frame_bytes = (size_t)preset->channels * sizeof(int16_t);
+    if (dir > 0) {
+        if (!preset->fwd_valid || preset->buf_dir <= 0 ||
+            preset->fwd_frames == 0) {
+            return 0;
+        }
+        const uint32_t active_end = preset->fwd_start + preset->fwd_frames;
+        if (start < preset->fwd_start || start >= active_end) return 0;
+        uint32_t frames = active_end - start;
+        if (frames > want) frames = want;
+        if (frames == 0) return 0;
+        const uint32_t src_off = start - preset->fwd_start;
+        const int16_t *src = preset->sample_ram +
+            ((size_t)preset->fwd_base * pcm_stream_half_frames(preset) + src_off) *
+                preset->channels;
+        memcpy(dest, src, (size_t)frames * frame_bytes);
+        return frames;
+    }
+
+    if (!preset->rev_valid || preset->buf_dir >= 0 ||
+        preset->rev_frames == 0) {
+        return 0;
+    }
+    const uint32_t top = start + want - 1;
+    if (top > preset->rev_hi) return 0;
+    const uint32_t low = (preset->rev_hi + 1 >= preset->rev_frames)
+        ? preset->rev_hi + 1 - preset->rev_frames : 0;
+    if (top < low) return 0;
+    const uint32_t ov_lo = (start > low) ? start : low;
+    if (ov_lo > top) return 0;
+    const uint32_t frames = top - ov_lo + 1;
+    const uint32_t src_idx = preset->rev_hi - top;
+    if (frames > want || src_idx + frames > preset->rev_frames) return 0;
+    const int16_t *src = preset->sample_ram +
+        ((size_t)preset->fwd_base * pcm_stream_half_frames(preset) + src_idx) *
+            preset->channels;
+    memcpy(dest, src, (size_t)frames * frame_bytes);
+    return frames;
 }
 
 /* ── Forward prefetch ─────────────────────────────────────────────────
@@ -581,11 +697,76 @@ void pcm_prefetch_stats(uint32_t *count, int64_t *max_us) {
     s_pf_read_max_us = 0;
 }
 
+bool pcm_service_prefetch_mp3(void)
+{
+    /* MP3 decode is slow compared with a WAV read; hold the file lock across
+     * the whole request so pcm_unload_preset() cannot free the decoder state
+     * under an in-flight decode.  This runs on its own core-1 task so the
+     * USB host tasks on core 0 cannot starve MP3 prefetch. */
+    pcm_file_lock();
+    for (memorypcm_ll_t *node = memorypcm_ll_start; node != NULL; node = node->next) {
+        memorypcm_preset_t *preset = node->preset;
+        if (preset == NULL || preset->type != AMY_PCM_TYPE_FILE ||
+            !preset->is_mp3 || preset->pf_state != PCM_PF_REQUEST) {
+            continue;
+        }
+        if (preset->sample_ram == NULL || preset->channels == 0) {
+            preset->pf_state = PCM_PF_IDLE;
+            continue;
+        }
+        const uint32_t gen = preset->pf_gen;
+        const int8_t dir = preset->pf_dir;
+        const uint32_t bytes_per_frame = pcm_bytes_per_frame(preset);
+        const uint32_t total_frames = bytes_per_frame
+            ? preset->file_data_bytes / bytes_per_frame : 0;
+        uint32_t start = preset->pf_start;
+        uint32_t want = preset->pf_want;
+        if (start >= total_frames) want = 0;
+        else if (want > total_frames - start) want = total_frames - start;
+        int16_t *dest = preset->sample_ram +
+            (preset->fwd_base ? 0 : pcm_stream_half_frames(preset)) *
+                preset->channels;
+        uint32_t got = 0;
+        if (want > 0) {
+            pcm_buffer_lock();
+            const uint32_t copy = pcm_mp3_copy_overlap(preset, dir, start,
+                                                       want, dest);
+            pcm_buffer_unlock();
+            got = copy;
+            if (copy < want) {
+                int16_t *dec_dest = dest + (size_t)copy * preset->channels;
+                const uint32_t dec_start = (dir > 0) ? start + copy : start;
+                const uint32_t dec_want = want - copy;
+                uint32_t decoded = mp3_stream_read_frames_cancelable(
+                    preset->mp3, dec_start, dec_dest, dec_want,
+                    &preset->pf_gen, gen);
+                if (dir < 0 && decoded > 0) {
+                    reverse_file_buffer_at(dec_dest,
+                                           (uint8_t)preset->channels,
+                                           decoded);
+                }
+                got = copy + decoded;
+            }
+        }
+        if (gen != preset->pf_gen) {
+            pcm_file_unlock();
+            return true;
+        }
+        preset->pf_frames = got;
+        preset->pf_state = PCM_PF_READY;
+        pcm_file_unlock();
+        return true;
+    }
+    pcm_file_unlock();
+    return false;
+}
+
 bool pcm_service_prefetch(void)
 {
     for (memorypcm_ll_t *node = memorypcm_ll_start; node != NULL; node = node->next) {
         memorypcm_preset_t *preset = node->preset;
         if (preset == NULL || preset->type != AMY_PCM_TYPE_FILE) continue;
+        if (preset->is_mp3) continue;
         if (preset->pf_state != PCM_PF_REQUEST) continue;
         if (preset->sample_ram == NULL || preset->channels == 0) {
             preset->pf_state = PCM_PF_IDLE;
@@ -718,10 +899,12 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                 }
                 const bool in_chunk = fwd_in_chunk || rev_in_chunk;
                 if (!in_chunk) {
-                    uint32_t byte_pos = frame * pcm_bytes_per_frame(preset);
-                    amy_global.config.amy_external_fseek_hook(
-                        preset->file_handle, preset->file_data_offset + byte_pos);
-                    preset->file_bytes_remaining = preset->file_data_bytes - byte_pos;
+                    if (!preset->is_mp3) {
+                        uint32_t byte_pos = frame * pcm_bytes_per_frame(preset);
+                        amy_global.config.amy_external_fseek_hook(
+                            preset->file_handle, preset->file_data_offset + byte_pos);
+                        preset->file_bytes_remaining = preset->file_data_bytes - byte_pos;
+                    }
                     /* A seek that lands inside the half being prefetched lets
                      * that read stand: the adoption below picks it up when it
                      * is ready.  Only a seek elsewhere cancels it. */
@@ -763,10 +946,11 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
             const int8_t want_buf_dir = reverse ? -1 : 1;
             if (preset->buf_dir != 0 && preset->buf_dir != want_buf_dir) {
                 bool converted = false;
+                pcm_buffer_lock();
                 if (preset->buf_dir > 0 && preset->fwd_valid &&
                     preset->fwd_frames > 0 && preset->sample_ram != NULL) {
                     int16_t *active = preset->sample_ram +
-                        (size_t)(preset->fwd_base * PCM_FWD_HALF_FRAMES) *
+                        (size_t)(preset->fwd_base * pcm_stream_half_frames(preset)) *
                             preset->channels;
                     reverse_file_buffer_at(active, preset->channels,
                                            preset->fwd_frames);
@@ -779,7 +963,7 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                 } else if (preset->buf_dir < 0 && preset->rev_valid &&
                            preset->rev_frames > 0 && preset->sample_ram != NULL) {
                     int16_t *active = preset->sample_ram +
-                        (size_t)(preset->fwd_base * PCM_FWD_HALF_FRAMES) *
+                        (size_t)(preset->fwd_base * pcm_stream_half_frames(preset)) *
                             preset->channels;
                     const uint32_t low =
                         (preset->rev_hi + 1U >= preset->rev_frames)
@@ -796,6 +980,7 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                 if (!converted) {
                     preset->buf_dir = 0;
                 }
+                pcm_buffer_unlock();
             }
             /* Sub-frame offset of the play head at the start of this block.
              * Must be taken before the position below advances by played_f,
@@ -871,94 +1056,147 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                     }
                 }
                 if (!have) {
-                    /* Any reverse prefetch already in flight is left running
-                     * (cancelling it only makes the next read queue behind a
-                     * transaction that still holds the SD card).  Always
-                     * bridge with a short read: a full-chunk read here is
-                     * ~100 ms inside a 5.3 ms render block and empties the I2S
-                     * ring (measured as a 135 ms block / crackle on a missed
-                     * reverse refill).  The prefetch task fills the next full
-                     * chunk asynchronously. */
-                    int16_t *fill_buf = preset->sample_ram +
-                        (size_t)(preset->fwd_base * PCM_FWD_HALF_FRAMES) *
-                            preset->channels;
-                    const int64_t refill_t0 = esp_timer_get_time();
-                    uint32_t hi_excl = here + 2;
-                    if (total_frames > 0 && hi_excl > total_frames) {
-                        hi_excl = total_frames;
-                    }
-                    const uint32_t fb_frames = PCM_REVERSE_FALLBACK_FRAMES;
-                    uint32_t want = hi_excl < fb_frames ? hi_excl : fb_frames;
-                    uint32_t rstart = hi_excl - want;
-                    uint32_t byte_pos = rstart * bytes_per_frame;
-                    pcm_file_lock();
-                    amy_global.config.amy_external_fseek_hook(
-                        preset->file_handle, preset->file_data_offset + byte_pos);
-                    preset->file_bytes_remaining = preset->file_data_bytes - byte_pos;
-                    uint32_t got = fill_sample_from_file_at(preset, fill_buf, want);
-                    pcm_file_unlock();
-                    reverse_file_buffer_at(fill_buf, preset->channels, got);
-                    preset->fwd_valid = false;   /* buffer now holds reversed audio */
-                    preset->rev_hi = hi_excl - 1;   /* frame held at rev_buf[0] */
-                    preset->rev_frames = got;
-                    preset->rev_valid = (got > 0);
-                    preset->buf_dir = got > 0 ? -1 : 0;
-                    const int64_t refill_dt = esp_timer_get_time() - refill_t0;
-                    if (refill_dt > s_rev_refill_max_us) {
-                        s_rev_refill_max_us = refill_dt;
-                    }
-                }
-                int16_t *rev_buf = preset->sample_ram +
-                    (size_t)(preset->fwd_base * PCM_FWD_HALF_FRAMES) *
-                        preset->channels;
-                float phase_off = (float)((int32_t)preset->rev_hi - (int32_t)here) -
-                                  block_start_frac;
-                if (phase_off < 0.0f) phase_off = 0.0f;
-                uint32_t win_idx = (uint32_t)phase_off;
-                if (win_idx > preset->rev_frames) win_idx = preset->rev_frames;
-                block_phase_frames = phase_off - (float)win_idx;
-                uint32_t avail = preset->rev_frames - win_idx;
-                /* Request the next lower chunk only near the end of the
-                 * current window (same quiet margin as forward playback);
-                 * starting it right after a direction flip made fast
-                 * back-and-forth nudges restart 96 KB reads continuously. */
-                if (preset->rev_valid && preset->pf_state == PCM_PF_IDLE &&
-                    avail > 0 && avail <= PCM_FWD_PLAY_FRAMES) {
-                    const uint32_t low =
-                        (preset->rev_hi + 1 >= preset->rev_frames)
-                            ? (preset->rev_hi + 1 - preset->rev_frames) : 0;
-                    if (low > 0) {
-                        uint32_t top = low + PCM_REVERSE_OVERLAP_FRAMES;
-                        if (total_frames > 0 && top >= total_frames) {
-                            top = total_frames - 1;
+                    if (preset->is_mp3) {
+                        /* Never decode MP3 on the render task: ask the reader
+                         * task for a reversed chunk around the play head and
+                         * hold silence until it arrives. */
+                        bool keep_pf = false;
+                        if ((preset->pf_state == PCM_PF_REQUEST ||
+                             preset->pf_state == PCM_PF_READY) &&
+                            preset->pf_dir < 0) {
+                            keep_pf = true;
+                            const uint32_t span =
+                                (preset->pf_state == PCM_PF_READY)
+                                    ? preset->pf_frames : preset->pf_want;
+                            const uint32_t req_top =
+                                preset->pf_start + span - 1;
+                            if (span == 0 || req_top < here + 1 ||
+                                (req_top - here) + frames_needed > span) {
+                                keep_pf = false;
+                            }
                         }
-                        uint32_t want = PCM_REVERSE_CHUNK_FRAMES;
-                        if (want > top + 1) want = top + 1;
-                        preset->pf_start = top + 1 - want;
-                        preset->pf_want = want;
-                        preset->pf_dir = -1;
-                        preset->pf_state = PCM_PF_REQUEST;
+                        if (!keep_pf) {
+                            const uint32_t top = (here + 1 < total_frames)
+                                ? here + 1
+                                : (total_frames ? total_frames - 1 : 0);
+                            uint32_t want = PCM_MP3_URGENT_FRAMES;
+                            if (want > top + 1) want = top + 1;
+                            preset->pf_state = PCM_PF_IDLE;
+                            ++preset->pf_gen;
+                            if (want > 0) {
+                                preset->pf_start = top + 1 - want;
+                                preset->pf_want = want;
+                                preset->pf_dir = -1;
+                                preset->pf_state = PCM_PF_REQUEST;
+                            }
+                        }
+                        silent_hold = true;
+                    } else {
+                        /* Any reverse prefetch already in flight is left running
+                         * (cancelling it only makes the next read queue behind a
+                         * transaction that still holds the SD card).  Always
+                         * bridge with a short read: a full-chunk read here is
+                         * ~100 ms inside a 5.3 ms render block and empties the I2S
+                         * ring (measured as a 135 ms block / crackle on a missed
+                         * reverse refill).  The prefetch task fills the next full
+                         * chunk asynchronously. */
+                        int16_t *fill_buf = preset->sample_ram +
+                            (size_t)(preset->fwd_base * pcm_stream_half_frames(preset)) *
+                                preset->channels;
+                        const int64_t refill_t0 = esp_timer_get_time();
+                        uint32_t hi_excl = here + 2;
+                        if (total_frames > 0 && hi_excl > total_frames) {
+                            hi_excl = total_frames;
+                        }
+                        const uint32_t fb_frames = PCM_REVERSE_FALLBACK_FRAMES;
+                        uint32_t want = hi_excl < fb_frames ? hi_excl : fb_frames;
+                        uint32_t rstart = hi_excl - want;
+                        uint32_t byte_pos = rstart * bytes_per_frame;
+                        pcm_file_lock();
+                        amy_global.config.amy_external_fseek_hook(
+                            preset->file_handle, preset->file_data_offset + byte_pos);
+                        preset->file_bytes_remaining = preset->file_data_bytes - byte_pos;
+                        uint32_t got = fill_sample_from_file_at(preset, fill_buf, want);
+                        pcm_file_unlock();
+                        reverse_file_buffer_at(fill_buf, preset->channels, got);
+                        preset->fwd_valid = false;   /* buffer now holds reversed audio */
+                        preset->rev_hi = hi_excl - 1;   /* frame held at rev_buf[0] */
+                        preset->rev_frames = got;
+                        preset->rev_valid = (got > 0);
+                        preset->buf_dir = got > 0 ? -1 : 0;
+                        const int64_t refill_dt = esp_timer_get_time() - refill_t0;
+                        if (refill_dt > s_rev_refill_max_us) {
+                            s_rev_refill_max_us = refill_dt;
+                        }
                     }
                 }
-                sample_length = frames_needed < avail ? frames_needed : avail;
-                block_data = rev_buf + (size_t)win_idx * preset->channels;
-                if (played_f > (float)sample_length) played_f = (float)sample_length;
-                float next_pos = (float)here + block_start_frac - played_f;
-                uint32_t next_here;
-                if (next_pos <= 0.0f) {
-                    next_here = 0;
-                    preset->play_frac = 0.0f;
-                } else {
-                    next_here = (uint32_t)next_pos;
-                    preset->play_frac = next_pos - (float)next_here;
+                if (!silent_hold) {
+                    int16_t *rev_buf = preset->sample_ram +
+                        (size_t)(preset->fwd_base * pcm_stream_half_frames(preset)) *
+                            preset->channels;
+                    float phase_off = (float)((int32_t)preset->rev_hi - (int32_t)here) -
+                                      block_start_frac;
+                    if (phase_off < 0.0f) phase_off = 0.0f;
+                    uint32_t win_idx = (uint32_t)phase_off;
+                    if (win_idx > preset->rev_frames) win_idx = preset->rev_frames;
+                    block_phase_frames = phase_off - (float)win_idx;
+                    uint32_t avail = preset->rev_frames - win_idx;
+                    /* WAV requests the next lower chunk only near the end of
+                     * the current window (starting it right after a direction
+                     * flip made fast back-and-forth nudges restart 96 KB reads
+                     * continuously).  MP3 decoding is much slower, so it queues
+                     * the next chunk as soon as the current window is in use. */
+                    const uint32_t rev_trigger =
+                        preset->is_mp3 ? pcm_stream_half_frames(preset)
+                                       : PCM_FWD_PLAY_FRAMES;
+                    if (preset->is_mp3 && preset->pf_state == PCM_PF_READY &&
+                        preset->pf_dir > 0 && avail <= rev_trigger) {
+                        /* A forward prefetch left over from before the
+                         * direction flip cannot be used in reverse; release
+                         * the other half so the reverse refill can start. */
+                        preset->pf_state = PCM_PF_IDLE;
+                    }
+                    if (preset->rev_valid && preset->pf_state == PCM_PF_IDLE &&
+                        avail > 0 && avail <= rev_trigger) {
+                        const uint32_t low =
+                            (preset->rev_hi + 1 >= preset->rev_frames)
+                                ? (preset->rev_hi + 1 - preset->rev_frames) : 0;
+                        if (low > 0) {
+                            uint32_t top = low + pcm_stream_overlap_frames(preset);
+                            if (preset->is_mp3 && top > preset->rev_hi) {
+                                top = preset->rev_hi;
+                            }
+                            if (total_frames > 0 && top >= total_frames) {
+                                top = total_frames - 1;
+                            }
+                            uint32_t want = pcm_stream_half_frames(preset);
+                            if (want > top + 1) want = top + 1;
+                            preset->pf_start = top + 1 - want;
+                            preset->pf_want = want;
+                            preset->pf_dir = -1;
+                            preset->pf_state = PCM_PF_REQUEST;
+                        }
+                    }
+                    sample_length = frames_needed < avail ? frames_needed : avail;
+                    block_data = rev_buf + (size_t)win_idx * preset->channels;
+                    if (played_f > (float)sample_length) played_f = (float)sample_length;
+                    float next_pos = (float)here + block_start_frac - played_f;
+                    uint32_t next_here;
+                    if (next_pos <= 0.0f) {
+                        next_here = 0;
+                        preset->play_frac = 0.0f;
+                    } else {
+                        next_here = (uint32_t)next_pos;
+                        preset->play_frac = next_pos - (float)next_here;
+                    }
+                    atomic_store_explicit(&preset->current_frame, next_here,
+                                          memory_order_release);
+                    reached_start = (next_pos <= 0.0f);
+                    /* Ran out of audio at the top of the file: the last chunk is
+                     * shorter than one block.  Hold silence instead of ending the
+                     * note, or the DJ layer re-triggers it every rate update. */
+                    silent_hold = (avail < frames_needed);
                 }
-                atomic_store_explicit(&preset->current_frame, next_here,
-                                      memory_order_release);
-                reached_start = (next_pos <= 0.0f);
-                /* Ran out of audio at the top of the file: the last chunk is
-                 * shorter than one block.  Hold silence instead of ending the
-                 * note, or the DJ layer re-triggers it every rate update. */
-                silent_hold = (avail < frames_needed);
             } else {
                 /* Forward: play from the current half of the buffer while the
                  * prefetch task fills the other half (see PCM_FWD_HALF_FRAMES).
@@ -1001,6 +1239,49 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                          * render task and showed up as an over-budget block
                          * while nothing was even audible.  A resume checks
                          * pcm_file_stream_covers() and primes if needed. */
+                        silent_hold = true;
+                    } else if (preset->is_mp3) {
+                        /* Never decode MP3 on the render task.  Keep an
+                         * in-flight request that already covers the play head;
+                         * otherwise ask the reader task for a short urgent
+                         * chunk and hold silence until it arrives. */
+                        const uint32_t bytes_per_frame =
+                            pcm_bytes_per_frame(preset);
+                        const uint32_t total_frames = bytes_per_frame
+                            ? preset->file_data_bytes / bytes_per_frame : 0;
+                        bool pf_covers = false;
+                        if ((preset->pf_state == PCM_PF_REQUEST ||
+                             preset->pf_state == PCM_PF_READY) &&
+                            preset->pf_dir > 0) {
+                            const uint32_t span =
+                                (preset->pf_state == PCM_PF_READY)
+                                    ? preset->pf_frames : preset->pf_want;
+                            if (preset->pf_start <= start &&
+                                start + frames_needed <=
+                                    preset->pf_start + span) {
+                                pf_covers = true;
+                            }
+                        }
+                        if (!pf_covers) {
+                            uint32_t want = PCM_MP3_URGENT_FRAMES;
+                            if (start >= total_frames) {
+                                want = 0;
+                            } else if (want > total_frames - start) {
+                                want = total_frames - start;
+                            }
+                            if (play_end != 0 && start < play_end &&
+                                want > play_end - start) {
+                                want = play_end - start;
+                            }
+                            preset->pf_state = PCM_PF_IDLE;
+                            ++preset->pf_gen;
+                            if (want > 0) {
+                                preset->pf_start = start;
+                                preset->pf_want = want;
+                                preset->pf_dir = 1;
+                                preset->pf_state = PCM_PF_REQUEST;
+                            }
+                        }
                         silent_hold = true;
                     } else {
                         /* No usable prefetch (first block, a seek, or the
@@ -1076,53 +1357,66 @@ SAMPLE render_pcm(SAMPLE* buf, uint16_t osc) {
                     preset->rev_valid = false;   /* buffer now holds forward audio */
                     if (!preset->fwd_valid) preset->buf_dir = 0;
                 }
-                uint32_t off = (preset->fwd_valid && start >= preset->fwd_start)
-                                   ? start - preset->fwd_start : 0;
-                uint32_t avail = (preset->fwd_frames > off)
-                                     ? preset->fwd_frames - off : 0;
-                sample_length = frames_needed < avail ? frames_needed : avail;
-                block_data = preset->sample_ram +
-                             (size_t)(preset->fwd_base * PCM_FWD_HALF_FRAMES + off) *
-                                 preset->channels;
-                if (played_f > (float)sample_length) played_f = (float)sample_length;
-                preset->play_frac += played_f;
-                uint32_t played = (uint32_t)preset->play_frac;
-                preset->play_frac -= (float)played;
-                atomic_store_explicit(&preset->current_frame, start + played,
-                                      memory_order_release);
-                /* Kick the next prefetch as soon as a chunk is in use, not
-                 * once half of it is gone: the reader then has the whole
-                 * chunk to fill the other half.  "Half the chunk" was a
-                 * 74 ms budget at 48 kHz, which a 24-bit read (49 KB)
-                 * does not reliably fit. */
-                const int64_t now_us = esp_timer_get_time();
-                if (preset->pf_state == PCM_PF_READY && preset->pf_dir < 0 &&
-                    avail <= PCM_FWD_PLAY_FRAMES) {
-                    preset->pf_state = PCM_PF_IDLE;  /* opposite-direction */
-                }
-                if (preset->pf_state == PCM_PF_IDLE && preset->fwd_valid &&
-                    !pcm_scrub_hold(preset, now_us) &&
-                    avail <= PCM_FWD_PLAY_FRAMES) {
-                    const uint32_t bytes_per_frame =
-                        pcm_bytes_per_frame(preset);
-                    const uint32_t total_frames = bytes_per_frame
-                        ? preset->file_data_bytes / bytes_per_frame : 0;
-                    uint32_t next = preset->fwd_start + preset->fwd_frames;
-                    const uint32_t overlap =
-                        (preset->fwd_frames > PCM_FWD_OVERLAP_FRAMES)
-                            ? PCM_FWD_OVERLAP_FRAMES : 0;
-                    next -= overlap;
-                    uint32_t want = PCM_FWD_HALF_FRAMES;
-                    if (next < total_frames) {
-                        if (want > total_frames - next) want = total_frames - next;
-                        if (play_end != 0 && next < play_end &&
-                            want > play_end - next) {
-                            want = play_end - next;
+                if (!silent_hold) {
+                    uint32_t off = (preset->fwd_valid && start >= preset->fwd_start)
+                                       ? start - preset->fwd_start : 0;
+                    uint32_t avail = (preset->fwd_frames > off)
+                                         ? preset->fwd_frames - off : 0;
+                    sample_length = frames_needed < avail ? frames_needed : avail;
+                    block_data = preset->sample_ram +
+                                 (size_t)(preset->fwd_base * pcm_stream_half_frames(preset) + off) *
+                                     preset->channels;
+                    if (played_f > (float)sample_length) played_f = (float)sample_length;
+                    preset->play_frac += played_f;
+                    uint32_t played = (uint32_t)preset->play_frac;
+                    preset->play_frac -= (float)played;
+                    atomic_store_explicit(&preset->current_frame, start + played,
+                                          memory_order_release);
+                    /* Kick the next prefetch as soon as a chunk is in use, not
+                     * once half of it is gone: the reader then has the whole
+                     * chunk to fill the other half.  "Half the chunk" was a
+                     * 74 ms budget at 48 kHz, which a 24-bit read (49 KB)
+                     * does not reliably fit.  MP3 needs the whole chunk time
+                     * for its decoder, so it starts the next half immediately. */
+                    const int64_t now_us = esp_timer_get_time();
+                    const uint32_t fwd_trigger =
+                        preset->is_mp3 ? pcm_stream_half_frames(preset)
+                                       : PCM_FWD_PLAY_FRAMES;
+                    if (preset->pf_state == PCM_PF_READY && preset->pf_dir < 0 &&
+                        (preset->is_mp3 || avail <= PCM_FWD_PLAY_FRAMES)) {
+                        preset->pf_state = PCM_PF_IDLE;  /* opposite-direction */
+                    }
+                    if (preset->pf_state == PCM_PF_IDLE && preset->fwd_valid &&
+                        (preset->is_mp3 || !pcm_scrub_hold(preset, now_us)) &&
+                        avail <= fwd_trigger) {
+                        const uint32_t bytes_per_frame =
+                            pcm_bytes_per_frame(preset);
+                        const uint32_t total_frames = bytes_per_frame
+                            ? preset->file_data_bytes / bytes_per_frame : 0;
+                        uint32_t next = preset->fwd_start + preset->fwd_frames;
+                        const uint32_t stream_overlap =
+                            pcm_stream_overlap_frames(preset);
+                        uint32_t overlap;
+                        if (preset->is_mp3) {
+                            overlap = preset->fwd_frames > stream_overlap
+                                ? stream_overlap : preset->fwd_frames;
+                        } else {
+                            overlap = preset->fwd_frames > stream_overlap
+                                ? stream_overlap : 0;
                         }
-                        preset->pf_start = next;
-                        preset->pf_want = want;
-                        preset->pf_dir = 1;
-                        preset->pf_state = PCM_PF_REQUEST;
+                        next -= overlap;
+                        uint32_t want = pcm_stream_half_frames(preset);
+                        if (next < total_frames) {
+                            if (want > total_frames - next) want = total_frames - next;
+                            if (play_end != 0 && next < play_end &&
+                                want > play_end - next) {
+                                want = play_end - next;
+                            }
+                            preset->pf_start = next;
+                            preset->pf_want = want;
+                            preset->pf_dir = 1;
+                            preset->pf_state = PCM_PF_REQUEST;
+                        }
                     }
                 }
             }
@@ -1311,17 +1605,41 @@ int pcm_load_file() {
         fprintf(stderr, "Could not open file %s\n", filename);
         return 0;
     }
+    const bool is_mp3 = pcm_filename_is_mp3(filename);
+    mp3_stream_info_t mp3_info = {0};
+    mp3_stream_t *mp3_stream = NULL;
     wave_info_t info = {0};
     uint32_t data_bytes = 0;
     uint32_t data_offset = 0;
-    if (!wave_parse_header(handle, &info, &data_bytes, &data_offset)) {
-        fprintf(stderr, "Could not parse WAVE file %s\n", filename);
-        amy_global.config.amy_external_fclose_hook(handle);
-        return 0;
-    }
     uint32_t total_frames = 0;
-    if (info.channels > 0 && info.bytes_per_sample > 0) {
-        total_frames = data_bytes / ((uint32_t)info.channels * info.bytes_per_sample);
+    if (is_mp3) {
+        mp3_stream = mp3_stream_open(
+            handle,
+            amy_global.config.amy_external_fseek_hook,
+            amy_global.config.amy_external_fread_hook,
+            &mp3_info);
+        if (mp3_stream == NULL) {
+            fprintf(stderr, "Could not parse MP3 file %s\n", filename);
+            amy_global.config.amy_external_fclose_hook(handle);
+            return 0;
+        }
+        info.channels = mp3_info.channels;
+        info.sample_rate = mp3_info.sample_rate;
+        info.bytes_per_sample = 2;
+        total_frames = mp3_info.total_frames;
+        /* File offsets/byte counts drive the PCM-window bookkeeping; for MP3
+         * they describe the decoded 16-bit stream, not the compressed file. */
+        data_bytes = (uint32_t)((uint64_t)total_frames * info.channels * 2u);
+        data_offset = 1;
+    } else {
+        if (!wave_parse_header(handle, &info, &data_bytes, &data_offset)) {
+            fprintf(stderr, "Could not parse WAVE file %s\n", filename);
+            amy_global.config.amy_external_fclose_hook(handle);
+            return 0;
+        }
+        if (info.channels > 0 && info.bytes_per_sample > 0) {
+            total_frames = data_bytes / ((uint32_t)info.channels * info.bytes_per_sample);
+        }
     }
     uint32_t buffer_frames = AMY_BLOCK_SIZE * PCM_FILE_BUFFER_MULT;
     memorypcm_ll_t *new_preset_pointer = malloc_caps(
@@ -1329,15 +1647,19 @@ int pcm_load_file() {
         amy_global.config.ram_caps_sample);
     if (new_preset_pointer == NULL) {
         fprintf(stderr, "No RAM left for sample load\n");
+        if (mp3_stream) mp3_stream_close(mp3_stream);
+        amy_global.config.amy_external_fclose_hook(handle);
         return 0;
     }
-    new_preset_pointer->next = memorypcm_ll_start;
-    memorypcm_ll_start = new_preset_pointer;
+    new_preset_pointer->preset = NULL;
+    new_preset_pointer->next = NULL;
     new_preset_pointer->preset_number = preset_number;
     memorypcm_preset_t *memory_preset =
         (memorypcm_preset_t *)(((uint8_t *)new_preset_pointer) + sizeof(memorypcm_ll_t));
     strncpy(memory_preset->filename, filename, MAX_FILENAME_LEN - 1);
     memory_preset->filename[MAX_FILENAME_LEN - 1] = '\0';
+    memory_preset->is_mp3 = is_mp3;
+    memory_preset->mp3 = mp3_stream;
     memory_preset->channels = info.channels;
     memory_preset->bytes_per_sample = info.bytes_per_sample;
     memory_preset->samplerate = info.sample_rate;
@@ -1377,19 +1699,31 @@ int pcm_load_file() {
     memory_preset->pf_handle = 0;
     /* One stream buffer serves both directions: two halves for forward
      * playback/prefetch, one window for back-scrubbing (see render_pcm()). */
-    memory_preset->sample_ram = malloc_caps(PCM_STREAM_BUFFER_FRAMES * info.channels * sizeof(int16_t),
+    const uint32_t stream_buffer_frames =
+        is_mp3 ? PCM_MP3_STREAM_BUFFER_FRAMES : PCM_STREAM_BUFFER_FRAMES;
+    memory_preset->sample_ram = malloc_caps(stream_buffer_frames * info.channels * sizeof(int16_t),
                                                      amy_global.config.ram_caps_sample);
     if (memory_preset->sample_ram == NULL) {
         fprintf(stderr, "No RAM left for file stream buffer\n");
+        if (mp3_stream) mp3_stream_close(mp3_stream);
         amy_global.config.amy_external_fclose_hook(handle);
-        memorypcm_ll_start = new_preset_pointer->next;
         free(new_preset_pointer);
         return 0;
     }
+    pcm_file_lock();
+    new_preset_pointer->next = memorypcm_ll_start;
     new_preset_pointer->preset = memory_preset;
-    printf("[AMY PCM] preset=%u rate=%lu channels=%u frames=%lu file=%s\n",
-           preset_number, (unsigned long)info.sample_rate, info.channels,
-           (unsigned long)total_frames, filename);
+    memorypcm_ll_start = new_preset_pointer;
+    pcm_file_unlock();
+    if (is_mp3) {
+        printf("[AMY PCM] preset=%u MP3 rate=%lu channels=%u frames=%lu file=%s\n",
+               preset_number, (unsigned long)info.sample_rate, info.channels,
+               (unsigned long)total_frames, filename);
+    } else {
+        printf("[AMY PCM] preset=%u rate=%lu channels=%u frames=%lu file=%s\n",
+               preset_number, (unsigned long)info.sample_rate, info.channels,
+               (unsigned long)total_frames, filename);
+    }
     return 1;
 }
 
@@ -1459,19 +1793,26 @@ int pcm_prime_file_stream(uint16_t preset_number, uint32_t frame)
     preset->pf_state = PCM_PF_IDLE;
     preset->pf_dir = 1;
     ++preset->pf_gen;
-    uint32_t want = PCM_FWD_HALF_FRAMES;
+    uint32_t want = pcm_stream_half_frames(preset);
     if (want > total_frames - frame) want = total_frames - frame;
     uint32_t got = 0;
     if (want > 0) {
         int16_t *dest = preset->sample_ram +
-            (preset->fwd_base ? PCM_FWD_HALF_FRAMES : 0) * preset->channels;
-        const uint32_t byte_pos = frame * bytes_per_frame;
-        pcm_file_lock();
-        amy_global.config.amy_external_fseek_hook(
-            preset->file_handle, preset->file_data_offset + byte_pos);
-        preset->file_bytes_remaining = preset->file_data_bytes - byte_pos;
-        got = fill_sample_from_file_at(preset, dest, want);
-        pcm_file_unlock();
+            (preset->fwd_base ? pcm_stream_half_frames(preset) : 0) *
+                preset->channels;
+        if (preset->is_mp3) {
+            pcm_file_lock();
+            got = mp3_stream_read_frames(preset->mp3, frame, dest, want);
+            pcm_file_unlock();
+        } else {
+            const uint32_t byte_pos = frame * bytes_per_frame;
+            pcm_file_lock();
+            amy_global.config.amy_external_fseek_hook(
+                preset->file_handle, preset->file_data_offset + byte_pos);
+            preset->file_bytes_remaining = preset->file_data_bytes - byte_pos;
+            got = fill_sample_from_file_at(preset, dest, want);
+            pcm_file_unlock();
+        }
     }
     preset->fwd_start = frame;
     preset->fwd_frames = got;
@@ -1523,6 +1864,13 @@ int pcm_get_file_progress(uint16_t preset_number, uint32_t *current_frame,
     return 1;
 }
 
+bool pcm_file_is_mp3(uint16_t preset_number)
+{
+    memorypcm_preset_t *preset = get_preset_for_preset_number(preset_number, NULL);
+    return preset != NULL && preset->type == AMY_PCM_TYPE_FILE &&
+           preset->is_mp3;
+}
+
 /* Static format info for a streamed file preset (channels included).
  * Returns 1 when the preset is a loaded file. */
 int pcm_get_file_info(uint16_t preset_number, uint32_t *sample_rate,
@@ -1568,6 +1916,8 @@ int16_t * pcm_load(uint16_t preset_number, uint32_t length, uint32_t samplerate,
     new_preset_pointer->preset_number = preset_number;
     memorypcm_preset_t *memory_preset = (memorypcm_preset_t *)(((uint8_t *)new_preset_pointer) + sizeof(memorypcm_ll_t));
     memory_preset->samplerate = samplerate;
+    memory_preset->is_mp3 = false;
+    memory_preset->mp3 = NULL;
     memory_preset->log2sr = log2f((float)samplerate / ZERO_LOGFREQ_IN_HZ);
     memory_preset->midinote = midinote;
     memory_preset->loopstart = loopstart;
@@ -1590,35 +1940,52 @@ int16_t * pcm_load(uint16_t preset_number, uint32_t length, uint32_t samplerate,
 }
 
 void pcm_unload_preset(uint16_t preset_number) {
+    pcm_file_lock();
     // run through the LL looking for the preset
     memorypcm_ll_t **preset_pointer = &memorypcm_ll_start;
     while(*preset_pointer != NULL) {
         if((*preset_pointer)->preset_number == preset_number) {
             memorypcm_ll_t *next = (*preset_pointer)->next;
+            if ((*preset_pointer)->preset &&
+                (*preset_pointer)->preset->is_mp3 &&
+                (*preset_pointer)->preset->mp3 != NULL) {
+                mp3_stream_close((*preset_pointer)->preset->mp3);
+                (*preset_pointer)->preset->mp3 = NULL;
+            }
             fclose_if_file((*preset_pointer)->preset);
-            if ((*preset_pointer)->preset->type == AMY_PCM_TYPE_FILE) {
+            if ((*preset_pointer)->preset &&
+                (*preset_pointer)->preset->type == AMY_PCM_TYPE_FILE) {
                 free((*preset_pointer)->preset->sample_ram);
             }
             // free the memory we allocated
             free((*preset_pointer));
             // close up the list
             *preset_pointer = next;
+            pcm_file_unlock();
             return;
         } else {
             preset_pointer = &(*preset_pointer)->next;
         }
     }
+    pcm_file_unlock();
     //fprintf(stderr, "pcm_unload_preset: preset %d not found\n", preset_number);  // This happens during a routine load_preset.
 }
 
 void pcm_unload_all_presets() {
+    pcm_file_lock();
     memorypcm_ll_t *preset_pointer = memorypcm_ll_start;
     while(preset_pointer != NULL) {
         memorypcm_ll_t *next_pointer = preset_pointer->next;
+        if (preset_pointer->preset && preset_pointer->preset->is_mp3 &&
+            preset_pointer->preset->mp3 != NULL) {
+            mp3_stream_close(preset_pointer->preset->mp3);
+            preset_pointer->preset->mp3 = NULL;
+        }
         fclose_if_file(preset_pointer->preset);
         free(preset_pointer);
         // Go to the next one
         preset_pointer = next_pointer;
     }
     memorypcm_ll_start = NULL;
+    pcm_file_unlock();
 }

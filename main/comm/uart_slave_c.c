@@ -949,6 +949,7 @@ static void handle_command(const uint8_t *buf, int len)
                 if (entries[i].is_wav)  flags |= 0x01;
                 if (entries[i].is_sf2)  flags |= 0x02;
                 if (entries[i].is_dir)  flags |= 0x04;
+                if (entries[i].is_mp3)  flags |= 0x08;
                 entry_data[0] = flags;
                 uint8_t name_len = (uint8_t)strlen(entries[i].name);
                 if (name_len > SD_MAX_FILENAME - 1) name_len = SD_MAX_FILENAME - 1;

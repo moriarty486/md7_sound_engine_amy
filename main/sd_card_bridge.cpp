@@ -12,6 +12,7 @@
 #include "esp_vfs_fat.h"
 #include "sdmmc_cmd.h"
 #include "driver/sdmmc_host.h"
+#include "esp_heap_caps.h"
 
 /* SD clock: 40 MHz = SD "High Speed", the fastest the ESP32-S3 SDMMC host can
  * run without 1.8 V signaling (SDR50/DDR50 need level shifting the board does
@@ -27,12 +28,15 @@ extern "C" {
 #include <string.h>
 #include <stdio.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <math.h>
 #include <sys/stat.h>
 #include "midi_in.h"
 #include "amy_bridge.h"      /* amy_bridge_stop_samples() on card removal */
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 
 static const char *SD_TAG = "SD_BRIDGE";
 static bool s_sd_mounted = false;
@@ -44,48 +48,97 @@ static char s_reopen[SD_WAV_BANKS][SD_MAX_FILENAME];   /* banks to reopen after 
 
 /* File-handle pool for AMY's streamed WAV presets.  Handle 0 is reserved
  * (0 = failure on open), so AMY_SD_MAX_OPEN_FILES-1 files can be open at
- * once.  20 handles cover 2 DJ decks + 13 kit keys + spare, with the
- * per-file buffers (16 KB stdio + 8 KB stream window) allocated from
- * PSRAM by main.cpp's reservation margin. */
+ * once.  20 handles cover 2 DJ decks + 13 kit keys + spare; the PCM stream
+ * windows are allocated from PSRAM by main.cpp's reservation margin. */
 #define AMY_SD_MAX_OPEN_FILES 21
-#define AMY_SD_STREAM_BUFFER_BYTES (16 * 1024)
-static FILE *s_amy_files[AMY_SD_MAX_OPEN_FILES];
+#define AMY_SD_STREAM_BUFFER_BYTES (8 * 1024)
+static int s_amy_fds[AMY_SD_MAX_OPEN_FILES];
+static uint32_t s_amy_pos[AMY_SD_MAX_OPEN_FILES];
+/* ESP32-S3 SDMMC cannot DMA from PSRAM, and sdmmc_read_sectors() silently
+ * degrades to 512-byte single-sector reads when the buffer is in PSRAM.
+ * FatFs reads therefore go through one internal DMA-capable bounce buffer.
+ * Use the VFS open/read/lseek API directly: stdio with an unbuffered FILE
+ * makes newlib's fread() read one byte per VFS call, which limited these
+ * 8 KB reads to ~30 KB/s. */
+static uint8_t *s_amy_sd_bounce;
+static SemaphoreHandle_t s_amy_sd_bounce_mutex;
 
 static uint32_t amy_sd_open(char *filename, const char *mode)
 {
-    FILE *file = fopen(filename, mode);
-    if (!file) return 0;
-    if (mode[0] == 'r') {
-        setvbuf(file, NULL, _IOFBF, AMY_SD_STREAM_BUFFER_BYTES);
-    }
+    if (!filename || !mode || mode[0] != 'r') return 0;
+    const int fd = open(filename, O_RDONLY);
+    if (fd < 0) return 0;
     for (uint32_t handle = 1; handle < AMY_SD_MAX_OPEN_FILES; handle++) {
-        if (!s_amy_files[handle]) {
-            s_amy_files[handle] = file;
+        if (s_amy_fds[handle] < 0) {
+            s_amy_fds[handle] = fd;
+            s_amy_pos[handle] = 0;
             return handle;
         }
     }
-    fclose(file);
+    close(fd);
     return 0;
 }
 
 static uint32_t amy_sd_read(uint32_t handle, uint8_t *bytes, uint32_t len)
 {
-    if (handle == 0 || handle >= AMY_SD_MAX_OPEN_FILES || !s_amy_files[handle]) return 0;
-    return (uint32_t)fread(bytes, 1, len, s_amy_files[handle]);
+    if (handle == 0 || handle >= AMY_SD_MAX_OPEN_FILES ||
+        s_amy_fds[handle] < 0 || !bytes) {
+        return 0;
+    }
+    const int fd = s_amy_fds[handle];
+    if (!s_amy_sd_bounce || !s_amy_sd_bounce_mutex) {
+        const ssize_t got = read(fd, bytes, len);
+        if (got > 0) {
+            s_amy_pos[handle] += (uint32_t)got;
+            return (uint32_t)got;
+        }
+        return 0;
+    }
+    uint32_t total = 0;
+    while (total < len) {
+        uint32_t want = len - total;
+        if (want > AMY_SD_STREAM_BUFFER_BYTES) {
+            want = AMY_SD_STREAM_BUFFER_BYTES;
+        }
+        const uint32_t pos = s_amy_pos[handle];
+        const uint32_t mis = pos & 511U;
+        if (mis != 0) {
+            const uint32_t to_boundary = 512U - mis;
+            if (want > to_boundary) want = to_boundary;
+        } else if (want >= 512U) {
+            want &= ~511U;
+        }
+        xSemaphoreTake(s_amy_sd_bounce_mutex, portMAX_DELAY);
+        const ssize_t got = read(fd, s_amy_sd_bounce, want);
+        if (got > 0) {
+            memcpy(bytes + total, s_amy_sd_bounce, (size_t)got);
+        }
+        xSemaphoreGive(s_amy_sd_bounce_mutex);
+        if (got <= 0) break;
+        total += (uint32_t)got;
+        s_amy_pos[handle] += (uint32_t)got;
+        if ((uint32_t)got < want) break;
+    }
+    return total;
 }
 
 static void amy_sd_seek(uint32_t handle, uint32_t pos)
 {
-    if (handle > 0 && handle < AMY_SD_MAX_OPEN_FILES && s_amy_files[handle]) {
-        fseek(s_amy_files[handle], (long)pos, SEEK_SET);
+    if (handle == 0 || handle >= AMY_SD_MAX_OPEN_FILES ||
+        s_amy_fds[handle] < 0) {
+        return;
+    }
+    if (lseek(s_amy_fds[handle], (off_t)pos, SEEK_SET) >= 0) {
+        s_amy_pos[handle] = pos;
     }
 }
 
 static void amy_sd_close(uint32_t handle)
 {
-    if (handle > 0 && handle < AMY_SD_MAX_OPEN_FILES && s_amy_files[handle]) {
-        fclose(s_amy_files[handle]);
-        s_amy_files[handle] = NULL;
+    if (handle > 0 && handle < AMY_SD_MAX_OPEN_FILES && s_amy_fds[handle] >= 0) {
+        close(s_amy_fds[handle]);
+        s_amy_fds[handle] = -1;
+        s_amy_pos[handle] = 0;
     }
 }
 
@@ -231,6 +284,31 @@ esp_err_t sd_card_init(void)
         }
     }
     sdmmc_card_print_info(stdout, s_card);
+
+    if (!s_amy_sd_bounce_mutex) {
+        s_amy_sd_bounce_mutex = xSemaphoreCreateMutex();
+    }
+    for (uint32_t h = 0; h < AMY_SD_MAX_OPEN_FILES; h++) {
+        s_amy_fds[h] = -1;
+        s_amy_pos[h] = 0;
+    }
+    if (!s_amy_sd_bounce) {
+        s_amy_sd_bounce = (uint8_t *)heap_caps_aligned_alloc(
+            512, AMY_SD_STREAM_BUFFER_BYTES,
+            MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+        if (!s_amy_sd_bounce) {
+            s_amy_sd_bounce = (uint8_t *)heap_caps_aligned_alloc(
+                512, AMY_SD_STREAM_BUFFER_BYTES,
+                MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        }
+        if (s_amy_sd_bounce) {
+            ESP_LOGI(SD_TAG, "AMY stream bounce buffer: %u KB internal DMA",
+                     (unsigned)(AMY_SD_STREAM_BUFFER_BYTES / 1024));
+        } else {
+            ESP_LOGW(SD_TAG, "AMY stream bounce buffer allocation failed; SD reads will be slow");
+        }
+    }
+
     ESP_LOGI(SD_TAG, "SD mounted: %llu MB",
              (uint64_t)((uint64_t)s_card->csd.capacity * s_card->csd.sector_size)
              / (1024 * 1024));
@@ -284,6 +362,10 @@ static bool is_wav_ext(const char *name) {
 static bool is_sf2_ext(const char *name) {
     const char *e = strrchr(name, '.');
     return e && (strcasecmp(e, ".sf2") == 0);
+}
+static bool is_mp3_ext(const char *name) {
+    const char *e = strrchr(name, '.');
+    return e && (strcasecmp(e, ".mp3") == 0);
 }
 
 /* Relative SD path validation: "" = root, else "dir/sub/file.wav".
@@ -347,8 +429,9 @@ esp_err_t sd_card_list_dir(const char *rel_path, int start,
             have_stat = true;
             isdir = S_ISDIR(st.st_mode);
         }
-        /* Directories always list; files only when WAV/SF2 */
-        if (!isdir && !is_wav_ext(name) && !is_sf2_ext(name)) continue;
+        /* Directories always list; files only when WAV/SF2/MP3 */
+        if (!isdir && !is_wav_ext(name) && !is_sf2_ext(name) &&
+            !is_mp3_ext(name)) continue;
 
         if (index >= start && *out_count < max_entries) {
             if (!isdir && !have_stat && stat(full, &st) == 0) have_stat = true;
@@ -359,6 +442,7 @@ esp_err_t sd_card_list_dir(const char *rel_path, int start,
             e->is_dir = isdir;
             e->is_wav = !isdir && is_wav_ext(name);
             e->is_sf2 = !isdir && is_sf2_ext(name);
+            e->is_mp3 = !isdir && is_mp3_ext(name);
             (*out_count)++;
         }
         index++;
@@ -419,13 +503,16 @@ esp_err_t sd_card_make_test_files(void)
     return (r1 == ESP_OK && r2 == ESP_OK) ? ESP_OK : ESP_FAIL;
 }
 
-/* ── WAV FILE PRESETS ── */
-esp_err_t sd_card_load_dj_wav(const char *filename, uint8_t bank)
+/* ── STREAMED AUDIO FILE PRESETS ── */
+static esp_err_t sd_card_load_audio_file(const char *filename, uint8_t bank,
+                                         bool allow_mp3)
 {
     if (!s_sd_mounted || !filename || bank >= SD_WAV_BANKS) return ESP_ERR_INVALID_ARG;
     if (s_syncing) return ESP_ERR_INVALID_STATE;   /* no streaming during a sync */
     if (!filename[0] || !rel_path_ok(filename)) return ESP_ERR_INVALID_ARG;
-    if (!is_wav_ext(filename)) return ESP_ERR_NOT_SUPPORTED;
+    const bool wav = is_wav_ext(filename);
+    const bool mp3 = is_mp3_ext(filename);
+    if (!wav && !(allow_mp3 && mp3)) return ESP_ERR_NOT_SUPPORTED;
 
     char path[sizeof(amy_global.transfer_filename)];
     int written = snprintf(path, sizeof(path), "/sdcard/%s", filename);
@@ -433,7 +520,7 @@ esp_err_t sd_card_load_dj_wav(const char *filename, uint8_t bank)
 
     struct stat st;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
-        ESP_LOGE(SD_TAG, "WAV not found: %s (%s)", path, strerror(errno));
+        ESP_LOGE(SD_TAG, "Audio file not found: %s (%s)", path, strerror(errno));
         return ESP_ERR_NOT_FOUND;
     }
 
@@ -443,25 +530,28 @@ esp_err_t sd_card_load_dj_wav(const char *filename, uint8_t bank)
             sizeof(amy_global.transfer_filename) - 1);
     amy_global.transfer_filename[sizeof(amy_global.transfer_filename) - 1] = '\0';
     if (!pcm_load_file()) {
-        ESP_LOGE(SD_TAG, "WAV open/header failed: %s", path);
+        ESP_LOGE(SD_TAG, "%s open/parse failed: %s", wav ? "WAV" : "MP3", path);
         return ESP_FAIL;
     }
 
     strncpy(s_loaded_name[bank], filename, SD_MAX_FILENAME - 1);
     s_loaded_name[bank][SD_MAX_FILENAME - 1] = '\0';
     s_loaded_bank = bank;
-    ESP_LOGI(SD_TAG, "WAV bank %u preset %u: %s", bank,
+    ESP_LOGI(SD_TAG, "%s bank %u preset %u: %s", wav ? "WAV" : "MP3", bank,
              sd_card_get_wav_preset(bank), filename);
     return ESP_OK;
 }
 
+esp_err_t sd_card_load_dj_wav(const char *filename, uint8_t bank)
+{
+    return sd_card_load_audio_file(filename, bank, true);
+}
+
 esp_err_t sd_card_load_wav(const char *filename, uint8_t bank)
 {
-    /* The AMY sampler path uses the same file-backed PCM preset loader as
-     * the DJ decks — bank 0..SD_WAV_BANKS-1 → preset SD_WAV_PRESET_BASE + bank.
-     * Nothing is copied to RAM: AMY streams the WAV from SD through its
-     * ~8 KB window while the 16 KB stdio buffer smooths the physical reads. */
-    return sd_card_load_dj_wav(filename, bank);
+    /* The AMY sampler path keeps WAV-only: MP3 decoding is a single-stream
+     * Turntable feature, not a polyphonic sampler bank resource. */
+    return sd_card_load_audio_file(filename, bank, false);
 }
 
 esp_err_t sd_card_unload_wav(uint8_t bank)
@@ -494,7 +584,8 @@ void sd_card_sync_end(void)
     for (uint8_t bank = 0; bank < SD_WAV_BANKS; bank++) {
         if (!s_reopen[bank][0]) continue;
         /* A file the sync removed leaves its bank empty. */
-        sd_card_load_wav(s_reopen[bank], bank);
+        if (bank < 2) sd_card_load_dj_wav(s_reopen[bank], bank);
+        else sd_card_load_wav(s_reopen[bank], bank);
         s_reopen[bank][0] = '\0';
     }
 }

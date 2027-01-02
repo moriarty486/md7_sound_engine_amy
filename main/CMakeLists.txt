@@ -51,6 +51,7 @@ idf_component_register(
         "amy/parse.c"
         "amy/patches.c"
         "amy/pcm.c"
+        "amy/mp3_stream.cpp"
         "amy/sequencer.c"
         "amy/transfer.c"
     INCLUDE_DIRS

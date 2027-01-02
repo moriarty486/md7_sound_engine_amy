@@ -1172,6 +1172,8 @@ void pcm_file_read_stats(uint64_t *bytes, int64_t *busy_us, uint32_t *calls);
 /** Service one pending forward prefetch.  False when nothing was pending.
  *  Must not be called from the audio render task. */
 bool pcm_service_prefetch(void);
+bool pcm_file_is_mp3(uint16_t preset_number);
+bool pcm_service_prefetch_mp3(void);
 /** Create the lock that serialises stream file access between the audio and
  *  prefetch tasks.  Call once during platform init. */
 void pcm_streaming_init(void);

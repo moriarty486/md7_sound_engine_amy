@@ -6,6 +6,7 @@
 #include "config.h"
 #include "comm/uart_slave_c.h"
 #include "amy_bridge.h"
+#include "amy/mp3_stream.h"
 #include "fw_version.h"
 #include "pin_config_c.h"
 #include "sd_card_bridge.h"
@@ -263,6 +264,7 @@ extern "C" void app_main(void)
      * active state that the change-only detect task never corrects.
      * hp_detect_task applies the real (ADC) state when it starts. */
     gpio_set_level(PIN_AMP_EN, 0);   /* amp silent until the detect task runs */
+    mp3_stream_preinit();   /* allocate the MP3 decoder state before USB host */
     amy_bridge_init();      /* allocates PSRAM for I2S DMA / audio buffers */
     uart_slave_c_init();
     bt_antenna_test_init(); /* low-duty broadcast only; no scan/poll task */

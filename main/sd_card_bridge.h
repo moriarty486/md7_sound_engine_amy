@@ -37,6 +37,7 @@ typedef struct {
     bool    is_dir;          /* true if directory */
     bool    is_wav;          /* true if .wav file */
     bool    is_sf2;          /* true if .sf2 (soundfont) file */
+    bool    is_mp3;          /* true if .mp3 file (Turntable only) */
 } sd_file_entry_t;
 
 /**
@@ -68,7 +69,7 @@ sdmmc_card_t *sd_card_handle(void);
 
 /**
  * List a directory of the SD card (root when rel_path is NULL/"").
- * Returns subdirectories (is_dir) plus .wav and .sf2 files.  rel_path is
+ * Returns subdirectories (is_dir) plus .wav, .sf2 and .mp3 files.  rel_path is
  * a RELATIVE path like "samples/drums" — no leading '/', no "..".
  *
  * Entries are numbered in directory order after filtering; the call fills
@@ -112,7 +113,7 @@ bool sd_card_syncing(void);
 /** Unload a WAV bank: closes its file handle and frees its stream buffers. */
 esp_err_t sd_card_unload_wav(uint8_t bank);
 
-/** Load a root-directory WAV as a file-backed DJ deck preset. */
+/** Load a root-directory WAV or MP3 as a file-backed DJ deck preset. */
 esp_err_t sd_card_load_dj_wav(const char *filename, uint8_t deck);
 
 /** Get the AMY PCM preset assigned to a WAV bank. */
